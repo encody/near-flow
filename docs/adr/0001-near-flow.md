@@ -128,7 +128,7 @@ pub trait FungibleToken {
 
 // Expands to, roughly:
 #[ext_contract(__near_sdk_ext_ft)]         // near-sdk's macro, under a private module name
-pub trait FungibleToken { /* unchanged */ }
+pub trait FungibleToken { /* unchanged, minus near-flow's own attributes such as #[max_result_len] */ }
 
 pub mod ext_ft {
     pub use super::__near_sdk_ext_ft::*;   // near-sdk's ext(), ext_on() and builder type, unchanged
@@ -152,7 +152,7 @@ pub mod ext_ft {
 
 ```rust
 // An interface from another crate, which can't be annotated:
-let balance = ext_ft_core::ext(token.clone()).ft_balance_of(me()).returns::<U128>().await;
+let balance = ext_ft_core::ext(token.clone()).ft_balance_of(env::current_account_id()).returns::<U128>().await;
 
 // An inline-built promise with a Borsh result:
 let Ok(Ok(snapshot)) = Promise::new(pool.clone())
@@ -164,7 +164,7 @@ else { .. };
 
 These wrap a `Promise` that near-sdk has already built, so deposit and gas are set on near-sdk's builder before the method, as usual. The post-method `.deposit(..)` / `.gas(..)` setters exist only on calls started with `ext_awaitable`.
 
-**Raw bytes on typed calls.** `.raw()` on any `Call<R>` skips decoding and turns it into a `Call<Vec<u8>>`, for example `ext_ft::ext_awaitable(token).ft_balance_of(me()).raw().await`. Raw results keep the nested shape so they compose with `join!` and the usual patterns; since nothing is decoded, the only possible `Unreadable` is `TooLong`.
+**Raw bytes on typed calls.** `.raw()` on any `Call<R>` skips decoding and turns it into a `Call<Vec<u8>>`, for example `ext_ft::ext_awaitable(token).ft_balance_of(env::current_account_id()).raw().await`. Raw results keep the nested shape so they compose with `join!` and the usual patterns; since nothing is decoded, the only possible `Unreadable` is `TooLong`.
 
 **Result length cap.** Every result is read with a length cap, so an untrusted callee can't make a resume step decode an arbitrarily large payload and run out of gas before its `let ... else` branch runs. near-sdk has no default (`promise_result_checked` always takes an explicit `max_len`), and near-contract-standards hand-picks 42 bytes for a JSON `U128`. near-flow uses one static default, **16 KiB**, overridable at three levels:
 
@@ -182,7 +182,7 @@ pub trait FungibleToken {
 }
 
 // 3. Per call:
-ext_pool::ext_awaitable(pool).snapshot().max_result_len(256 * 1024).await;
+ext_ft::ext_awaitable(token).ft_snapshot().max_result_len(256 * 1024).await;
 ```
 
 The cap is static rather than derived from the remaining gas, so whether a result decodes never depends on how much gas the caller attached. A result over the cap resolves to `Unreadable::TooLong`.
@@ -229,7 +229,7 @@ After every `.await`, `self` is freshly loaded by `#[near]` and may have been ch
 
 - **Hand-expanded prototype.** A std-only expansion of `withdraw` and a value-returning `deposit` (stand-ins for Borsh, contract state and promise results; receipts modelled as commit-or-revert) compiled on stable Rust and behaved as designed: captured locals deserialized with no type annotations, `let ... else` worked on the resumed result, the refund committed with its step, and a panic after a successful call kept the debit without refunding.
 - **near-sdk.** `#[handle_result]` methods panic on `Err`, and a panic reverts the receipt, which is why generated resume methods return `StepOutcome`. `env::promise_yield_create` / `promise_yield_resume` exist in near-sdk 5, with a 200-block timeout ([docs](https://docs.near.org/smart-contracts/anatomy/yield-resume)). NEAR's own guidance is to settle failed cross-contract calls rather than panic in callbacks ([docs](https://docs.near.org/smart-contracts/security/cross-contract-calls/callback-panics)), which is the model this design generates.
-- **Not yet verified:** a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, the name of the builder type near-sdk generates for an ext trait, and re-exporting near-sdk's generated module under the user's chosen name (`ext_awaitable` delegates to that builder through its public `with_*` methods and generated methods, so its private fields are never touched). These are the first prototype milestones.
+- **Not yet verified:** a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, the name of the builder type near-sdk generates for an ext trait, whether near-sdk's `#[ext_contract]` accepts `#[result_serializer]` on trait methods, and re-exporting near-sdk's generated module under the user's chosen name (`ext_awaitable` delegates to that builder through its public `with_*` methods and generated methods, so its private fields are never touched). These are the first prototype milestones.
 
 ## Receipt topology and failure semantics
 
@@ -292,6 +292,7 @@ pub enum Unreadable {
 The pattern you match on says whether the callee committed:
 
 ```rust
+// ext_pool is declared like ext_ft: #[near_flow::ext(ext_pool)] trait Pool { fn add_liquidity(&mut self, amount: U128) -> U128; }
 self.debit(&user, &token, amount.0)?;
 
 let Ok(result) = ext_pool::ext_awaitable(pool.clone()).add_liquidity(amount).await else {
@@ -326,7 +327,7 @@ match ext_pool::ext_awaitable(pool.clone()).add_liquidity(amount).await {
 - near-flow ships no `From<Unreadable>` impls. A second `?` on the inner layer compiles only if the flow's error type implements `From<Unreadable>`, which is a deliberate, visible choice made once.
 - Results are read with a length cap (`promise_result_checked`; 16 KiB by default, see Result length cap), surfacing `Unreadable::TooLong` instead of running out of gas on a huge payload.
 - `.raw()` / `.returns_raw()` skip decoding; only `Unreadable::TooLong` can occur.
-- **Interop with near-sdk.** Decoding goes through near-sdk's `PromiseResult` / `promise_result_checked`, and `Unreadable::TooLong` wraps near-sdk's `PromiseError::TooLong`. `From` conversions to and from `PromiseError` keep existing callback code working. `PromiseError` itself can't replace the nested result: it puts a revert (`Failed`) and a committed-but-too-long result in one flat enum, which is the ambiguity this design removes.
+- **Interop with near-sdk.** Decoding goes through near-sdk's `PromiseResult` / `promise_result_checked`, and `Unreadable::TooLong` wraps near-sdk's `PromiseError::TooLong`. Conversions between `Reverted` / `Unreadable` and `PromiseError` keep existing callback code working. `PromiseError` itself can't replace the nested result: it puts a revert (`Failed`) and a committed-but-too-long result in one flat enum, which is the ambiguity this design removes.
 
 ## Compensation and locks
 
@@ -341,7 +342,7 @@ The refund in a `let ... else` runs in the same receipt as the resume step and r
 | Transfer succeeds, flow finishes | Debit kept |
 | Transfer reverts | The `else` branch refunds and returns; the refund commits with the step |
 | Transfer succeeds, later code panics | The step reverts; the debit stands, which is correct because the tokens really left |
-| Transfer commits but its result is `Unreadable` | Matched separately; the debit is kept unless the flow decides otherwise |
+| A value-returning call commits but its result is `Unreadable` | Matched separately; the effect is kept unless the flow decides otherwise (`Call<()>` calls such as `ft_transfer` can't be `Unreadable`) |
 
 The remaining exposure is a panic inside the `else` branch itself, or in the generated prologue that restores captured locals. Reserved gas and the upfront budget check cover the prologue; the branch should stay small.
 
@@ -382,7 +383,7 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 A continuation serialized by version N can be resumed by version N+1, so every step layout is versioned.
 
-- Each continuation carries its step's `SCHEMA_HASH`; a resume with an unknown hash fails in the finalizer, which then releases the flow's locks and rejects.
+- Each continuation carries its step's `SCHEMA_HASH`; a resume with an unknown hash panics, and the finalizer then releases the flow's locks and rejects. Any refund in that step never runs, which is why in-flight hashes must not be dropped (below).
 - When a flow's layout changes, old steps are kept with `#[flow(legacy = "<hash>")]` or migrated explicitly.
 - The lockfile records which hashes have been deployed. The macro refuses to drop a hash that may still be in flight unless the developer confirms it.
 
