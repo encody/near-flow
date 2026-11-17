@@ -7,10 +7,10 @@ use near_flow::prelude::*;
 use near_sdk::json_types::U128;
 use near_sdk::{env, near, AccountId, PanicOnDefault, PromiseOrValue};
 
-#[near_flow::ext(json)]
-trait FungibleToken {
-    #[payable]
+#[near_flow::ext(ext_ft)] // wraps near-sdk's #[ext_contract(ext_ft)]
+pub trait FungibleToken {
     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+    #[max_result_len(42)] // the longest JSON-encoded U128
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
@@ -85,9 +85,11 @@ impl Exchange {
         let user = env::predecessor_account_id();
         self.debit(&user, &token, amount.0)?; // the contract's own balance logic
 
-        let Ok(()) =
-            FungibleToken::at(&token).ft_transfer(user.clone(), amount, None).deposit(ONE_YOCTO).await
-        // receipt boundary; user, token, amount travel with the flow
+        let Ok(_) = ext_ft::ext_awaitable(token.clone()) // typed sibling of near-sdk's ext()
+            .ft_transfer(user.clone(), amount, None) // pick the method
+            .deposit(ONE_YOCTO) // then configure the call
+            .await
+        // receipt boundary; Ok(_): committed, return value ignored
         else {
             self.credit(&user, &token, amount.0); // reverted: refund, in plain sight
             return Err(WithdrawError::TransferFailed);
@@ -108,7 +110,7 @@ impl Exchange {
         let held = if check_liquidity {
             // Nothing has changed yet, so there is nothing to undo whichever
             // way the query goes.
-            match FungibleToken::at(&token).ft_balance_of(env::current_account_id()).await {
+            match ext_ft::ext_awaitable(token.clone()).ft_balance_of(env::current_account_id()).await {
                 Ok(Ok(held)) => held.0,
                 Ok(Err(_unreadable)) => return Err(WithdrawError::BalanceCheckFailed),
                 Err(Reverted) => return Err(WithdrawError::BalanceCheckFailed),
@@ -123,8 +125,10 @@ impl Exchange {
         // `self` was reloaded after the `.await` above; the balance check
         // happens here, after it.
         self.debit(&user, &token, amount.0)?;
-        let Ok(()) =
-            FungibleToken::at(&token).ft_transfer(user.clone(), amount, None).deposit(ONE_YOCTO).await
+        let Ok(_) = ext_ft::ext_awaitable(token.clone())
+            .ft_transfer(user.clone(), amount, None)
+            .deposit(ONE_YOCTO)
+            .await
         else {
             self.credit(&user, &token, amount.0);
             return Err(WithdrawError::TransferFailed);
@@ -143,8 +147,8 @@ impl Exchange {
         self.audits.acquire(&token_a).map_err(|_| AuditError::Busy)?;
         let me = env::current_account_id();
         let (a, b) = join!(
-            FungibleToken::at(&token_a).ft_balance_of(me.clone()),
-            FungibleToken::at(&token_b).ft_balance_of(me),
+            ext_ft::ext_awaitable(token_a.clone()).ft_balance_of(me.clone()),
+            ext_ft::ext_awaitable(token_b.clone()).ft_balance_of(me),
         )
         .await;
         Ok((a??, b??))
@@ -153,7 +157,17 @@ impl Exchange {
     /// The exchange's own balance of `token`, read with a tail call: the
     /// caller receives the token contract's answer directly.
     pub async fn holdings(&mut self, token: AccountId) -> U128 {
-        return FungibleToken::at(&token).ft_balance_of(env::current_account_id()).forward();
+        return ext_ft::ext_awaitable(token).ft_balance_of(env::current_account_id()).forward();
+    }
+
+    /// The same read through near-sdk's untyped builder, made awaitable at
+    /// the end of the chain with `.returns::<R>()`.
+    pub async fn holdings_untyped(&mut self, token: AccountId) -> Result<U128, String> {
+        let me = env::current_account_id();
+        let Ok(held) = ext_ft::ext(token).ft_balance_of(me).returns::<U128>().await else {
+            return Err("balance read reverted".into());
+        };
+        held.map_err(|e| e.to_string())
     }
 }
 

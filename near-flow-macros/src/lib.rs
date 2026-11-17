@@ -18,16 +18,16 @@ pub fn flows(attr: TokenStream, item: TokenStream) -> TokenStream {
     flows::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-/// Declares a typed interface to another contract.
+/// Replaces near-sdk's `#[ext_contract(ext_ft)]` on a trait and expands to
+/// it, adding a typed builder.
 ///
-/// `#[near_flow::ext(json)]` (the default) or `#[near_flow::ext(borsh)]` on a
-/// trait emits:
-///
-/// * the usual near-sdk `#[ext_contract]` module (named after the trait in
-///   snake case) for code that builds promises by hand, and
-/// * a struct with the trait's name whose `at(&account)` constructor returns
-///   a client with one method per trait method, each returning a typed
-///   [`Call<R>`](https://docs.rs/near-flow) that a flow can `.await`.
+/// `#[near_flow::ext(ext_ft)]` emits near-sdk's `#[ext_contract]` under a
+/// private module name, and a module `ext_ft` that re-exports near-sdk's
+/// `ext()`, `ext_on()` and builder unchanged, plus `ext_awaitable(account)`:
+/// the same methods returning a typed `near_flow::Call<R>` instead of a
+/// `Promise`. Results decode as JSON unless the method carries
+/// `#[result_serializer(borsh)]`; `#[max_result_len(N)]` on a method sets its
+/// result length cap.
 #[proc_macro_attribute]
 pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
     ext::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()

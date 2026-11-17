@@ -75,9 +75,10 @@ fn failed_transfer_is_refunded_by_the_flow() {
 }
 
 #[test]
-fn unit_call_ignores_its_result_bytes() {
-    // `ft_transfer` is a `Call<()>`: it committed, so whatever it returned,
-    // the withdrawal is kept.
+fn unexpected_return_value_still_counts_as_committed() {
+    // `ft_transfer` is declared to return nothing. A value is
+    // `Ok(Err(Unreadable))`: the callee committed, `Ok(_)` matches, and the
+    // withdrawal is kept.
     let mut t = setup(100);
     let run = t.start(|c| c.withdraw(token(), U128(60)));
     run.resolve_unreadable(0, Unreadable::Undecodable { raw: b"not json".to_vec() });
@@ -256,4 +257,36 @@ fn holdings_forwards_the_call() {
         }
         other => panic!("expected a forward, got {other:?}"),
     }
+}
+
+#[test]
+fn untyped_promise_made_awaitable_with_returns() {
+    let mut t = setup(0);
+    let run = t.start(|c| c.holdings_untyped(token()));
+    assert_eq!(run.pending_calls()[0].method, "ft_balance_of");
+    run.resolve(0, Ok(json!("17")));
+    t.settle();
+    assert_eq!(run.result::<U128>(), Some(U128(17)));
+}
+
+#[test]
+fn per_method_result_cap_applies() {
+    // `ft_balance_of` is declared with `#[max_result_len(42)]`.
+    let mut t = setup(100);
+    let run = t.start(|c| c.withdraw_checked(token(), U128(60), true));
+    run.resolve(0, Ok(json!("1".repeat(50))));
+    t.settle();
+    // Unreadable (too long): refused without changing anything.
+    assert_eq!(run.error().unwrap(), "BalanceCheckFailed");
+    assert_eq!(balance(&t), 100);
+}
+
+#[test]
+fn awaited_calls_use_near_sdk_encoding_and_settings() {
+    let mut t = setup(100);
+    let run = t.start(|c| c.withdraw(token(), U128(60)));
+    let call = &run.pending_calls()[0];
+    assert_eq!(call.deposit, 1);
+    assert_eq!(call.static_gas, 0);
+    assert_eq!(call.gas_weight, 1);
 }

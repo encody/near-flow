@@ -73,6 +73,9 @@ pub struct Lowered {
     pub join_consts: TokenStream,
     /// Per segment: a stable description of its layout, for the schema hash.
     pub layouts: Vec<String>,
+    /// Number of `.await`s in the body (an upper bound on the depth of any
+    /// path through the flow).
+    pub awaits: usize,
 }
 
 struct Lowerer<'a> {
@@ -85,6 +88,8 @@ struct Lowerer<'a> {
     errors: Vec<syn::Error>,
     rw: &'a Rewriter,
     meta: &'a TokenStream,
+    /// The contract's default result length cap (`Option<usize>` tokens).
+    cap: &'a TokenStream,
 }
 
 fn witness(id: usize) -> Ident {
@@ -314,6 +319,7 @@ impl<'a> Lowerer<'a> {
                         step: #label,
                         schema: [0u8; 8],
                         vars: #stash,
+                        caps: ::std::vec::Vec::new(),
                     };
                     continue '__flow_loop;
                 });
@@ -342,17 +348,14 @@ impl<'a> Lowerer<'a> {
         let w = await_witness(aw);
         let stash = self.stash(&captured);
         let meta = self.meta;
+        let cap = self.cap;
         let pre = quote_spanned! {operand_span=>
-            let __flow_call = ::near_flow::__private::into_awaitable({
-                #[allow(unused_imports)]
-                use ::near_flow::__private::{PickOther as _, PickUnit as _, PickValue as _};
-                (&&&::near_flow::__private::Pick::new(#operand)).__flow_pick()
-            });
+            let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #w.bind(&__flow_call);
-            let __flow_calls = ::near_flow::__private::await_calls(__flow_call);
+            let (__flow_calls, __flow_caps) = ::near_flow::__private::await_calls(__flow_call, #cap);
             return ::near_flow::__private::Exit::Await {
                 calls: __flow_calls,
-                next: #meta.continuation(#next, #stash),
+                next: #meta.continuation(#next, #stash, __flow_caps),
             };
         };
 
@@ -541,6 +544,7 @@ fn run_pass<'a>(
     body: &syn::Block,
     rw: &'a Rewriter,
     meta: &'a TokenStream,
+    cap: &'a TokenStream,
     known: Option<HashSet<usize>>,
 ) -> (Lowerer<'a>, Vec<Segment>) {
     let mut l = Lowerer {
@@ -553,6 +557,7 @@ fn run_pass<'a>(
         errors: Vec::new(),
         rw,
         meta,
+        cap,
     };
     let entry = l.alloc_segment();
     let mut scope = Scope::default();
@@ -578,13 +583,19 @@ fn run_pass<'a>(
     (l, segments)
 }
 
-pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, meta: &TokenStream) -> syn::Result<Lowered> {
+pub fn lower(
+    params: &[Param],
+    body: &syn::Block,
+    rw: &Rewriter,
+    meta: &TokenStream,
+    cap: &TokenStream,
+) -> syn::Result<Lowered> {
     // Pass 1 finds which locals are captured; pass 2 emits witness bindings
     // for exactly those (binding every local would tie unrelated borrows to
     // the witnesses' lifetimes).
-    let (pass1, _) = run_pass(params, body, rw, meta, None);
+    let (pass1, _) = run_pass(params, body, rw, meta, cap, None);
     crate::analysis::combine(pass1.errors)?;
-    let (l, segments) = run_pass(params, body, rw, meta, Some(pass1.captured));
+    let (l, segments) = run_pass(params, body, rw, meta, cap, Some(pass1.captured));
     crate::analysis::combine(l.errors.clone())?;
 
     let mut witnesses: Vec<Ident> =
@@ -604,5 +615,5 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, meta: &TokenStr
         .collect();
 
     let layouts = layouts(&l, &segments);
-    Ok(Lowered { segments, witnesses, join_consts, layouts })
+    Ok(Lowered { segments, witnesses, join_consts, layouts, awaits: l.awaits })
 }

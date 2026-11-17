@@ -1,29 +1,26 @@
-//! `#[near_flow::ext]`: typed interfaces to other contracts.
+//! `#[near_flow::ext(ext_ft)]`: near-sdk's `#[ext_contract(ext_ft)]`, plus a
+//! typed builder.
+//!
+//! ```ignore
+//! #[near_flow::ext(ext_ft)]
+//! pub trait FungibleToken { fn ft_balance_of(&self, account_id: AccountId) -> U128; }
+//!
+//! // expands to, roughly:
+//! #[near_sdk::ext_contract(__near_sdk_ext_ft)]
+//! pub trait FungibleToken { /* unchanged, minus #[max_result_len] */ }
+//! pub mod ext_ft {
+//!     pub use super::__near_sdk_ext_ft::*;             // near-sdk's ext(), ext_on(), builder
+//!     pub fn ext_awaitable(account_id: AccountId) -> FungibleTokenAwaitable { .. }
+//! }
+//! ```
+//!
+//! Each typed method returns a `Call<R>` whose builder calls near-sdk's
+//! generated method, so argument encoding stays near-sdk's.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::spanned::Spanned;
-use syn::{FnArg, ItemTrait, Pat, ReturnType, TraitItem, Type};
-
-enum Format {
-    Json,
-    Borsh,
-}
-
-fn snake_case(s: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if c.is_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+use syn::{FnArg, Ident, ItemTrait, Pat, ReturnType, TraitItem, Type};
 
 /// `PromiseOrValue<T>` → `T`; anything else unchanged.
 fn unwrap_promise_or_value(ty: &Type) -> Type {
@@ -41,131 +38,128 @@ fn unwrap_promise_or_value(ty: &Type) -> Type {
     ty.clone()
 }
 
-pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
-    let format = match attr.to_string().trim() {
-        "" | "json" => Format::Json,
-        "borsh" => Format::Borsh,
-        other => {
-            return Err(syn::Error::new(
-                attr.span(),
-                format!("near-flow: expected `json` or `borsh`, found `{other}`"),
-            ))
-        }
-    };
-    let input: ItemTrait = syn::parse2(item)?;
-    let vis = &input.vis;
-    let name = &input.ident;
-    let docs: Vec<_> = input.attrs.iter().filter(|a| a.path().is_ident("doc")).collect();
-    let module = format_ident!("{}", snake_case(&name.to_string()));
-    let sdk_trait = format_ident!("{}Interface", name);
-    let format_ty = match format {
-        Format::Json => quote!(::near_flow::Json),
-        Format::Borsh => quote!(::near_flow::Borsh),
-    };
+/// `#[result_serializer(borsh)]` on a method.
+fn is_borsh_result(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("result_serializer") && a.parse_args::<Ident>().is_ok_and(|i| i == "borsh")
+    })
+}
 
-    let mut sdk_items = Vec::new();
-    let mut methods = Vec::new();
-    for item in &input.items {
-        let TraitItem::Fn(m) = item else {
-            return Err(syn::Error::new(item.span(), "near-flow: only methods are allowed in an interface"));
-        };
-        if m.default.is_some() {
-            return Err(syn::Error::new(m.span(), "near-flow: interface methods have no body"));
+/// `#[max_result_len(N)]` on a method, removed from the attributes.
+fn take_max_result_len(attrs: &mut Vec<syn::Attribute>) -> syn::Result<Option<syn::LitInt>> {
+    let mut found = None;
+    let mut err = None;
+    attrs.retain(|a| {
+        if a.path().is_ident("max_result_len") {
+            match a.parse_args::<syn::LitInt>() {
+                Ok(lit) => found = Some(lit),
+                Err(e) => err = Some(e),
+            }
+            false
+        } else {
+            true
         }
-        let method = &m.sig.ident;
-        let method_str = method.to_string();
-        let m_docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).collect();
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(found),
+    }
+}
+
+pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let module: Ident = syn::parse2(attr).map_err(|e| {
+        syn::Error::new(e.span(), "near-flow: expected the module name, as for `#[ext_contract(ext_ft)]`")
+    })?;
+    let mut input: ItemTrait = syn::parse2(item)?;
+    let vis = input.vis.clone();
+    let name = input.ident.clone();
+    let sdk_module = format_ident!("__near_sdk_{}", module);
+    let builder = format_ident!("{}Awaitable", name);
+
+    let mut methods = Vec::new();
+    for item in &mut input.items {
+        let TraitItem::Fn(m) = item else { continue };
+        let cap = take_max_result_len(&mut m.attrs)?;
+        let method = m.sig.ident.clone();
+        let docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
+        let cfgs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("cfg")).cloned().collect();
+        if !m.sig.generics.params.is_empty() {
+            return Err(syn::Error::new(
+                m.sig.generics.span(),
+                "near-flow: generic interface methods are not supported",
+            ));
+        }
 
         let mut arg_names = Vec::new();
         let mut arg_tys = Vec::new();
-        let mut has_receiver = false;
         for arg in &m.sig.inputs {
-            match arg {
-                FnArg::Receiver(_) => has_receiver = true,
-                FnArg::Typed(pt) => {
-                    let Pat::Ident(pi) = &*pt.pat else {
-                        return Err(syn::Error::new(
-                            pt.pat.span(),
-                            "near-flow: arguments must be identifiers",
-                        ));
-                    };
-                    arg_names.push(pi.ident.clone());
-                    arg_tys.push((*pt.ty).clone());
-                }
+            if let FnArg::Typed(pt) = arg {
+                let Pat::Ident(pi) = &*pt.pat else {
+                    return Err(syn::Error::new(pt.pat.span(), "near-flow: arguments must be identifiers"));
+                };
+                arg_names.push(pi.ident.clone());
+                arg_tys.push((*pt.ty).clone());
             }
         }
         let ret: Type = match &m.sig.output {
             ReturnType::Default => syn::parse_quote!(()),
             ReturnType::Type(_, t) => unwrap_promise_or_value(t),
         };
+        let format =
+            if is_borsh_result(&m.attrs) { quote!(::near_flow::Borsh) } else { quote!(::near_flow::Json) };
+        let cap = cap.map(|lit| quote!(.max_result_len(#lit)));
 
-        // The near-sdk `#[ext_contract]` copy: same signature, no attributes.
-        let mut sdk_sig = m.sig.clone();
-        if !has_receiver {
-            sdk_sig.inputs.insert(0, syn::parse_quote!(&self));
-        }
-        let sdk_attrs = match format {
-            Format::Json => quote!(),
-            Format::Borsh => quote!(#[result_serializer(borsh)]),
-        };
-        sdk_items.push(quote!(#(#m_docs)* #sdk_attrs #sdk_sig;));
-
-        let keys: Vec<syn::LitStr> =
-            arg_names.iter().map(|n| syn::LitStr::new(&n.to_string(), n.span())).collect();
-        let args = match format {
-            Format::Json => quote! {
-                ::near_flow::__private::serde_json::to_vec(&::near_flow::__private::serde_json::json!({
-                    #(#keys: #arg_names),*
-                }))
-                .expect("near-flow: failed to serialize arguments")
-            },
-            Format::Borsh => quote! {
-                ::near_flow::__private::borsh::to_vec(&(#(&#arg_names,)*))
-                    .expect("near-flow: failed to serialize arguments")
-            },
-        };
         methods.push(quote! {
-            #(#m_docs)*
-            pub fn #method(&self, #(#arg_names: #arg_tys),*) -> ::near_flow::Call<#ret, #format_ty> {
-                ::near_flow::Call::new(self.account_id.clone(), #method_str, #args)
+            #(#cfgs)*
+            #(#docs)*
+            pub fn #method(&self, #(#arg_names: #arg_tys),*) -> ::near_flow::Call<#ret, #format> {
+                let __flow_account_id = self.account_id.clone();
+                ::near_flow::Call::__lazy(move |__flow_config: ::near_flow::CallConfig| {
+                    super::#sdk_module::ext(__flow_account_id)
+                        .with_attached_deposit(__flow_config.deposit)
+                        .with_static_gas(__flow_config.static_gas)
+                        .with_unused_gas_weight(__flow_config.gas_weight)
+                        .#method(#(#arg_names),*)
+                })
+                #cap
             }
         });
     }
 
-    // The near-sdk module is emitted for JSON interfaces only: Borsh
-    // arguments in `#[ext_contract]` need per-argument annotations that a
-    // plain trait copy does not carry.
-    let sdk_module = match format {
-        Format::Json => quote! {
-            #[doc(hidden)]
-            #[::near_flow::__private::near_sdk::ext_contract(#module)]
-            #vis trait #sdk_trait {
-                #(#sdk_items)*
-            }
-        },
-        Format::Borsh => quote!(),
-    };
-
+    let doc = format!(
+        " Typed builder for [`{name}`]: each method returns a `near_flow::Call<R>`. Start one with `{module}::ext_awaitable(account)`."
+    );
+    let ctor_doc = format!(
+        " The typed sibling of near-sdk's `{module}::ext`: methods return `near_flow::Call<R>` instead of `Promise`. \
+         Set deposit and gas after the method."
+    );
     Ok(quote! {
-        #sdk_module
+        #[::near_flow::__private::near_sdk::ext_contract(#sdk_module)]
+        #input
 
-        #(#docs)*
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        #vis struct #name {
-            account_id: ::near_flow::__private::near_sdk::AccountId,
-        }
+        #vis mod #module {
+            #[allow(unused_imports)]
+            use super::*;
+            pub use super::#sdk_module::*;
 
-        impl #name {
-            /// The contract deployed at `account_id`.
-            pub fn at(account_id: &::near_flow::__private::near_sdk::AccountIdRef) -> Self {
-                Self { account_id: account_id.to_owned() }
+            #[doc = #ctor_doc]
+            pub fn ext_awaitable(account_id: ::near_flow::__private::near_sdk::AccountId) -> #builder {
+                #builder { account_id }
             }
 
-            pub fn account_id(&self) -> &::near_flow::__private::near_sdk::AccountId {
-                &self.account_id
+            #[doc = #doc]
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            pub struct #builder {
+                account_id: ::near_flow::__private::near_sdk::AccountId,
             }
 
-            #(#methods)*
+            impl #builder {
+                pub fn account_id(&self) -> &::near_flow::__private::near_sdk::AccountId {
+                    &self.account_id
+                }
+
+                #(#methods)*
+            }
         }
     })
 }

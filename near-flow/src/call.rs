@@ -1,9 +1,8 @@
 use std::marker::PhantomData;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
-use near_sdk::{AccountId, Gas, GasWeight, NearToken, Promise};
+use near_sdk::{Gas, NearToken, Promise, PromiseError, PromiseOrValue};
 
-use crate::config;
 use crate::RawResult;
 
 /// The callee's receipt reverted: none of its changes happened, so
@@ -51,7 +50,7 @@ impl std::error::Error for Reverted {}
 pub enum Unreadable {
     /// The bytes did not decode as the expected type.
     Undecodable { raw: Vec<u8> },
-    /// The result exceeded [`config::MAX_RESULT_LEN`]; the payload length is
+    /// The result exceeded the length cap ([`crate::config::MAX_RESULT_LEN`] by default); the payload length is
     /// given.
     TooLong(usize),
 }
@@ -71,306 +70,293 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
-/// What an awaited `Call<T>` resolves to. The outer `Err` means the callee
-/// reverted; the inner `Err` means it committed but its result is
-/// unreadable. A `Call<()>` resolves to `Result<(), Reverted>` instead.
+/// What an awaited `Call<T>` resolves to, for every `T` including `()`. The
+/// outer `Err` means the callee reverted; the inner `Err` means it committed
+/// but its result is unreadable. Decide compensation on the outer layer only.
 pub type CallResult<T> = Result<Result<T, Unreadable>, Reverted>;
 
-/// Marker: arguments and results are JSON (near-sdk's default).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Json;
-/// Marker: arguments and results are Borsh (`#[serializer(borsh)]` /
-/// `#[result_serializer(borsh)]` on the callee).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Borsh;
-
-/// Decoding of a call result with serializer `F`.
-pub trait DecodeWith<F>: Sized {
-    fn decode_result(bytes: &[u8]) -> Option<Self>;
+/// Interop with near-sdk callback code.
+impl From<Reverted> for PromiseError {
+    fn from(_: Reverted) -> Self {
+        PromiseError::Failed
+    }
 }
 
-impl<R: serde::de::DeserializeOwned> DecodeWith<Json> for R {
-    fn decode_result(bytes: &[u8]) -> Option<Self> {
-        match serde_json::from_slice(bytes) {
-            Ok(v) => Some(v),
-            // Methods that return nothing (such as `ft_transfer`) produce an
-            // empty result. Accept it for `()` (and anything else that reads
-            // `null`).
-            Err(_) if bytes.is_empty() => serde_json::from_slice(b"null").ok(),
-            Err(_) => None,
+/// `TooLong` maps to near-sdk's `PromiseError::TooLong`; an undecodable
+/// result has no `PromiseError` counterpart (near-sdk does not decode).
+impl TryFrom<Unreadable> for PromiseError {
+    type Error = Unreadable;
+    fn try_from(u: Unreadable) -> Result<Self, Unreadable> {
+        match u {
+            Unreadable::TooLong(len) => Ok(PromiseError::TooLong(len)),
+            other => Err(other),
         }
+    }
+}
+
+/// Marker: results are JSON (near-sdk's default).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Json;
+/// Marker: results are Borsh (`#[result_serializer(borsh)]` on the callee).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Borsh;
+/// Marker: results are not decoded (`.raw()` / `.returns_raw()`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Raw;
+
+/// Decoding of a call result with format `F`.
+pub trait DecodeWith<F>: Sized {
+    fn decode_result(bytes: Vec<u8>) -> Result<Self, Vec<u8>>;
+}
+
+/// JSON. `()` decodes from an empty result (what near-sdk produces for a
+/// method returning nothing) or `null`; anything else is undecodable.
+impl<R: serde::de::DeserializeOwned> DecodeWith<Json> for R {
+    fn decode_result(bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
+        let decoded =
+            if bytes.is_empty() { serde_json::from_slice(b"null") } else { serde_json::from_slice(&bytes) };
+        decoded.map_err(|_| bytes)
     }
 }
 
 impl<R: BorshDeserialize> DecodeWith<Borsh> for R {
-    fn decode_result(bytes: &[u8]) -> Option<Self> {
-        R::try_from_slice(bytes).ok()
+    fn decode_result(bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
+        R::try_from_slice(&bytes).map_err(|_| bytes)
     }
 }
 
-/// Everything needed to schedule one function call.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct CallDescriptor {
-    pub receiver_id: AccountId,
-    pub method: String,
-    pub args: Vec<u8>,
-    /// Attached deposit in yoctoNEAR.
-    pub deposit: u128,
-    /// Static gas in gas units.
-    pub static_gas: u64,
-    /// NEP-264 weight for unused gas.
+impl DecodeWith<Raw> for Vec<u8> {
+    fn decode_result(bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
+        Ok(bytes)
+    }
+}
+
+/// Deposit and gas for a call started with `ext_awaitable`, applied with
+/// near-sdk's own `with_attached_deposit` / `with_static_gas` /
+/// `with_unused_gas_weight` when the call is built.
+#[derive(Clone, Copy, Debug)]
+pub struct CallConfig {
+    pub deposit: NearToken,
+    pub static_gas: Gas,
     pub gas_weight: u64,
 }
 
-// `AccountId` only implements `BorshSchema` with near-sdk's `abi` feature;
-// its Borsh layout is a `String`.
-impl BorshSchema for CallDescriptor {
-    fn add_definitions_recursively(
-        definitions: &mut std::collections::BTreeMap<borsh::schema::Declaration, borsh::schema::Definition>,
-    ) {
-        use borsh::schema::{Definition, Fields};
-        let fields = Fields::NamedFields(vec![
-            ("receiver_id".into(), String::declaration()),
-            ("method".into(), String::declaration()),
-            ("args".into(), <Vec<u8>>::declaration()),
-            ("deposit".into(), u128::declaration()),
-            ("static_gas".into(), u64::declaration()),
-            ("gas_weight".into(), u64::declaration()),
-        ]);
-        borsh::schema::add_definition(Self::declaration(), Definition::Struct { fields }, definitions);
-        String::add_definitions_recursively(definitions);
-        <Vec<u8>>::add_definitions_recursively(definitions);
-        u128::add_definitions_recursively(definitions);
-        u64::add_definitions_recursively(definitions);
-    }
-
-    fn declaration() -> borsh::schema::Declaration {
-        "NearFlowCallDescriptor".into()
+impl Default for CallConfig {
+    fn default() -> Self {
+        // near-sdk's defaults for ext builders.
+        CallConfig { deposit: NearToken::from_yoctonear(0), static_gas: Gas::from_gas(0), gas_weight: 1 }
     }
 }
 
-impl CallDescriptor {
-    /// Builds the near-sdk promise for this call.
-    pub fn into_promise(self) -> Promise {
-        Promise::new(self.receiver_id).function_call_weight(
-            self.method,
-            self.args,
-            NearToken::from_yoctonear(self.deposit),
-            Gas::from_gas(self.static_gas),
-            GasWeight(self.gas_weight),
-        )
-    }
+type Build = Box<dyn FnOnce(CallConfig) -> Promise>;
+type Markers<R, F, S> = PhantomData<fn() -> (R, F, S)>;
 
-    /// Arguments decoded as JSON, for assertions in tests.
-    pub fn args_json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.args).unwrap_or(serde_json::Value::Null)
+enum Source {
+    Lazy { build: Build, config: CallConfig },
+    Built(Promise),
+}
+
+impl Source {
+    fn build(self) -> Promise {
+        match self {
+            Source::Lazy { build, config } => build(config),
+            Source::Built(p) => p,
+        }
     }
 }
 
-/// A typed cross-contract call returning `R`, serialized with `F`.
+/// Marker: a call started with `ext_awaitable`, whose deposit and gas are set
+/// after the method.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Configurable;
+/// Marker: a call wrapping a `Promise` near-sdk has already built
+/// (`.returns::<R>()` and friends); deposit and gas were set on near-sdk's
+/// builder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prebuilt;
+
+/// A typed cross-contract call returning `R`, decoded with `F`: a thin
+/// wrapper around a (lazily built) `near_sdk::Promise`.
 ///
-/// `.await` it inside a flow to get a [`CallResult<R>`], or
-/// `Result<(), Reverted>` when `R` is `()`. Build one with a
-/// [`#[near_flow::ext]`](macro@crate::ext) interface, or by hand with
-/// [`Call::new`].
-#[must_use = "a call does nothing unless it is `.await`ed, forwarded or detached"]
-pub struct Call<R, F = Json> {
-    descriptor: CallDescriptor,
-    _marker: PhantomData<fn() -> (R, F)>,
+/// `.await` it inside a flow to get a [`CallResult<R>`]. Start one with a
+/// `#[near_flow::ext(..)]` interface (`ext_ft::ext_awaitable(account)`), or
+/// make any `Promise` awaitable with [`PromiseExt::returns`].
+/// `From<Call<R>> for Promise` builds it, so it still composes with `.then` /
+/// `.and` and method returns.
+#[must_use = "a call does nothing unless it is `.await`ed, forwarded, detached or turned into a Promise"]
+pub struct Call<R, F = Json, S = Configurable> {
+    source: Source,
+    max_result_len: Option<usize>,
+    _marker: Markers<R, F, S>,
 }
 
-impl<R, F> Call<R, F> {
-    /// A call of `method` on `receiver_id` with already-serialized `args`.
-    pub fn new(receiver_id: AccountId, method: impl Into<String>, args: Vec<u8>) -> Self {
-        Self {
-            descriptor: CallDescriptor {
-                receiver_id,
-                method: method.into(),
-                args,
-                deposit: 0,
-                static_gas: config::DEFAULT_CALL_GAS.as_gas(),
-                gas_weight: config::DEFAULT_CALL_WEIGHT,
-            },
+impl<R, F> Call<R, F, Configurable> {
+    /// Used by `#[near_flow::ext]`: `build` calls near-sdk's generated
+    /// method with the call's settings.
+    #[doc(hidden)]
+    pub fn __lazy(build: impl FnOnce(CallConfig) -> Promise + 'static) -> Self {
+        Call {
+            source: Source::Lazy { build: Box::new(build), config: CallConfig::default() },
+            max_result_len: None,
             _marker: PhantomData,
         }
     }
 
-    /// Attaches a deposit.
+    fn config(&mut self) -> &mut CallConfig {
+        match &mut self.source {
+            Source::Lazy { config, .. } => config,
+            Source::Built(_) => unreachable!("configurable calls are lazy"),
+        }
+    }
+
+    /// Attaches a deposit (near-sdk's `with_attached_deposit`).
     pub fn deposit(mut self, amount: NearToken) -> Self {
-        self.descriptor.deposit = amount.as_yoctonear();
+        self.config().deposit = amount;
         self
     }
 
-    /// Sets the static minimum gas (an override; by default calls rely on
-    /// their gas weight).
+    /// Sets the static minimum gas (near-sdk's `with_static_gas`). An
+    /// override: by default calls rely on their gas weight.
     pub fn gas(mut self, gas: Gas) -> Self {
-        self.descriptor.static_gas = gas.as_gas();
+        self.config().static_gas = gas;
         self
     }
 
-    /// Sets the NEP-264 weight used to share out unused gas.
+    /// Sets the NEP-264 weight for unused gas (near-sdk's
+    /// `with_unused_gas_weight`).
     pub fn gas_weight(mut self, weight: u64) -> Self {
-        self.descriptor.gas_weight = weight;
+        self.config().gas_weight = weight;
+        self
+    }
+}
+
+impl<R, F, S> Call<R, F, S> {
+    fn from_promise(p: Promise) -> Self {
+        Call { source: Source::Built(p), max_result_len: None, _marker: PhantomData }
+    }
+
+    /// Caps the result length read for this call (default: the contract's
+    /// `#[flows(max_result_len = ..)]`, else the interface method's
+    /// `#[max_result_len(..)]`, else 16 KiB). Longer results are
+    /// [`Unreadable::TooLong`].
+    pub fn max_result_len(mut self, len: usize) -> Self {
+        self.max_result_len = Some(len);
         self
     }
 
-    /// Reinterprets the result as `R2` (for example to read a method that an
-    /// interface declares loosely).
-    pub fn returns<R2>(self) -> Call<R2, F> {
-        Call { descriptor: self.descriptor, _marker: PhantomData }
-    }
-
-    /// The call as data.
-    pub fn descriptor(&self) -> &CallDescriptor {
-        &self.descriptor
+    /// Skips decoding: resolves to the raw bytes. Only
+    /// [`Unreadable::TooLong`] can occur.
+    pub fn raw(self) -> Call<Vec<u8>, Raw, S> {
+        Call { source: self.source, max_result_len: self.max_result_len, _marker: PhantomData }
     }
 
     /// Tail call: `return call.forward()` ends the flow and the caller
-    /// receives the callee's result. Only valid in `return` / tail position
-    /// of a flow.
+    /// receives the callee's result. The flow's locks are released before the
+    /// call runs. Only valid in `return` / tail position of a flow.
     pub fn forward(self) -> Forwarded<R> {
-        Forwarded { descriptor: self.descriptor, _marker: PhantomData }
+        Forwarded { pending: self.into_pending_one(), _marker: PhantomData }
     }
 
-    /// Fire and forget. The call is scheduled from the current receipt and
-    /// nothing waits for it.
+    /// Fire and forget: scheduled from the current receipt, and nothing
+    /// waits for it.
     pub fn detach(self) {
-        crate::__private::record_detached(&self.descriptor);
-        self.descriptor.into_promise().detach();
+        crate::__private::detach(self.source.build());
+    }
+
+    fn into_pending_one(self) -> Pending {
+        Pending { source: self.source, max_result_len: self.max_result_len }
     }
 }
 
-impl<R, F> Call<R, F> {
-    /// Sets JSON arguments.
-    pub fn args_json<A: serde::Serialize>(mut self, args: &A) -> Self {
-        self.descriptor.args = serde_json::to_vec(args).expect("near-flow: failed to serialize JSON args");
-        self
-    }
-
-    /// Sets Borsh arguments.
-    pub fn args_borsh<A: BorshSerialize>(mut self, args: &A) -> Self {
-        self.descriptor.args = borsh::to_vec(args).expect("near-flow: failed to serialize Borsh args");
-        self
+impl<R, F, S> From<Call<R, F, S>> for Promise {
+    fn from(call: Call<R, F, S>) -> Promise {
+        call.source.build()
     }
 }
 
-impl<R, F> std::fmt::Debug for Call<R, F> {
+impl<R, F, S> From<Call<R, F, S>> for PromiseOrValue<R> {
+    fn from(call: Call<R, F, S>) -> PromiseOrValue<R> {
+        PromiseOrValue::Promise(call.source.build())
+    }
+}
+
+impl<R, F, S> std::fmt::Debug for Call<R, F, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Call").field(&self.descriptor).finish()
+        f.debug_struct("Call").field("max_result_len", &self.max_result_len).finish_non_exhaustive()
+    }
+}
+
+/// Makes an untyped `near_sdk::Promise` awaitable, at the end of the chain:
+/// for interfaces you can't annotate and inline-built promises.
+pub trait PromiseExt {
+    /// Decodes the result as JSON (near-sdk's default).
+    fn returns<R>(self) -> Call<R, Json, Prebuilt>;
+    /// Decodes the result as Borsh.
+    fn returns_borsh<R>(self) -> Call<R, Borsh, Prebuilt>;
+    /// Does not decode: resolves to the raw bytes.
+    fn returns_raw(self) -> Call<Vec<u8>, Raw, Prebuilt>;
+}
+
+impl PromiseExt for Promise {
+    fn returns<R>(self) -> Call<R, Json, Prebuilt> {
+        Call::from_promise(self)
+    }
+    fn returns_borsh<R>(self) -> Call<R, Borsh, Prebuilt> {
+        Call::from_promise(self)
+    }
+    fn returns_raw(self) -> Call<Vec<u8>, Raw, Prebuilt> {
+        Call::from_promise(self)
     }
 }
 
 /// The result of [`Call::forward`]; see there.
 #[must_use = "use `return call.forward()` inside a flow"]
 pub struct Forwarded<R> {
-    pub(crate) descriptor: CallDescriptor,
+    pub(crate) pending: Pending,
     _marker: PhantomData<fn() -> R>,
 }
 
-/// Something a flow can `.await`: a call (see [`Call`]) or a [`Join`] of
-/// awaitables.
+/// One call an awaiting step schedules. Not part of the public API.
+#[doc(hidden)]
+pub struct Pending {
+    source: Source,
+    pub(crate) max_result_len: Option<usize>,
+}
+
+impl Pending {
+    pub(crate) fn build(self) -> Promise {
+        self.source.build()
+    }
+}
+
+/// Something a flow can `.await`: a [`Call`] or a [`Join`] of awaitables.
 pub trait Awaitable {
     /// What the flow resumes with.
     type Output;
     /// Appends the calls to schedule, in order.
-    fn into_calls(self, out: &mut Vec<CallDescriptor>);
+    #[doc(hidden)]
+    fn into_pending(self, out: &mut Vec<Pending>);
     /// Reads this awaitable's results, in the same order.
+    #[doc(hidden)]
     fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output;
 }
 
-/// A call whose return value is read: resolves to [`CallResult<R>`].
-pub struct ValueCall<R, F>(Call<R, F>);
-
-/// A call that returns nothing (`Call<()>`): the returned bytes are ignored,
-/// so it resolves to `Result<(), Reverted>`.
-pub struct UnitCall<F>(Call<(), F>);
-
-impl<R: DecodeWith<F>, F> Awaitable for ValueCall<R, F> {
+impl<R: DecodeWith<F>, F, S> Awaitable for Call<R, F, S> {
     type Output = CallResult<R>;
 
-    fn into_calls(self, out: &mut Vec<CallDescriptor>) {
-        out.push(self.0.descriptor);
+    fn into_pending(self, out: &mut Vec<Pending>) {
+        out.push(self.into_pending_one());
     }
 
     fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output {
-        match next_result(results) {
-            RawResult::Successful(bytes) => match R::decode_result(&bytes) {
-                Some(v) => Ok(Ok(v)),
-                None => Ok(Err(Unreadable::Undecodable { raw: bytes })),
-            },
+        match results.next().unwrap_or_else(|| near_sdk::env::panic_str("near-flow: missing promise result"))
+        {
+            RawResult::Successful(bytes) => {
+                Ok(R::decode_result(bytes).map_err(|raw| Unreadable::Undecodable { raw }))
+            }
             RawResult::TooLong(len) => Ok(Err(Unreadable::TooLong(len))),
             RawResult::Failed => Err(Reverted),
         }
-    }
-}
-
-impl<F> Awaitable for UnitCall<F> {
-    type Output = Result<(), Reverted>;
-
-    fn into_calls(self, out: &mut Vec<CallDescriptor>) {
-        out.push(self.0.descriptor);
-    }
-
-    fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output {
-        match next_result(results) {
-            RawResult::Failed => Err(Reverted),
-            RawResult::Successful(_) | RawResult::TooLong(_) => Ok(()),
-        }
-    }
-}
-
-fn next_result(results: &mut dyn Iterator<Item = RawResult>) -> RawResult {
-    results.next().unwrap_or_else(|| near_sdk::env::panic_str("near-flow: missing promise result"))
-}
-
-/// Chooses how an awaited operand resolves, at compile time (autoref
-/// specialization): `Call<()>` → [`UnitCall`], `Call<R>` → [`ValueCall`],
-/// any other [`Awaitable`] → itself. Used by generated code and `join!`.
-#[doc(hidden)]
-pub struct Pick<T>(std::cell::Cell<Option<T>>);
-
-impl<T> Pick<T> {
-    pub fn new(value: T) -> Self {
-        Pick(std::cell::Cell::new(Some(value)))
-    }
-    fn take(&self) -> T {
-        self.0.take().expect("near-flow: picked twice")
-    }
-}
-
-#[doc(hidden)]
-pub trait PickUnit {
-    type Out;
-    fn __flow_pick(&self) -> Self::Out;
-}
-impl<F> PickUnit for &&Pick<Call<(), F>> {
-    type Out = UnitCall<F>;
-    fn __flow_pick(&self) -> UnitCall<F> {
-        UnitCall(self.take())
-    }
-}
-
-#[doc(hidden)]
-pub trait PickValue {
-    type Out;
-    fn __flow_pick(&self) -> Self::Out;
-}
-impl<R, F> PickValue for &Pick<Call<R, F>> {
-    type Out = ValueCall<R, F>;
-    fn __flow_pick(&self) -> ValueCall<R, F> {
-        ValueCall(self.take())
-    }
-}
-
-#[doc(hidden)]
-pub trait PickOther {
-    type Out;
-    fn __flow_pick(&self) -> Self::Out;
-}
-impl<A: Awaitable> PickOther for Pick<A> {
-    type Out = A;
-    fn __flow_pick(&self) -> A {
-        self.take()
     }
 }
 
@@ -384,9 +370,9 @@ macro_rules! impl_join {
             type Output = ($($name::Output,)+);
 
             #[allow(non_snake_case)]
-            fn into_calls(self, out: &mut Vec<CallDescriptor>) {
+            fn into_pending(self, out: &mut Vec<Pending>) {
                 let ($($name,)+) = self.0;
-                $($name.into_calls(out);)+
+                $($name.into_pending(out);)+
             }
 
             fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output {

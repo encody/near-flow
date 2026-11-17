@@ -7,8 +7,8 @@ use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
 use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
 
-#[near_flow::ext]
-trait Svc {
+#[near_flow::ext(ext_svc)]
+pub trait Svc {
     fn get(&self, key: String) -> u64;
     fn put(&mut self, key: String, value: u64);
     fn name(&self) -> String;
@@ -31,7 +31,7 @@ fn add(a: u64, r: CallResult<u64>) -> u64 {
     a + val(r)
 }
 
-#[near_flow::flows]
+#[near_flow::flows(max_result_len = 64)]
 #[near]
 impl Lab {
     #[init]
@@ -45,24 +45,29 @@ impl Lab {
     pub async fn classify(&mut self, svc: AccountId, key: String, mode: u8) -> Result<String, String> {
         let prefix = format!("{key}:");
         let value = match mode {
-            0 => Svc::at(&svc).get(key.clone()).await.map_err(|e| e.to_string())?.unwrap_or(0),
+            0 => ext_svc::ext_awaitable(svc.clone())
+                .get(key.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0),
             1 => {
-                let a = val(Svc::at(&svc).get(key.clone()).await);
-                let b = val(Svc::at(&svc).get(format!("{key}2")).await);
+                let a = val(ext_svc::ext_awaitable(svc.clone()).get(key.clone()).await);
+                let b = val(ext_svc::ext_awaitable(svc.clone()).get(format!("{key}2")).await);
                 a + b
             }
             _ => 7,
         };
         self.log.push(format!("{prefix}{value}"));
-        let name = Svc::at(&svc).name().await.ok().and_then(|r| r.ok()).unwrap_or_default();
+        let name =
+            ext_svc::ext_awaitable(svc.clone()).name().await.ok().and_then(|r| r.ok()).unwrap_or_default();
         Ok(format!("{name}/{prefix}{value}"))
     }
 
     /// A local evaluated before the `.await` in the same statement is
     /// fine: it has the same value either side.
     pub async fn sum_two(&mut self, svc: AccountId) -> u64 {
-        let a = val(Svc::at(&svc).get("a".into()).await);
-        let total = add(a, Svc::at(&svc).get("b".into()).await);
+        let a = val(ext_svc::ext_awaitable(svc.clone()).get("a".into()).await);
+        let total = add(a, ext_svc::ext_awaitable(svc.clone()).get("b".into()).await);
         total
     }
 
@@ -72,10 +77,10 @@ impl Lab {
         if n == 0 {
             self.log.push("zero".into());
         } else if n == 1 {
-            Svc::at(&svc).put("one".into(), 1).await.ok();
+            ext_svc::ext_awaitable(svc.clone()).put("one".into(), 1).await.ok();
             self.log.push("one".into());
         } else {
-            let r = Svc::at(&svc).put("many".into(), n).await;
+            let r = ext_svc::ext_awaitable(svc.clone()).put("many".into(), n).await;
             if r.is_err() {
                 self.log.push("failed".into());
                 return;
@@ -88,9 +93,9 @@ impl Lab {
     /// `?` on `Option` and a mutable local carried across awaits.
     pub async fn maybe(&mut self, svc: AccountId) -> Option<u64> {
         let mut acc = 1u64;
-        let v = Svc::at(&svc).get("x".into()).await.ok()?.ok()?;
+        let v = ext_svc::ext_awaitable(svc.clone()).get("x".into()).await.ok()?.ok()?;
         acc += v;
-        let w = Svc::at(&svc).get("y".into()).await.ok()?.ok()?;
+        let w = ext_svc::ext_awaitable(svc.clone()).get("y".into()).await.ok()?.ok()?;
         acc *= w;
         Some(acc)
     }
@@ -98,12 +103,12 @@ impl Lab {
     /// Holds `n` across two awaits; the step after either may panic.
     pub async fn hold(&mut self, svc: AccountId, n: u64, panic_at: u8) -> Result<u64, String> {
         self.held += n;
-        let _ = Svc::at(&svc).get("1".into()).await;
+        let _ = ext_svc::ext_awaitable(svc.clone()).get("1".into()).await;
         self.log.push("after 1".into());
         if panic_at == 1 {
             panic!("boom at 1");
         }
-        let r = Svc::at(&svc).get("2".into()).await;
+        let r = ext_svc::ext_awaitable(svc.clone()).get("2".into()).await;
         self.log.push("after 2".into());
         if panic_at == 2 {
             panic!("boom at 2");
@@ -115,12 +120,12 @@ impl Lab {
     /// `match` with all three outcomes of a value call.
     pub async fn reserve(&mut self, svc: AccountId, n: u64) -> Result<u64, String> {
         self.held += n;
-        let Ok(()) = Svc::at(&svc).put("k".into(), n).await else {
+        let Ok(_) = ext_svc::ext_awaitable(svc.clone()).put("k".into(), n).await else {
             self.held -= n;
             self.refunded += n;
             return Err("put reverted".into());
         };
-        match Svc::at(&svc).get("k".into()).await {
+        match ext_svc::ext_awaitable(svc.clone()).get("k".into()).await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(_unreadable)) => Err("unreadable; reservation kept".into()),
             Err(Reverted) => {
@@ -140,17 +145,43 @@ impl Lab {
     /// Takes a lock across an `.await`; ends according to `end`.
     pub async fn locked(&mut self, svc: AccountId, key: String, end: u8) -> Result<(), String> {
         self.locks.acquire(&key).map_err(|e| e.to_string())?;
-        let _ = Svc::at(&svc).get(key.clone()).await;
+        let _ = ext_svc::ext_awaitable(svc.clone()).get(key.clone()).await;
         match end {
             0 => Ok(()),
             1 => Err("asked to fail".into()),
             2 => panic!("asked to panic"),
             _ => {
                 self.locks.release(&key);
-                let _ = Svc::at(&svc).get(key).await;
+                let _ = ext_svc::ext_awaitable(svc.clone()).get(key).await;
                 Ok(())
             }
         }
+    }
+
+    /// `.raw()` skips decoding.
+    pub async fn raw_len(&mut self, svc: AccountId) -> Result<u64, String> {
+        let Ok(bytes) = ext_svc::ext_awaitable(svc).name().raw().await else {
+            return Err("reverted".into());
+        };
+        Ok(bytes.map_err(|e| e.to_string())?.len() as u64)
+    }
+
+    /// An inline-built promise with a Borsh result, and a per-call cap.
+    pub async fn borsh_snapshot(&mut self, svc: AccountId, cap: u64) -> Result<u64, String> {
+        let Ok(Ok(v)) = near_sdk::Promise::new(svc)
+            .function_call(
+                "snapshot".to_string(),
+                vec![],
+                near_sdk::NearToken::from_yoctonear(0),
+                near_sdk::Gas::from_tgas(5),
+            )
+            .returns_borsh::<u64>()
+            .max_result_len(cap as usize)
+            .await
+        else {
+            return Err("unavailable".into());
+        };
+        Ok(v)
     }
 
     pub fn is_locked(&self, key: String) -> bool {
@@ -159,7 +190,7 @@ impl Lab {
 
     /// Fire and forget; no await at all.
     pub async fn fire(&mut self, svc: AccountId) -> u8 {
-        Svc::at(&svc).put("x".into(), 1).detach();
+        ext_svc::ext_awaitable(svc.clone()).put("x".into(), 1).detach();
         3
     }
 
@@ -167,9 +198,13 @@ impl Lab {
     pub async fn block_then_tail(&mut self, svc: AccountId) -> Result<u64, String> {
         {
             let k = String::from("k");
-            Svc::at(&svc).put(k, 5).await.map_err(|e| e.to_string())?;
+            let _ = ext_svc::ext_awaitable(svc.clone()).put(k, 5).await.map_err(|e| e.to_string())?;
         }
-        Svc::at(&svc).get("k".into()).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        ext_svc::ext_awaitable(svc.clone())
+            .get("k".into())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -423,4 +458,49 @@ fn undecodable_and_too_long_results() {
     run.resolve(0, Ok(json!("not a number")));
     t.settle();
     assert!(run.error().unwrap().contains("could not be decoded"));
+}
+
+#[test]
+fn raw_results_skip_decoding() {
+    let mut t = tester();
+    let run = t.start(|c| c.raw_len(svc()));
+    run.resolve_raw(0, near_flow::RawResult::Successful(vec![0xff; 10]));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(10));
+}
+
+#[test]
+fn contract_result_cap_applies() {
+    // `#[flows(max_result_len = 64)]` on this impl block.
+    let mut t = tester();
+    let run = t.start(|c| c.raw_len(svc()));
+    run.resolve_raw(0, near_flow::RawResult::Successful(vec![0; 65]));
+    t.settle();
+    assert_eq!(run.error().unwrap(), "the call committed but its result was too long (65 bytes)");
+}
+
+#[test]
+fn borsh_results_and_per_call_caps() {
+    let mut t = tester();
+    let run = t.start(|c| c.borsh_snapshot(svc(), 8));
+    assert_eq!(run.pending_calls()[0].method, "snapshot");
+    run.resolve_raw(0, near_flow::RawResult::Successful(near_sdk::borsh::to_vec(&42u64).unwrap()));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(42));
+
+    // The per-call cap (4) wins over the contract's (64).
+    let run = t.start(|c| c.borsh_snapshot(svc(), 4));
+    run.resolve_raw(0, near_flow::RawResult::Successful(near_sdk::borsh::to_vec(&42u64).unwrap()));
+    t.settle();
+    assert_eq!(run.error().unwrap(), "unavailable");
+}
+
+#[test]
+fn unit_results_decode_strictly() {
+    let mut t = tester();
+    // `put` returns nothing: empty and `null` decode to `()`.
+    let run = t.start(|c| c.reserve(svc(), 1));
+    run.resolve(0, Ok(near_sdk::serde_json::Value::Null));
+    t.settle();
+    assert!(run.is_pending(), "`null` is a committed `()`");
 }

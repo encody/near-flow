@@ -6,8 +6,8 @@ use near_flow::prelude::*;
 use near_sdk::json_types::U128;
 use near_sdk::{env, near, AccountId, PanicOnDefault};
 
-#[near_flow::ext]
-trait Token {
+#[near_flow::ext(ext_token)]
+pub trait Token {
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
@@ -49,7 +49,8 @@ impl Probe {
         self.locks.acquire(&token).map_err(|e| e.to_string())?;
         self.reserved += amount.0;
 
-        let Ok(held) = Token::at(&token).ft_balance_of(env::current_account_id()).await else {
+        let Ok(held) = ext_token::ext_awaitable(token.clone()).ft_balance_of(env::current_account_id()).await
+        else {
             self.reserved -= amount.0;
             self.refunded += amount.0;
             return Err("probe: balance read reverted".into());
@@ -62,5 +63,29 @@ impl Probe {
             "err" => Err("probe: asked to fail".into()),
             _ => held.map_err(|e| e.to_string()),
         }
+    }
+
+    /// Three sequential awaits: finalizers nest three deep and unwind.
+    pub async fn three_reads(&mut self, token: AccountId) -> Result<U128, String> {
+        let me = env::current_account_id();
+        let Ok(Ok(a)) = ext_token::ext_awaitable(token.clone()).ft_balance_of(me.clone()).await else {
+            return Err("read 1 failed".into());
+        };
+        let Ok(Ok(b)) = ext_token::ext_awaitable(token.clone()).ft_balance_of(me.clone()).await else {
+            return Err("read 2 failed".into());
+        };
+        let Ok(Ok(c)) = ext_token::ext_awaitable(token).ft_balance_of(me).await else {
+            return Err("read 3 failed".into());
+        };
+        Ok(U128(a.0 + b.0 + c.0))
+    }
+
+    /// An `.await`, then a tail call: the forwarded result goes through
+    /// `__flow_wrap` and the finalizer back to the caller.
+    pub async fn read_then_forward(&mut self, token: AccountId, forward_to: AccountId) -> U128 {
+        let me = env::current_account_id();
+        let _ = ext_token::ext_awaitable(token).ft_balance_of(me.clone()).await;
+        self.writes += 1;
+        return ext_token::ext_awaitable(forward_to).ft_balance_of(me).forward();
     }
 }

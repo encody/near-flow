@@ -12,10 +12,10 @@
 //! finalize methods so that no callback has to be written by hand.
 //!
 //! ```ignore
-//! #[near_flow::ext(json)]
+//! #[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
 //! trait FungibleToken {
-//!     #[payable]
 //!     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+//!     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 //! }
 //!
 //! #[near_flow::flows]
@@ -25,10 +25,10 @@
 //!         let user = env::predecessor_account_id();
 //!         self.debit(&user, &token, amount.0)?;                    // the contract's own balance logic
 //!
-//!         let Ok(()) = FungibleToken::at(&token)
-//!             .ft_transfer(user.clone(), amount, None)
-//!             .deposit(ONE_YOCTO)
-//!             .await                                               // receipt boundary; user, token, amount travel with the flow
+//!         let Ok(_) = ext_ft::ext_awaitable(token.clone())         // typed sibling of near-sdk's ext()
+//!             .ft_transfer(user.clone(), amount, None)             // pick the method
+//!             .deposit(ONE_YOCTO)                                  // then configure the call
+//!             .await                                               // receipt boundary; Ok(_): committed, return value ignored
 //!         else {
 //!             self.credit(&user, &token, amount.0);                // reverted: refund, in plain sight
 //!             return Err(WithdrawError::TransferFailed);
@@ -43,16 +43,16 @@
 pub mod __private;
 mod call;
 mod locks;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 mod tester;
 
 pub use call::{
-    Awaitable, Borsh, Call, CallDescriptor, CallResult, DecodeWith, Forwarded, Join, Json, Reverted,
-    UnitCall, Unreadable, ValueCall,
+    Awaitable, Borsh, Call, CallConfig, CallResult, Configurable, DecodeWith, Forwarded, Join, Json,
+    Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
 };
 pub use locks::{Locked, Locks};
-#[cfg(not(target_arch = "wasm32"))]
-pub use tester::{FlowRun, FlowTester, RunOutcome};
+#[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
 
 pub use near_flow_macros::{ext, flows};
 
@@ -73,36 +73,44 @@ pub const ONE_YOCTO: near_sdk::NearToken = near_sdk::NearToken::from_yoctonear(1
 #[macro_export]
 macro_rules! join {
     ($($call:expr),+ $(,)?) => {
-        $crate::Join(($({
-            #[allow(unused_imports)]
-            use $crate::__private::{PickOther as _, PickUnit as _, PickValue as _};
-            (&&&$crate::__private::Pick::new($call)).__flow_pick()
-        },)+))
+        $crate::Join(($($call,)+))
     };
 }
 
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, Call, CallResult, Join, Locked, Locks, Reverted, Unreadable, ONE_YOCTO,
+        ext, flows, join, Call, CallResult, Join, Locked, Locks, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
     };
 }
 
 #[cfg(target_arch = "wasm32")]
-mod reject_export {
+mod exports {
+    use near_sdk::env;
+
+    fn require_private(method: &str) {
+        if env::predecessor_account_id() != env::current_account_id() {
+            env::panic_str(&format!("Method {method} is private"));
+        }
+    }
+
     /// The single, contract-wide `__flow_reject` method.
     ///
-    /// Finalizers schedule a call to it when a flow fails, so that the caller
-    /// of the flow observes a failed receipt *after* the flow's own state
-    /// changes (including any refund) have committed. It always panics.
+    /// The outermost finalizer schedules it when a flow fails, so that the
+    /// caller observes a failed receipt *after* the flow's own state changes
+    /// (including any refund) have committed. It always panics.
     #[no_mangle]
     pub extern "C" fn __flow_reject() {
-        use near_sdk::env;
-        if env::predecessor_account_id() != env::current_account_id() {
-            env::panic_str("Method __flow_reject is private");
-        }
+        require_private("__flow_reject");
         let input = env::input().unwrap_or_default();
-        let message = String::from_utf8_lossy(&input);
-        env::panic_str(&message);
+        env::panic_str(&String::from_utf8_lossy(&input));
+    }
+
+    /// The single, contract-wide `__flow_wrap` method: follows a forwarded
+    /// call and turns its result into a `FlowOutcome` for the finalizers.
+    #[no_mangle]
+    pub extern "C" fn __flow_wrap() {
+        require_private("__flow_wrap");
+        crate::__private::wrap();
     }
 }

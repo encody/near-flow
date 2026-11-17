@@ -146,10 +146,17 @@ async fn on_chain_flows() -> anyhow::Result<()> {
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "20");
 
+    // near-sdk's untyped builder, made awaitable with `.returns::<U128>()`.
+    let res = env.call("holdings_untyped", json!({ "token": env.ft.id() })).await?;
+    assert!(res.is_success(), "{res:#?}");
+    assert_eq!(res.json::<String>()?, "20");
+
     // Generated callbacks are private.
     let res = env.call("__flow_withdraw_finalize", json!({})).await?;
     assert!(res.is_failure());
     let res = env.call("__flow_reject", json!({})).await?;
+    assert!(failure_text(&res).contains("private"), "{}", failure_text(&res));
+    let res = env.call("__flow_wrap", json!({})).await?;
     assert!(failure_text(&res).contains("private"), "{}", failure_text(&res));
 
     let _ = NearToken::from_yoctonear(0);
@@ -210,5 +217,55 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "42");
     assert_eq!(state().await?, (("15".into(), "4".into(), 2), false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    ft.call("mint")
+        .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
+        .transact()
+        .await?
+        .into_result()?;
+    let user = worker.dev_create_account().await?;
+
+    // Depth 3: the value comes back through three nested finalizers.
+    let res = user
+        .call(probe.id(), "three_reads")
+        .args_json(json!({ "token": ft.id() }))
+        .max_gas()
+        .transact()
+        .await?;
+    assert!(res.is_success(), "{res:#?}");
+    assert_eq!(res.json::<String>()?, "126");
+
+    // `.forward()` after an `.await`: `__flow_wrap`, then the outermost
+    // finalizer returns the callee's bytes.
+    let res = user
+        .call(probe.id(), "read_then_forward")
+        .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
+        .max_gas()
+        .transact()
+        .await?;
+    assert!(res.is_success(), "{res:#?}");
+    assert_eq!(res.json::<String>()?, "42");
+
+    // A forwarded call that reverts: the caller sees a failure, and the
+    // step's own write committed.
+    let res = user
+        .call(probe.id(), "read_then_forward")
+        .args_json(json!({ "token": ft.id(), "forward_to": probe.id() }))
+        .max_gas()
+        .transact()
+        .await?;
+    assert!(res.is_failure(), "{res:#?}");
+    assert!(failure_text(&res).contains("forwarded call reverted"), "{}", failure_text(&res));
+    let s: (String, String, u64) = probe.view("state").await?.json()?;
+    assert_eq!(s.2, 2);
     Ok(())
 }

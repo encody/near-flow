@@ -13,10 +13,8 @@ pub use near_sdk;
 pub use serde;
 pub use serde_json;
 
-use crate::call::{Awaitable, CallDescriptor, Forwarded};
+use crate::call::{Awaitable, Forwarded, Pending};
 use crate::config;
-
-pub use crate::call::{Pick, PickOther, PickUnit, PickValue};
 
 /// A suspended flow: which step to run next and the locals that live across
 /// the `.await`, one Borsh blob each.
@@ -29,19 +27,30 @@ pub struct Continuation {
     /// `SCHEMA_HASH` of the step's layout.
     pub schema: [u8; 8],
     pub vars: Vec<Vec<u8>>,
+    /// Length cap for each awaited call's result, in order.
+    pub caps: Vec<u32>,
 }
 
-/// What a resume step tells its finalizer to do.
+/// Arguments of a finalizer.
 #[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq)]
-pub enum StepOutcome {
-    /// Schedule `calls`, then resume with `next`, then finalize.
-    Await { calls: Vec<CallDescriptor>, next: Continuation },
-    /// Tail call; the caller receives the callee's result.
-    Forward(CallDescriptor),
-    /// The flow finished; the payload is the JSON return value.
+pub struct FinalizeArgs {
+    pub flow: u64,
+    /// The step whose resume receipt this finalizer follows.
+    pub step: u16,
+    /// Only the outermost finalizer (attached by the entry method) reports
+    /// to the caller.
+    pub outermost: bool,
+}
+
+/// How a flow ended, passed up from finalizer to finalizer as an ordinary
+/// successful value.
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq)]
+pub enum FlowOutcome {
+    /// The bytes the caller receives: the encoded return value, or a
+    /// forwarded call's result.
     Done(Vec<u8>),
-    /// The flow returned `Err`; the payload is the error message.
-    Fail(Vec<u8>),
+    /// The flow's error, a panic, or a forwarded call that reverted.
+    Failed(Vec<u8>),
 }
 
 /// The raw result of one awaited call.
@@ -55,16 +64,23 @@ pub enum RawResult {
 /// How a generated step function exits.
 pub enum Exit<R> {
     Return(R),
-    Await { calls: Vec<CallDescriptor>, next: Continuation },
-    Forward(CallDescriptor),
-    Aborted,
+    Await { calls: Vec<Pending>, next: Continuation },
+    Forward(Pending),
 }
 
 /// A step's result with the flow's success value still typed.
 pub enum Outcome<T> {
-    Await { calls: Vec<CallDescriptor>, next: Continuation },
-    Forward(CallDescriptor),
+    Await { calls: Vec<Pending>, next: Continuation },
+    Forward(Pending),
     Done(T),
+    Fail(String),
+}
+
+/// A step's result with the success value encoded (JSON).
+pub enum StepResult {
+    Await { calls: Vec<Pending>, next: Continuation },
+    Forward(Pending),
+    Done(Vec<u8>),
     Fail(String),
 }
 
@@ -74,7 +90,7 @@ pub fn returning<R>(value: R) -> Exit<R> {
 }
 
 /// `return call.forward()` inside a flow.
-pub fn forwarding<R>(call: CallDescriptor) -> Exit<R> {
+pub fn forwarding<R>(call: Pending) -> Exit<R> {
     Exit::Forward(call)
 }
 
@@ -94,8 +110,7 @@ impl<R> Exit<R> {
                 Err(e) => Outcome::Fail(e),
             },
             Exit::Await { calls, next } => Outcome::Await { calls, next },
-            Exit::Forward(d) => Outcome::Forward(d),
-            Exit::Aborted => env::panic_str("near-flow: unexpected abort exit"),
+            Exit::Forward(p) => Outcome::Forward(p),
         }
     }
 }
@@ -123,15 +138,15 @@ impl<E: std::fmt::Debug> ViaDebug for ErrorMessage<'_, E> {
 }
 
 impl<T: serde::Serialize> Outcome<T> {
-    pub fn into_step_outcome(self) -> StepOutcome {
+    pub fn into_step_result(self) -> StepResult {
         match self {
-            Outcome::Await { calls, next } => StepOutcome::Await { calls, next },
-            Outcome::Forward(d) => StepOutcome::Forward(d),
-            Outcome::Done(v) => StepOutcome::Done(
+            Outcome::Await { calls, next } => StepResult::Await { calls, next },
+            Outcome::Forward(p) => StepResult::Forward(p),
+            Outcome::Done(v) => StepResult::Done(
                 serde_json::to_vec(&v)
                     .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize result")),
             ),
-            Outcome::Fail(msg) => StepOutcome::Fail(msg.into_bytes()),
+            Outcome::Fail(msg) => StepResult::Fail(msg),
         }
     }
 }
@@ -147,8 +162,8 @@ pub struct FlowMeta {
 
 impl FlowMeta {
     /// The continuation for `step`, carrying the current flow id.
-    pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>) -> Continuation {
-        Continuation { flow: current_flow(), step, schema: self.schemas[step as usize], vars }
+    pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>, caps: Vec<u32>) -> Continuation {
+        Continuation { flow: current_flow(), step, schema: self.schemas[step as usize], vars, caps }
     }
 
     pub fn schema_matches(&self, cont: &Continuation) -> bool {
@@ -157,10 +172,10 @@ impl FlowMeta {
 }
 
 /// Function pointers into one flow's generated code, for the runtime and for
-/// [`crate::FlowTester`].
+/// the tester.
 pub struct FlowHandle<C> {
     pub meta: &'static FlowMeta,
-    pub resume: fn(&mut C, Continuation, Vec<RawResult>) -> StepOutcome,
+    pub resume: fn(&mut C, Continuation, Vec<RawResult>) -> StepResult,
 }
 
 impl<C> Clone for FlowHandle<C> {
@@ -216,17 +231,27 @@ pub fn resume_awaitable<A: Awaitable>(
     A::resume(results)
 }
 
-pub fn await_calls<A: Awaitable>(a: A) -> Vec<CallDescriptor> {
+/// The calls an `.await` schedules, and each one's result length cap: the
+/// call's own, else the contract's (`#[flows(max_result_len = ..)]`), else
+/// the default.
+pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>) -> (Vec<Pending>, Vec<u32>) {
     let mut calls = Vec::new();
-    a.into_calls(&mut calls);
+    a.into_pending(&mut calls);
     if calls.is_empty() {
         env::panic_str("near-flow: nothing to await");
     }
-    calls
+    let caps = calls
+        .iter()
+        .map(|p| {
+            let cap = p.max_result_len.or(contract_cap).unwrap_or(config::MAX_RESULT_LEN);
+            u32::try_from(cap).unwrap_or(u32::MAX)
+        })
+        .collect();
+    (calls, caps)
 }
 
-pub fn forward_descriptor<T>(f: Forwarded<T>) -> CallDescriptor {
-    f.descriptor
+pub fn forward_pending<T>(f: Forwarded<T>) -> Pending {
+    f.pending
 }
 
 // ---------------------------------------------------------------------------
@@ -336,39 +361,35 @@ fn current_account() -> near_sdk::AccountId {
     env::current_account_id()
 }
 
-/// `calls` (joined), then resume with `next`, then finalize with `next`.
-fn schedule_step(meta: &FlowMeta, calls: Vec<CallDescriptor>, next: Continuation) -> Promise {
-    let mut calls = calls.into_iter().map(CallDescriptor::into_promise);
-    let first = calls.next().unwrap_or_else(|| env::panic_str("near-flow: nothing to await"));
-    let joined = calls.fold(first, Promise::and);
-    let args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
-    let resume = Promise::new(current_account()).function_call_weight(
-        meta.resume_method,
-        args.clone(),
-        NearToken::from_yoctonear(0),
-        config::RESUME_GAS,
-        GasWeight(config::RESUME_WEIGHT),
-    );
-    let finalize = Promise::new(current_account()).function_call_weight(
-        meta.finalize_method,
+/// A call to one of this contract's own generated methods.
+fn own_call(method: &str, args: Vec<u8>, gas: near_sdk::Gas, weight: u64) -> Promise {
+    Promise::new(current_account()).function_call_weight(
+        method.to_owned(),
         args,
         NearToken::from_yoctonear(0),
-        config::FINALIZE_GAS,
-        GasWeight(config::FINALIZE_WEIGHT),
-    );
+        gas,
+        GasWeight(weight),
+    )
+}
+
+/// `calls` (joined), then resume with `next`, then a finalizer for it.
+/// Returns the finalizer, which the caller returns with `promise_return`.
+fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outermost: bool) -> Promise {
+    let mut calls = calls.into_iter().map(Pending::build);
+    let first = calls.next().unwrap_or_else(|| env::panic_str("near-flow: nothing to await"));
+    let joined = calls.fold(first, Promise::and);
+    let finalize_args = FinalizeArgs { flow: next.flow, step: next.step, outermost };
+    let resume_args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
+    let resume = own_call(meta.resume_method, resume_args, config::RESUME_GAS, config::RESUME_WEIGHT);
+    let finalize =
+        own_call(meta.finalize_method, borsh::to_vec(&finalize_args).unwrap(), config::FINALIZE_GAS, 0);
     joined.then(resume).then(finalize)
 }
 
 /// A receipt that fails with `message`, so the flow's caller sees a failure
 /// after the flow's own state has committed.
 fn reject(message: &[u8]) -> Promise {
-    Promise::new(current_account()).function_call_weight(
-        "__flow_reject",
-        message.to_vec(),
-        NearToken::from_yoctonear(0),
-        config::REJECT_GAS,
-        GasWeight(0),
-    )
+    own_call("__flow_reject", message.to_vec(), config::REJECT_GAS, 0)
 }
 
 /// Called by the public entry method after step 0.
@@ -376,28 +397,36 @@ pub fn entry<C: 'static, T: serde::Serialize>(
     handle: FlowHandle<C>,
     outcome: Outcome<T>,
 ) -> PromiseOrValue<T> {
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::tester::record_start(handle, &outcome);
+    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+    if crate::tester::active() {
+        return crate::tester::record_start(handle, outcome);
+    }
 
     match outcome {
         Outcome::Done(v) => PromiseOrValue::Value(v),
         // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
         // does: nothing external has happened yet.
         Outcome::Fail(msg) => env::panic_str(&msg),
-        Outcome::Await { calls, next } => PromiseOrValue::Promise(schedule_step(handle.meta, calls, next)),
-        Outcome::Forward(d) => PromiseOrValue::Promise(d.into_promise()),
+        Outcome::Await { calls, next } => {
+            PromiseOrValue::Promise(schedule_step(handle.meta, calls, next, true))
+        }
+        // No finalizer above step 0: the caller receives the callee's result
+        // directly. (The flow's locks were released when step 0 ended.)
+        Outcome::Forward(p) => PromiseOrValue::Promise(p.build()),
     }
 }
 
-/// Reads the results of the awaited calls in a resume receipt.
-pub fn read_results() -> Vec<RawResult> {
+/// Reads the results of the awaited calls in a resume receipt, each with its
+/// length cap.
+pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
     (0..env::promise_results_count())
-        .map(|i| match env::promise_result_checked(i, config::MAX_RESULT_LEN) {
-            Ok(bytes) => RawResult::Successful(bytes),
-            Err(PromiseError::Failed) => RawResult::Failed,
-            Err(PromiseError::TooLong(len)) => RawResult::TooLong(len),
-            #[allow(unreachable_patterns)]
-            Err(_) => RawResult::Failed,
+        .map(|i| {
+            let cap = caps.get(i as usize).map(|&c| c as usize).unwrap_or(config::MAX_RESULT_LEN);
+            match env::promise_result_checked(i, cap) {
+                Ok(bytes) => RawResult::Successful(bytes),
+                Err(PromiseError::TooLong(len)) => RawResult::TooLong(len),
+                Err(_) => RawResult::Failed,
+            }
         })
         .collect()
 }
@@ -413,43 +442,64 @@ pub fn check_schema(meta: &FlowMeta, cont: &Continuation) {
     }
 }
 
-/// The finalizer: judges the step's outcome and schedules whatever comes next.
-pub fn finalize<C>(_contract: &mut C, handle: FlowHandle<C>, cont: Continuation) {
-    let meta = handle.meta;
+fn return_outcome(outcome: &FlowOutcome) {
+    env::value_return(borsh::to_vec(outcome).unwrap());
+}
+
+/// The end of a resume receipt: schedule the next call (returning its
+/// finalizer), or report how the flow ended.
+pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
+    match result {
+        StepResult::Await { calls, next } => schedule_step(meta, calls, next, false).as_return().detach(),
+        StepResult::Forward(p) => {
+            p.build().then(own_call("__flow_wrap", Vec::new(), config::WRAP_GAS, 0)).as_return().detach()
+        }
+        StepResult::Done(bytes) => return_outcome(&FlowOutcome::Done(bytes)),
+        StepResult::Fail(msg) => return_outcome(&FlowOutcome::Failed(msg.into_bytes())),
+    }
+}
+
+/// A finalizer: reads its resume step's result (re-routed through any
+/// finalizers below), catches a panic, and passes the outcome up, or, if
+/// outermost, reports it to the caller.
+pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
     let outcome = match env::promise_result_checked(0, usize::MAX) {
-        Ok(bytes) => StepOutcome::try_from_slice(&bytes).ok(),
+        Ok(bytes) => FlowOutcome::try_from_slice(&bytes).ok(),
         Err(_) => None,
     };
+    let outcome = outcome.unwrap_or_else(|| {
+        // The step panicked and its changes were reverted. Compensation lives
+        // in flow code, so there is nothing to undo here: release the flow's
+        // locks and report the failure.
+        crate::locks::release_flow(args.flow);
+        FlowOutcome::Failed(
+            format!("near-flow: flow `{}` failed: step {} panicked", meta.name, args.step).into_bytes(),
+        )
+    });
+    if !args.outermost {
+        return return_outcome(&outcome);
+    }
     match outcome {
-        Some(outcome) => act(meta, outcome),
-        None => {
-            // The step panicked and its changes were reverted. Compensation
-            // lives in flow code, so there is nothing to undo here: release
-            // the flow's locks and report the failure.
-            crate::locks::release_flow(cont.flow);
-            let msg = format!("near-flow: flow `{}` failed: step {} panicked", meta.name, cont.step);
-            reject(msg.as_bytes()).as_return().detach();
-        }
+        FlowOutcome::Done(bytes) => env::value_return(&bytes),
+        FlowOutcome::Failed(msg) => reject(&msg).as_return().detach(),
     }
 }
 
-fn act(meta: &FlowMeta, outcome: StepOutcome) {
-    match outcome {
-        StepOutcome::Await { calls, next } => {
-            schedule_step(meta, calls, next).as_return().detach();
-        }
-        StepOutcome::Forward(d) => {
-            d.into_promise().as_return().detach();
-        }
-        StepOutcome::Done(bytes) => env::value_return(&bytes),
-        StepOutcome::Fail(msg) => {
-            reject(&msg).as_return().detach();
-        }
-    }
+/// Body of the contract-wide `__flow_wrap`: turns a forwarded call's result
+/// into a `FlowOutcome`.
+pub fn wrap() {
+    let outcome = match env::promise_result_checked(0, usize::MAX) {
+        Ok(bytes) => FlowOutcome::Done(bytes),
+        Err(_) => FlowOutcome::Failed(b"near-flow: the forwarded call reverted".to_vec()),
+    };
+    return_outcome(&outcome);
 }
 
-/// Records a detached call for [`crate::FlowTester`].
-pub fn record_detached(_d: &CallDescriptor) {
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::tester::record_detached(_d);
+/// Schedules a detached call (recorded by the tester).
+pub fn detach(p: Promise) {
+    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+    if crate::tester::active() {
+        return crate::tester::record_detached(p);
+    }
+    p.detach();
 }

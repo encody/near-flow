@@ -440,7 +440,7 @@ impl Rewriter {
         let span = value.span();
         Some(quote_spanned! {span=>
             return ::near_flow::__private::forwarding(
-                ::near_flow::__private::forward_descriptor::<#ok_ty>(#value)
+                ::near_flow::__private::forward_pending::<#ok_ty>(#value)
             )
         })
     }

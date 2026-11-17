@@ -4,57 +4,159 @@
 //! full control over call results, interleaved transactions and panics.
 
 use std::any::Any;
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
+use near_sdk::mock::MockAction;
+use near_sdk::{AccountId, Promise, PromiseOrValue};
 
-use crate::__private::{Continuation, FlowHandle, Outcome, RawResult, StepOutcome};
-use crate::{CallDescriptor, Reverted, Unreadable};
+use crate::__private::{Continuation, FlowHandle, Outcome, RawResult, StepResult};
+use crate::call::Pending;
+use crate::{Reverted, Unreadable};
+
+/// One function call a flow scheduled, as recorded by near-sdk's mocked
+/// blockchain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallInfo {
+    pub receiver_id: AccountId,
+    pub method: String,
+    pub args: Vec<u8>,
+    /// Attached deposit in yoctoNEAR.
+    pub deposit: u128,
+    /// Static gas in gas units.
+    pub static_gas: u64,
+    /// NEP-264 weight for unused gas.
+    pub gas_weight: u64,
+}
+
+impl CallInfo {
+    /// Arguments decoded as JSON, for assertions.
+    pub fn args_json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.args).unwrap_or(serde_json::Value::Null)
+    }
+}
 
 struct Started {
     handle: Box<dyn Any>,
     flow: &'static str,
-    outcome: StepOutcome,
+    state: RunState,
 }
 
 thread_local! {
-    static RECORDING: RefCell<Option<Vec<Started>>> = const { RefCell::new(None) };
-    static DETACHED: RefCell<Vec<CallDescriptor>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static RECORDING: RefCell<Vec<Started>> = const { RefCell::new(Vec::new()) };
+    static DETACHED: RefCell<Vec<CallInfo>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn record_start<C: 'static, T: serde::Serialize>(handle: FlowHandle<C>, outcome: &Outcome<T>) {
-    RECORDING.with(|r| {
-        if let Some(started) = r.borrow_mut().as_mut() {
-            let outcome = match outcome {
-                Outcome::Await { calls, next } => {
-                    StepOutcome::Await { calls: calls.clone(), next: next.clone() }
-                }
-                Outcome::Forward(d) => StepOutcome::Forward(d.clone()),
-                Outcome::Done(v) => StepOutcome::Done(serde_json::to_vec(v).expect("serialize result")),
-                Outcome::Fail(m) => StepOutcome::Fail(m.clone().into_bytes()),
-            };
-            started.push(Started { handle: Box::new(handle), flow: handle.meta.name, outcome });
+/// Whether a `FlowTester` is driving the current call: the runtime then
+/// records calls instead of chaining resume and finalize receipts.
+pub(crate) fn active() -> bool {
+    ACTIVE.with(Cell::get)
+}
+
+struct Activate(bool);
+impl Activate {
+    fn new() -> Self {
+        Activate(ACTIVE.with(|a| a.replace(true)))
+    }
+}
+impl Drop for Activate {
+    fn drop(&mut self) {
+        ACTIVE.with(|a| a.set(self.0));
+    }
+}
+
+/// Builds `p` in the mocked blockchain and reads back the call it made (the
+/// last receipt it created: the one whose result is awaited).
+fn capture(p: Promise) -> CallInfo {
+    let before = near_sdk::test_utils::get_created_receipts().len();
+    drop(p);
+    let receipts = near_sdk::test_utils::get_created_receipts();
+    let receipt = receipts[before..].last().expect("near-flow: the awaited promise created no receipt");
+    let mut info = CallInfo {
+        receiver_id: receipt.receiver_id.clone(),
+        method: String::new(),
+        args: Vec::new(),
+        deposit: 0,
+        static_gas: 0,
+        gas_weight: 0,
+    };
+    for action in &receipt.actions {
+        if let MockAction::FunctionCallWeight {
+            method_name,
+            args,
+            attached_deposit,
+            prepaid_gas,
+            gas_weight,
+            ..
+        } = action
+        {
+            info.method = String::from_utf8_lossy(method_name).into_owned();
+            info.args = args.clone();
+            info.deposit = attached_deposit.as_yoctonear();
+            info.static_gas = prepaid_gas.as_gas();
+            info.gas_weight = gas_weight.0;
         }
-    });
+    }
+    info
 }
 
-pub(crate) fn record_detached(d: &CallDescriptor) {
-    DETACHED.with(|v| v.borrow_mut().push(d.clone()));
+fn capture_all(calls: Vec<Pending>) -> Vec<CallInfo> {
+    calls.into_iter().map(|p| capture(p.build())).collect()
+}
+
+pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
+    handle: FlowHandle<C>,
+    outcome: Outcome<T>,
+) -> PromiseOrValue<T> {
+    let (state, ret) = match outcome {
+        Outcome::Done(v) => {
+            let bytes = serde_json::to_vec(&v).expect("serialize result");
+            (RunState::Finished(RunOutcome::Done(bytes)), Some(v))
+        }
+        Outcome::Fail(m) => (RunState::Finished(RunOutcome::Failed(m)), None),
+        Outcome::Await { calls, next } => {
+            let calls = capture_all(calls);
+            let results = vec![None; calls.len()];
+            (RunState::Pending { calls, next, results }, None)
+        }
+        Outcome::Forward(p) => (RunState::Finished(RunOutcome::Forwarded(capture(p.build()))), None),
+    };
+    let failed = matches!(state, RunState::Finished(RunOutcome::Failed(_)));
+    let message = match &state {
+        RunState::Finished(RunOutcome::Failed(m)) => m.clone(),
+        _ => String::new(),
+    };
+    RECORDING
+        .with(|r| r.borrow_mut().push(Started { handle: Box::new(handle), flow: handle.meta.name, state }));
+    if failed {
+        // `Err` in step 0 reverts the transaction.
+        near_sdk::env::panic_str(&message);
+    }
+    match ret {
+        Some(v) => PromiseOrValue::Value(v),
+        None => PromiseOrValue::Promise(Promise::new(near_sdk::env::current_account_id())),
+    }
+}
+
+pub(crate) fn record_detached(p: Promise) {
+    let info = capture(p);
+    DETACHED.with(|v| v.borrow_mut().push(info));
 }
 
 /// Where a flow run stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
     /// Waiting for the results of these calls.
-    Pending { calls: Vec<CallDescriptor> },
+    Pending { calls: Vec<CallInfo> },
     /// Finished; the JSON value the caller receives.
     Done(Vec<u8>),
     /// Failed: the flow returned `Err`, or a step panicked.
     Failed(String),
     /// Ended with a tail call; the caller receives this call's result.
-    Forwarded(CallDescriptor),
+    Forwarded(CallInfo),
 }
 
 struct Run<C> {
@@ -64,7 +166,7 @@ struct Run<C> {
 }
 
 enum RunState {
-    Pending { calls: Vec<CallDescriptor>, next: Continuation, results: Vec<Option<RawResult>> },
+    Pending { calls: Vec<CallInfo>, next: Continuation, results: Vec<Option<RawResult>> },
     Finished(RunOutcome),
 }
 
@@ -81,7 +183,7 @@ struct Inner<C> {
 /// let mut t = FlowTester::new(contract);
 /// let run = t.start(|c| c.withdraw(tok.clone(), U128(100)));
 /// t.interleave(|c| c.withdraw(tok.clone(), U128(100)));   // a concurrent transaction
-/// run.resolve(0, Err(Reverted));
+/// run.revert(0);
 /// t.settle();
 /// assert_eq!(t.contract().balance_of(&user, &tok), 100);  // the else branch refunded the user
 ///
@@ -128,7 +230,8 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     }
 
     fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Vec<FlowRun<C>>) {
-        let prev = RECORDING.with(|r| r.borrow_mut().replace(Vec::new()));
+        let _active = Activate::new();
+        let prev = RECORDING.with(|r| std::mem::take(&mut *r.borrow_mut()));
         let out = {
             let mut inner = self.inner.borrow_mut();
             let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
@@ -136,13 +239,12 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 Ok(out) => Some(out),
                 Err(p) => {
                     // A flow that returned `Err` in step 0 reverts its
-                    // transaction: restore the contract and report the run
-                    // as failed. Any other panic propagates.
+                    // transaction: restore the contract and report the run as
+                    // failed. Any other panic propagates.
                     let failed_start = RECORDING.with(|r| {
                         r.borrow()
-                            .as_ref()
-                            .and_then(|v| v.last())
-                            .is_some_and(|s| matches!(s.outcome, StepOutcome::Fail(_)))
+                            .last()
+                            .is_some_and(|s| matches!(s.state, RunState::Finished(RunOutcome::Failed(_))))
                     });
                     if !failed_start {
                         RECORDING.with(|r| *r.borrow_mut() = prev);
@@ -154,7 +256,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 }
             }
         };
-        let started = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), prev)).unwrap_or_default();
+        let started = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), prev));
         let mut runs = Vec::new();
         let mut inner = self.inner.borrow_mut();
         for s in started {
@@ -162,8 +264,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 .handle
                 .downcast::<FlowHandle<C>>()
                 .expect("near-flow: a flow of another contract type was started inside the tester");
-            let state = state_from_outcome(s.outcome);
-            inner.runs.push(Run { flow: s.flow, handle, state });
+            inner.runs.push(Run { flow: s.flow, handle, state: s.state });
             runs.push(FlowRun { inner: Rc::clone(&self.inner), id: inner.runs.len() - 1 });
         }
         (out, runs)
@@ -235,22 +336,21 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     }
 
     /// Calls detached (fire-and-forget) since the last call to this method.
-    pub fn take_detached(&mut self) -> Vec<CallDescriptor> {
+    pub fn take_detached(&mut self) -> Vec<CallInfo> {
         DETACHED.with(|v| std::mem::take(&mut *v.borrow_mut()))
     }
 }
 
-fn state_from_outcome(outcome: StepOutcome) -> RunState {
-    match outcome {
-        StepOutcome::Await { calls, next } => {
+fn state_from_result(result: StepResult) -> RunState {
+    match result {
+        StepResult::Await { calls, next } => {
+            let calls = capture_all(calls);
             let results = vec![None; calls.len()];
             RunState::Pending { calls, next, results }
         }
-        StepOutcome::Forward(d) => RunState::Finished(RunOutcome::Forwarded(d)),
-        StepOutcome::Done(v) => RunState::Finished(RunOutcome::Done(v)),
-        StepOutcome::Fail(m) => {
-            RunState::Finished(RunOutcome::Failed(String::from_utf8_lossy(&m).into_owned()))
-        }
+        StepResult::Forward(p) => RunState::Finished(RunOutcome::Forwarded(capture(p.build()))),
+        StepResult::Done(v) => RunState::Finished(RunOutcome::Done(v)),
+        StepResult::Fail(m) => RunState::Finished(RunOutcome::Failed(m)),
     }
 }
 
@@ -272,7 +372,21 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
     let (next, results) =
         match std::mem::replace(&mut run.state, RunState::Finished(RunOutcome::Failed(String::new()))) {
             RunState::Pending { next, results, .. } => {
-                (next, results.into_iter().map(Option::unwrap).collect::<Vec<_>>())
+                // As `read_results` does on chain: apply each call's length cap.
+                let results = results
+                    .into_iter()
+                    .map(Option::unwrap)
+                    .enumerate()
+                    .map(|(i, r)| match r {
+                        RawResult::Successful(b)
+                            if next.caps.get(i).is_some_and(|&cap| b.len() > cap as usize) =>
+                        {
+                            RawResult::TooLong(b.len())
+                        }
+                        other => other,
+                    })
+                    .collect::<Vec<_>>();
+                (next, results)
             }
             RunState::Finished(o) => {
                 run.state = RunState::Finished(o);
@@ -288,11 +402,12 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
         Some("simulated panic".to_owned())
     } else {
         let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
+        let _active = Activate::new();
         let res =
             catch_unwind(AssertUnwindSafe(|| (handle.resume)(&mut inner.contract, next.clone(), results)));
         match res {
-            Ok(outcome) => {
-                inner.runs[id].state = state_from_outcome(outcome);
+            Ok(result) => {
+                inner.runs[id].state = state_from_result(result);
                 None
             }
             Err(p) => {
@@ -313,7 +428,7 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
 }
 
 impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
-    fn with_pending<R>(&self, f: impl FnOnce(&[CallDescriptor], &mut Vec<Option<RawResult>>) -> R) -> R {
+    fn with_pending<R>(&self, f: impl FnOnce(&[CallInfo], &mut Vec<Option<RawResult>>) -> R) -> R {
         let mut inner = self.inner.borrow_mut();
         match &mut inner.runs[self.id].state {
             RunState::Pending { calls, results, .. } => f(calls, results),
@@ -341,7 +456,7 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
         self.resolve_raw(index, raw);
     }
 
-    /// Call `index` succeeded and returned nothing (like `ft_transfer`).
+    /// Call `index` committed and returned nothing (like `ft_transfer`).
     pub fn succeed(&self, index: usize) {
         self.resolve_raw(index, RawResult::Successful(Vec::new()));
     }
@@ -371,7 +486,7 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
     }
 
     /// Calls the run is waiting on (empty when finished).
-    pub fn pending_calls(&self) -> Vec<CallDescriptor> {
+    pub fn pending_calls(&self) -> Vec<CallInfo> {
         match &self.inner.borrow().runs[self.id].state {
             RunState::Pending { calls, .. } => calls.clone(),
             RunState::Finished(_) => Vec::new(),

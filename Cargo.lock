@@ -1826,6 +1826,7 @@ name = "near-flow"
 version = "0.1.0"
 dependencies = [
  "borsh",
+ "near-flow",
  "near-flow-macros",
  "near-sdk",
  "serde",

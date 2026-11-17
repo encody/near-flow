@@ -4,10 +4,10 @@
 [`near-sdk`](https://docs.rs/near-sdk). Design: [ADR 0001](docs/adr/0001-near-flow.md).
 
 ```rust
-#[near_flow::ext(json)]
+#[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
 trait FungibleToken {
-    #[payable]
     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+    fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
 #[near_flow::flows] // above #[near]
@@ -17,10 +17,10 @@ impl Exchange {
         let user = env::predecessor_account_id();
         self.debit(&user, &token, amount.0)?;                    // the contract's own balance logic
 
-        let Ok(()) = FungibleToken::at(&token)
-            .ft_transfer(user.clone(), amount, None)
-            .deposit(ONE_YOCTO)
-            .await                                               // receipt boundary; user, token, amount travel with the flow
+        let Ok(_) = ext_ft::ext_awaitable(token.clone())         // typed sibling of near-sdk's ext()
+            .ft_transfer(user.clone(), amount, None)             // pick the method
+            .deposit(ONE_YOCTO)                                  // then configure the call
+            .await                                               // receipt boundary; Ok(_): committed, return value ignored
         else {
             self.credit(&user, &token, amount.0);                // reverted: refund, in plain sight
             return Err(WithdrawError::TransferFailed);
@@ -35,8 +35,15 @@ Each `.await` is a receipt boundary. The macro splits the body into steps, carri
 locals that live across each `.await` in the callback arguments, and generates
 `#[private]` `__flow_<name>_resume` / `__flow_<name>_finalize` methods. Compensation is
 ordinary code in the branch that handles a call's result; there is no compensation
-primitive. Every resume step is followed by a finalizer, so a panicking step always ends
-the flow cleanly: its locks are released and the caller sees a failure.
+primitive.
+
+**Receipt topology.** Each step schedules its own next call (a near-sdk `Promise` can't be
+serialized and handed to another receipt): an awaiting step schedules the call, a resume
+after it and a finalizer after that, and returns the finalizer. Finalizers nest; when the
+flow ends they unwind one per block, passing a `FlowOutcome` up, and only the outermost
+one (attached by the entry method) returns the value or schedules `__flow_reject`. A
+finalizer that sees its resume step panic releases the flow's locks and reports a failure.
+`.forward()` after an `.await` goes through the contract-wide `__flow_wrap`.
 
 ## Crates
 
@@ -50,13 +57,26 @@ the flow cleanly: its locks are released and the caller sees a failure.
 
 ## The API in brief
 
-- **Calls.** An awaited `Call<T>` resolves to `CallResult<T> = Result<Result<T, Unreadable>, Reverted>`.
-  The outer `Err` means the callee reverted; the inner `Err` means it committed but its
-  result could not be read. A `Call<()>` ignores the returned bytes and resolves to
-  `Result<(), Reverted>`. `?` therefore propagates only reverts; near-flow ships no
-  `From<Unreadable>` impls.
+- **Typed calls.** `#[near_flow::ext(ext_ft)]` replaces `#[ext_contract(ext_ft)]` and
+  expands to it. `ext_ft::ext(..)` is near-sdk's untyped builder, unchanged;
+  `ext_ft::ext_awaitable(account)` is the typed one, whose methods return `Call<R>`. Set
+  `.deposit(..)`, `.gas(..)` and `.gas_weight(..)` after the method; they are applied with
+  near-sdk's `with_*` setters, and arguments are encoded by near-sdk's generated method.
+  Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
+- **Untyped promises** become awaitable at the end of the chain: `.returns::<R>()` (JSON),
+  `.returns_borsh::<R>()` or `.returns_raw()`. `.raw()` on a typed call skips decoding.
+  `Call<R>` converts back into a `Promise` / `PromiseOrValue<R>`.
+- **Results.** Every awaited call resolves to `CallResult<T> =
+  Result<Result<T, Unreadable>, Reverted>`, `T = ()` included (empty or `null` decodes to
+  `()`, anything else is `Unreadable`). The outer `Err` means the callee reverted; decide
+  compensation on that layer only, typically with `let Ok(_) = call.await else { .. }`.
+  A bare `call.await?;` warns (`#[must_use]`); near-flow ships no `From<Unreadable>` impls.
+- **Result length cap.** 16 KiB by default; override per contract
+  (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
+  call (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`.
 - **`join!(a, b).await`** resolves to a tuple of per-call results. **`return call.forward()`**
-  is a tail call. **`call.detach()`** is fire-and-forget.
+  is a tail call (the flow's locks are released first). **`call.detach()`** is
+  fire-and-forget.
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).
@@ -65,15 +85,16 @@ the flow cleanly: its locks are released and the caller sees a failure.
   `__flow_reject`.
 - **Locks.** `self.locks.acquire(&k)?` records the current flow as the holder. Locks are
   released when the flow ends (`Ok`, `Err` or a panic); `release(&k)` frees one early.
-- **Testing.** `FlowTester` drives flows off-chain step by step: resolve calls, interleave
-  transactions, simulate panics.
+- **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
+  off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
+  calls are read back from near-sdk's mocked receipts.
 
 ## Rules and limitations (v0.1)
 
 - `.await` may appear in statements, `let` and `let ... else` initializers, `match`
-  scrutinees, the tail expression, and inside the branches of a statement-level `if` / `match` / block (including `let x = if ..`).
-  Not in loops, closures, match guards, `let ... else` blocks, or on the right of
-  `&&` / `||`.
+  scrutinees, the tail expression, and inside the branches of a statement-level `if` /
+  `match` / block (including `let x = if ..`). Not in loops, closures, match guards,
+  `let ... else` blocks, or on the right of `&&` / `||`.
 - Locals that live across an `.await` must implement `BorshSerialize` and
   `BorshDeserialize`. Borrows cannot cross an `.await`.
 - Liveness is syntactic: a local is carried across an `.await` if its name is used
@@ -85,17 +106,17 @@ the flow cleanly: its locks are released and the caller sees a failure.
 - `self` is reloaded from storage after every `.await`.
 - Flows return JSON. The failure message for `Err(e)` uses `Display` if `E` implements it
   and `Debug` otherwise.
-- `#[ext(borsh)]` interfaces emit the typed client only, not the near-sdk `ext_contract`
-  module.
 - These ADR items are not implemented yet: the gas lockfile and upfront budget check,
   legacy step layouts (`#[flow(legacy)]`), `#[flow(stored)]`, bounded loops,
-  `flow::signal`, NEP-297 events, and `.returns()` on existing near-sdk ext promises.
+  `flow::signal`, and NEP-297 events. The compile-time 300 Tgas check counts every
+  `.await` (not just the longest path) with the static reservations in `near_flow::config`.
   Schema hashes are emitted and checked. They cover the captured names and any spelled
   types, but not inferred types.
 - `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but
   not raw storage writes made through near-sdk collections.
-- `Continuation` carries a `flow` id in addition to the ADR's fields. It is allocated from
-  a storage counter the first time a flow acquires a lock (0 otherwise).
+- `Continuation` carries a `flow` id and per-call result caps in addition to the ADR's
+  fields. The flow id is allocated from a storage counter the first time a flow acquires a
+  lock (0 otherwise).
 
 ## Building and testing
 
