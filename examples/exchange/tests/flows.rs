@@ -69,7 +69,7 @@ fn failed_transfer_is_refunded_by_the_flow() {
     let run = t.start(|c| c.withdraw(token(), U128(60)));
     run.resolve(0, Err(Reverted));
     t.settle();
-    // `?` returned `Err`, so the live `Guard<Withdrawal>` was compensated.
+    // The `else` branch refunded, and the refund committed with the step.
     assert_eq!(run.error().unwrap(), "TransferFailed");
     assert_eq!(balance(&t), 100);
 }
@@ -87,16 +87,29 @@ fn unit_call_ignores_its_result_bytes() {
 }
 
 #[test]
-fn panicking_step_compensates_the_guard() {
+fn panic_after_a_successful_transfer_keeps_the_debit() {
     let mut t = setup(100);
     let run = t.start(|c| c.withdraw(token(), U128(100)));
     assert_eq!(balance(&t), 0);
     run.succeed(0);
+    t.panic_next_step(); // a bug after a successful transfer
+    t.settle();
+    assert!(run.is_failed());
+    // The tokens really left, so there is no refund.
+    assert_eq!(balance(&t), 0);
+}
+
+#[test]
+fn a_panic_in_the_refunding_step_reverts_the_refund() {
+    // The refund lives in the step that panicked, so it reverts with it.
+    // This is the window the ADR keeps small by handling the result first.
+    let mut t = setup(100);
+    let run = t.start(|c| c.withdraw(token(), U128(100)));
+    run.revert(0);
     t.panic_next_step();
     t.settle();
     assert!(run.is_failed());
-    // The finalizer path ran `Withdrawal::compensate`.
-    assert_eq!(balance(&t), 100);
+    assert_eq!(balance(&t), 0);
 }
 
 #[test]

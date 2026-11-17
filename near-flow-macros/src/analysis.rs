@@ -144,79 +144,119 @@ pub fn combine(errors: Vec<syn::Error>) -> Result<(), syn::Error> {
 
 /// Finds the first `.await` that is evaluated unconditionally by `stmt`,
 /// replaces it with `placeholder` and returns the awaited operand.
-pub fn hoist_stmt(stmt: &mut Stmt, placeholder: &Ident) -> Option<Expr> {
+///
+/// v1 rule: the only thing evaluated before an `.await` in its statement is
+/// the call builder itself (plus side-effect-free operands such as locals and
+/// literals, whose value is the same either side of the `.await`). Anything
+/// else (`foo(a(), call.await)`) would have to run in the previous step, so it
+/// is reported in `blocked`.
+pub fn hoist_stmt(stmt: &mut Stmt, placeholder: &Ident, blocked: &mut Option<syn::Error>) -> Option<Expr> {
+    let mut h = Hoister { ph: placeholder, blocked };
     match stmt {
-        Stmt::Local(local) => local.init.as_mut().and_then(|init| hoist_expr(&mut init.expr, placeholder)),
-        Stmt::Expr(e, _) => hoist_expr(e, placeholder),
+        Stmt::Local(local) => local.init.as_mut().and_then(|init| h.expr(&mut init.expr)),
+        Stmt::Expr(e, _) => h.expr(e),
         Stmt::Item(_) | Stmt::Macro(_) => None,
     }
 }
 
-fn hoist_all<'a>(exprs: impl IntoIterator<Item = &'a mut Expr>, ph: &Ident) -> Option<Expr> {
-    for e in exprs {
-        if let Some(x) = hoist_expr(e, ph) {
-            return Some(x);
-        }
-    }
-    None
-}
-
-fn hoist_opt(e: Option<&mut Box<Expr>>, ph: &Ident) -> Option<Expr> {
-    e.and_then(|e| hoist_expr(e, ph))
-}
-
-pub fn hoist_expr(e: &mut Expr, ph: &Ident) -> Option<Expr> {
+/// Side-effect-free and independent of `self`: a local, a literal, or a
+/// reference to one.
+fn is_pure(e: &Expr) -> bool {
     match e {
-        Expr::Await(a) => {
-            if let Some(x) = hoist_expr(&mut a.base, ph) {
-                return Some(x);
+        Expr::Path(p) => !p.path.is_ident("self"),
+        Expr::Lit(_) => true,
+        Expr::Reference(r) => is_pure(&r.expr),
+        Expr::Paren(p) => is_pure(&p.expr),
+        Expr::Group(g) => is_pure(&g.expr),
+        _ => false,
+    }
+}
+
+struct Hoister<'a> {
+    ph: &'a Ident,
+    blocked: &'a mut Option<syn::Error>,
+}
+
+impl Hoister<'_> {
+    /// Operands evaluated in order: the first one containing an `.await` is
+    /// descended into, provided everything before it is pure.
+    fn in_order<'e>(&mut self, children: impl IntoIterator<Item = &'e mut Expr>) -> Option<Expr> {
+        let mut before_is_pure = true;
+        for child in children {
+            if contains_await(&*child) {
+                if !before_is_pure {
+                    *self.blocked = Some(syn::Error::new(
+                        child.span(),
+                        "near-flow: only the call builder may be evaluated before an `.await` in its \
+                         statement; an earlier operand here would have to run in the previous step. \
+                         Bind it (or the awaited result) with `let` first",
+                    ));
+                    return None;
+                }
+                return self.expr(child);
             }
-            if contains_await(&*a.base) {
-                // The operand awaits conditionally; not supported.
-                return None;
-            }
-            let base = (*a.base).clone();
-            *e = syn::parse_quote_spanned!(base.span()=> #ph);
-            Some(base)
+            before_is_pure &= is_pure(child);
         }
-        // Only the condition / scrutinee is evaluated unconditionally.
-        Expr::If(i) => hoist_expr(&mut i.cond, ph),
-        Expr::Match(m) => hoist_expr(&mut m.expr, ph),
-        Expr::Let(l) => hoist_expr(&mut l.expr, ph),
-        Expr::ForLoop(f) => hoist_expr(&mut f.expr, ph),
-        Expr::Binary(b) => {
-            if let Some(x) = hoist_expr(&mut b.left, ph) {
-                return Some(x);
+        None
+    }
+
+    fn opt<'e>(&mut self, e: Option<&'e mut Box<Expr>>) -> Option<&'e mut Expr> {
+        let _ = self;
+        e.map(|b| &mut **b)
+    }
+
+    fn expr(&mut self, e: &mut Expr) -> Option<Expr> {
+        match e {
+            Expr::Await(a) => {
+                if contains_await(&*a.base) {
+                    return self.expr(&mut a.base);
+                }
+                let base = (*a.base).clone();
+                let ph = self.ph;
+                *e = syn::parse_quote_spanned!(base.span()=> #ph);
+                Some(base)
             }
-            if matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
-                None
-            } else {
-                hoist_expr(&mut b.right, ph)
+            // Only the condition / scrutinee is evaluated unconditionally.
+            Expr::If(i) => self.expr(&mut i.cond),
+            Expr::Match(m) => self.expr(&mut m.expr),
+            Expr::Let(l) => self.expr(&mut l.expr),
+            Expr::ForLoop(f) => self.expr(&mut f.expr),
+            Expr::Binary(b) => {
+                if matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+                    self.expr(&mut b.left)
+                } else {
+                    self.in_order([&mut *b.left, &mut *b.right])
+                }
             }
+            Expr::Array(a) => self.in_order(a.elems.iter_mut()),
+            Expr::Tuple(t) => self.in_order(t.elems.iter_mut()),
+            Expr::Assign(a) => self.expr(&mut a.right),
+            Expr::Call(c) => self.in_order(std::iter::once(&mut *c.func).chain(c.args.iter_mut())),
+            Expr::MethodCall(m) => self.in_order(std::iter::once(&mut *m.receiver).chain(m.args.iter_mut())),
+            Expr::Cast(c) => self.expr(&mut c.expr),
+            Expr::Field(f) => self.expr(&mut f.base),
+            Expr::Group(g) => self.expr(&mut g.expr),
+            Expr::Paren(p) => self.expr(&mut p.expr),
+            Expr::Index(i) => self.in_order([&mut *i.expr, &mut *i.index]),
+            Expr::Range(r) => {
+                let start = self.opt(r.start.as_mut());
+                let end = self.opt(r.end.as_mut());
+                self.in_order(start.into_iter().chain(end))
+            }
+            Expr::Reference(r) => self.expr(&mut r.expr),
+            Expr::Repeat(r) => self.expr(&mut r.expr),
+            Expr::Return(r) => r.expr.as_mut().and_then(|e| self.expr(e)),
+            Expr::Break(b) => b.expr.as_mut().and_then(|e| self.expr(e)),
+            Expr::Struct(s) => {
+                let rest = s.rest.as_deref_mut();
+                self.in_order(s.fields.iter_mut().map(|f| &mut f.expr).chain(rest))
+            }
+            Expr::Try(t) => self.expr(&mut t.expr),
+            Expr::Unary(u) => self.expr(&mut u.expr),
+            // Blocks, loops, closures, async blocks and the like are not
+            // unconditional positions (blocks are handled as splits).
+            _ => None,
         }
-        Expr::Array(a) => hoist_all(a.elems.iter_mut(), ph),
-        Expr::Tuple(t) => hoist_all(t.elems.iter_mut(), ph),
-        Expr::Assign(a) => hoist_expr(&mut a.right, ph).or_else(|| hoist_expr(&mut a.left, ph)),
-        Expr::Call(c) => hoist_expr(&mut c.func, ph).or_else(|| hoist_all(c.args.iter_mut(), ph)),
-        Expr::MethodCall(m) => hoist_expr(&mut m.receiver, ph).or_else(|| hoist_all(m.args.iter_mut(), ph)),
-        Expr::Cast(c) => hoist_expr(&mut c.expr, ph),
-        Expr::Field(f) => hoist_expr(&mut f.base, ph),
-        Expr::Group(g) => hoist_expr(&mut g.expr, ph),
-        Expr::Paren(p) => hoist_expr(&mut p.expr, ph),
-        Expr::Index(i) => hoist_expr(&mut i.expr, ph).or_else(|| hoist_expr(&mut i.index, ph)),
-        Expr::Range(r) => hoist_opt(r.start.as_mut(), ph).or_else(|| hoist_opt(r.end.as_mut(), ph)),
-        Expr::Reference(r) => hoist_expr(&mut r.expr, ph),
-        Expr::Repeat(r) => hoist_expr(&mut r.expr, ph),
-        Expr::Return(r) => hoist_opt(r.expr.as_mut(), ph),
-        Expr::Break(b) => hoist_opt(b.expr.as_mut(), ph),
-        Expr::Struct(s) => {
-            hoist_all(s.fields.iter_mut().map(|f| &mut f.expr), ph).or_else(|| hoist_opt(s.rest.as_mut(), ph))
-        }
-        Expr::Try(t) => hoist_expr(&mut t.expr, ph),
-        Expr::Unary(u) => hoist_expr(&mut u.expr, ph),
-        // Blocks, loops, closures, async blocks and the like are not
-        // unconditional positions (blocks are handled as splits).
-        _ => None,
     }
 }
 
@@ -365,7 +405,7 @@ pub fn cond_bindings(cond: &Expr) -> Vec<Binding> {
 // ---------------------------------------------------------------------------
 
 /// Rewrites user code so that `return e` and `e?` exit the generated step
-/// function with `Exit::Return(..)` (through `returning`, which marks the exit for guards), and `return call.forward()` becomes a
+/// function with `Exit::Return(..)`, and `return call.forward()` becomes a
 /// tail call. Closures, async blocks and nested items keep their own
 /// `return`/`?`.
 pub struct Rewriter {

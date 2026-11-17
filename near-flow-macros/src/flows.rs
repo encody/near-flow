@@ -173,7 +173,6 @@ fn expand_flow(mut f: ImplItemFn) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
     let step_fn = format_ident!("__flow_{}_step", name);
     let drive_fn = format_ident!("__flow_{}_drive", name);
     let resume_core = format_ident!("__flow_{}_resume_core", name);
-    let abort_core = format_ident!("__flow_{}_abort_core", name);
     let handle_fn = format_ident!("__flow_{}_handle", name);
     let resume_method = format_ident!("__flow_{}_resume", name);
     let finalize_method = format_ident!("__flow_{}_finalize", name);
@@ -199,11 +198,6 @@ fn expand_flow(mut f: ImplItemFn) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
         let body = &s.body;
         quote!(#n => { #body })
     });
-    let abort_arms = lowered.abort_arms.iter().enumerate().map(|(n, a)| {
-        let n = n as u16;
-        quote!(#n => { #a })
-    });
-
     let convert = match &err_ty {
         Some(_) => quote! {
             |__flow_r| match __flow_r {
@@ -238,31 +232,21 @@ fn expand_flow(mut f: ImplItemFn) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
             mut __flow_params: ::core::option::Option<(#(#param_tys,)*)>,
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
-            __flow_abort: bool,
         ) -> ::near_flow::__private::Exit<#ret> {
-            ::near_flow::__private::begin_step(__flow_abort);
+            ::near_flow::__private::begin_step(__flow_cont.flow);
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #join_consts
-            if !__flow_abort {
-                let mut __flow_cont = __flow_cont;
-                let mut __flow_results = __flow_results.into_iter();
-                '__flow_loop: loop {
-                    let ::near_flow::__private::Continuation { step: __flow_step, vars: __flow_vars, .. } =
-                        ::core::mem::take(&mut __flow_cont);
-                    let mut __flow_vars = __flow_vars.into_iter();
-                    match __flow_step {
-                        #(#arms)*
-                        _ => ::near_flow::__private::near_sdk::env::panic_str("near-flow: unknown step"),
-                    }
+            let mut __flow_cont = __flow_cont;
+            let mut __flow_results = __flow_results.into_iter();
+            '__flow_loop: loop {
+                let ::near_flow::__private::Continuation { step: __flow_step, vars: __flow_vars, .. } =
+                    ::core::mem::take(&mut __flow_cont);
+                let mut __flow_vars = __flow_vars.into_iter();
+                match __flow_step {
+                    #(#arms)*
+                    _ => ::near_flow::__private::near_sdk::env::panic_str("near-flow: unknown step"),
                 }
             }
-            let ::near_flow::__private::Continuation { step: __flow_step, vars: __flow_vars, .. } = __flow_cont;
-            let mut __flow_vars = __flow_vars.into_iter();
-            match __flow_step {
-                #(#abort_arms)*
-                _ => {}
-            }
-            ::near_flow::__private::Exit::Aborted
         }
 
         #cfgs
@@ -273,10 +257,9 @@ fn expand_flow(mut f: ImplItemFn) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Outcome<#ok_ty> {
             let __flow_outcome =
-                self.#step_fn(__flow_params, __flow_cont, __flow_results, false).into_outcome(#convert);
-            // Guards that were live at the exit: kept on success,
-            // compensated on failure (in this same receipt).
-            ::near_flow::__private::settle_guards(self, __flow_outcome.keeps_guards());
+                self.#step_fn(__flow_params, __flow_cont, __flow_results).into_outcome(#convert);
+            // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
+            ::near_flow::__private::end_step(&__flow_outcome);
             __flow_outcome
         }
 
@@ -291,19 +274,10 @@ fn expand_flow(mut f: ImplItemFn) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
         }
 
         #cfgs
-        fn #abort_core(&mut self, __flow_cont: ::near_flow::__private::Continuation) {
-            if Self::#meta_const.schema_matches(&__flow_cont) {
-                let _ = self.#step_fn(::core::option::Option::None, __flow_cont, ::std::vec::Vec::new(), true);
-            }
-            ::near_flow::__private::settle_guards(self, false);
-        }
-
-        #cfgs
         fn #handle_fn() -> ::near_flow::__private::FlowHandle<Self> {
             ::near_flow::__private::FlowHandle {
                 meta: &Self::#meta_const,
                 resume: Self::#resume_core,
-                abort: Self::#abort_core,
             }
         }
     };
@@ -352,4 +326,66 @@ fn expand_flow(mut f: ImplItemFn) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
         }
     };
     Ok((vec![entry, resume, finalize], helper))
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::quote;
+
+    fn expand_err(body: proc_macro2::TokenStream) -> String {
+        let item = quote! {
+            #[near]
+            impl C {
+                pub async fn f(&mut self, a: u64) -> Result<u64, String> { #body }
+            }
+        };
+        match super::expand(proc_macro2::TokenStream::new(), item) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn accepts_supported_positions() {
+        for body in [
+            quote! { let Ok(()) = X::at(&t).go().await else { return Err("x".into()); }; Ok(a) },
+            quote! { match X::at(&t).get().await { Ok(Ok(v)) => Ok(v), _ => Err("x".into()) } },
+            quote! { let v = X::at(&t).get().await.map_err(|_| "r".to_string())?.unwrap_or(0); Ok(v) },
+            quote! { let v = add(a, X::at(&t).get().await); Ok(v) },
+            quote! { let v = if a > 1 { X::at(&t).get().await.ok() } else { None }; Ok(a) },
+        ] {
+            assert_eq!(expand_err(body.clone()), "", "{body}");
+        }
+    }
+
+    #[test]
+    fn rejects_work_before_the_await_in_its_statement() {
+        let err = expand_err(quote! { let v = foo(a(), X::at(&t).get().await); Ok(v) });
+        assert!(err.contains("only the call builder may be evaluated before an `.await`"), "{err}");
+        let err = expand_err(quote! { let v = self.x + X::at(&t).get().await; Ok(v) });
+        assert!(err.contains("only the call builder"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unsupported_positions() {
+        let err = expand_err(quote! { loop { X::at(&t).go().await; } });
+        assert!(err.contains("loops containing `.await`"), "{err}");
+        let err = expand_err(quote! { let f = || X::at(&t).go().await; Ok(a) });
+        assert!(err.contains("inside a closure"), "{err}");
+        let err = expand_err(quote! { if a > 1 && X::at(&t).ok().await { } Ok(a) });
+        assert!(err.contains("right of `&&`"), "{err}");
+        let err = expand_err(
+            quote! { let Some(x) = o else { X::at(&t).go().await; return Err("e".into()); }; Ok(a) },
+        );
+        assert!(err.contains("not in a supported position"), "{err}");
+    }
+
+    #[test]
+    fn requires_near_and_owned_params() {
+        let item = quote! { impl C { pub async fn f(&mut self) {} } };
+        assert!(super::expand(proc_macro2::TokenStream::new(), item).is_err());
+        let item = quote! { #[near] impl C { pub async fn f(&mut self, a: &u64) {} } };
+        let err = super::expand(proc_macro2::TokenStream::new(), item).unwrap_err().to_string();
+        assert!(err.contains("owned"), "{err}");
+    }
 }

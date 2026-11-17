@@ -71,8 +71,6 @@ pub struct Lowered {
     pub witnesses: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
-    /// Abort-mode code per segment: restore and drop every captured local.
-    pub abort_arms: Vec<TokenStream>,
     /// Per segment: a stable description of its layout, for the schema hash.
     pub layouts: Vec<String>,
 }
@@ -134,19 +132,9 @@ impl<'a> Lowerer<'a> {
         out
     }
 
-    /// Variables in `scope` that are used by code in `live`, plus every
-    /// underscore-named local (`_w`): those are kept alive across `.await`s
-    /// like RAII guards in ordinary Rust, which is how a `Guard` that is not
-    /// used again stays armed until the flow ends.
+    /// Variables in `scope` that are used by code in `live`.
     fn capture(&mut self, scope: &Scope, live: &BTreeSet<String>) -> Vec<usize> {
         let mut ids: Vec<usize> = live.iter().filter_map(|n| scope.lookup(&self.vars, n)).collect();
-        let kept: Vec<String> = scope
-            .vars
-            .iter()
-            .map(|&id| self.vars[id].ident.to_string())
-            .filter(|n| n.starts_with('_') && n.len() > 1 && !n.starts_with("__flow"))
-            .collect();
-        ids.extend(kept.iter().filter_map(|n| scope.lookup(&self.vars, n)));
         ids.sort_unstable();
         ids.dedup();
         self.captured.extend(ids.iter().copied());
@@ -208,7 +196,13 @@ impl<'a> Lowerer<'a> {
             }
             let mut stmt = stmt;
             let ph = placeholder(self.awaits);
-            if let Some(operand) = hoist_stmt(&mut stmt, &ph) {
+            let mut blocked = None;
+            let hoisted = hoist_stmt(&mut stmt, &ph, &mut blocked);
+            if let Some(e) = blocked {
+                self.errors.push(e);
+                return out;
+            }
+            if let Some(operand) = hoisted {
                 let mut remaining = vec![stmt];
                 remaining.extend(stmts);
                 out.extend(self.await_boundary(operand, remaining, scope, k, live_out));
@@ -257,7 +251,13 @@ impl<'a> Lowerer<'a> {
         }
         let mut stmt = Stmt::Expr(e, None);
         let ph = placeholder(self.awaits);
-        if let Some(operand) = hoist_stmt(&mut stmt, &ph) {
+        let mut blocked = None;
+        let hoisted = hoist_stmt(&mut stmt, &ph, &mut blocked);
+        if let Some(e) = blocked {
+            self.errors.push(e);
+            return TokenStream::new();
+        }
+        if let Some(operand) = hoisted {
             return self.await_boundary(operand, vec![stmt], scope, k, live_out);
         }
         let Stmt::Expr(e, None) = stmt else { unreachable!() };
@@ -310,6 +310,7 @@ impl<'a> Lowerer<'a> {
                 let label = join_const(*label);
                 out.extend(quote! {
                     __flow_cont = ::near_flow::__private::Continuation {
+                        flow: 0,
                         step: #label,
                         schema: [0u8; 8],
                         vars: #stash,
@@ -456,8 +457,9 @@ impl<'a> Lowerer<'a> {
 }
 
 const UNSUPPORTED: &str = "near-flow: this `.await` is not in a supported position. v0.1 supports \
-     `.await` in statements, `let` initializers, the tail expression, and inside the branches of a \
-     statement-level `if`/`match`/block (including `let x = if .. { .. }`)";
+     `.await` in statements, `let` and `let ... else` initializers, `match` scrutinees, the tail \
+     expression, and inside the branches of a statement-level `if`/`match`/block (including \
+     `let x = if .. { .. }`)";
 
 /// Whether a statement obviously diverges (`return`, `break`, `continue`,
 /// `panic!`-like macros, `env::panic_str`).
@@ -601,22 +603,6 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, meta: &TokenStr
         })
         .collect();
 
-    let abort_arms = segments
-        .iter()
-        .map(|s| {
-            let mut out = TokenStream::new();
-            for &id in &s.inputs {
-                let w = witness(id);
-                // Dropped in aborting mode: guards among them go to the
-                // registry, which compensates them.
-                out.extend(quote! {
-                    ::core::mem::drop(#w.restore_lenient(__flow_vars.next()));
-                });
-            }
-            out
-        })
-        .collect();
-
     let layouts = layouts(&l, &segments);
-    Ok(Lowered { segments, witnesses, join_consts, abort_arms, layouts })
+    Ok(Lowered { segments, witnesses, join_consts, layouts })
 }

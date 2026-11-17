@@ -3,18 +3,18 @@ use std::marker::PhantomData;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::{env, IntoStorageKey};
 
-use crate::{Compensate, Guard};
+use crate::__private::{current_flow, current_flow_or_allocate};
 
 /// Mutual exclusion across `.await`s.
 ///
-/// Lock state lives in contract storage (so other transactions see it and
-/// storage staking applies), under the given prefix. Acquiring returns a
-/// [`Guard<LockGuard<K>>`]. Lock guards set [`Compensate::ON_OK`], so the
-/// lock is released on every exit of the flow: `Ok`, `Err` or a panic (by
-/// the finalizer). Release it earlier with
-/// [`Guard::release`](Guard#method.release).
+/// `acquire(&k)` records the current flow as the holder of `k`. Locks are
+/// released when the flow ends: by generated exit code when it returns `Ok`
+/// or `Err`, and by the finalizer when a step panics. Because locks are keyed
+/// by flow id in storage, release needs no handle in the flow's locals;
+/// [`Locks::release`] frees one early.
 ///
-/// Locks are for mutual exclusion only; they do not carry balances.
+/// Lock state lives in contract storage (so other transactions see it and
+/// storage staking applies), under the given prefix.
 #[derive(BorshSerialize, BorshDeserialize)]
 pub struct Locks<K> {
     prefix: Vec<u8>,
@@ -22,7 +22,8 @@ pub struct Locks<K> {
     _key: PhantomData<fn(K)>,
 }
 
-/// Returned by [`Locks::acquire`] when the key is already held.
+/// Returned by [`Locks::acquire`] when the key is already held by another
+/// flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locked {
     /// Block timestamp (ns) at which the current holder acquired the lock.
@@ -37,128 +38,143 @@ impl std::fmt::Display for Locked {
     }
 }
 
+impl std::error::Error for Locked {}
+
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 struct LockRecord {
-    nonce: u64,
+    holder: u64,
     acquired_at: u64,
     expires_at: Option<u64>,
 }
 
-/// Proof of holding a lock. Always wrapped in a [`Guard`].
-#[derive(BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq)]
-pub struct LockGuard<K> {
-    storage_key: Vec<u8>,
-    nonce: u64,
-    #[borsh(skip)]
-    _key: PhantomData<fn(K)>,
+impl LockRecord {
+    fn live(&self, now: u64) -> bool {
+        !self.expires_at.is_some_and(|t| now >= t)
+    }
+}
+
+fn read_record(storage_key: &[u8]) -> Option<LockRecord> {
+    env::storage_read(storage_key).and_then(|b| LockRecord::try_from_slice(&b).ok())
+}
+
+/// Storage key of the list of lock keys a flow holds (across all `Locks`).
+fn held_key(flow: u64) -> Vec<u8> {
+    let mut k = b"__nf:held:".to_vec();
+    k.extend_from_slice(&flow.to_le_bytes());
+    k
+}
+
+fn read_held(flow: u64) -> Vec<Vec<u8>> {
+    env::storage_read(&held_key(flow))
+        .and_then(|b| Vec::<Vec<u8>>::try_from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_held(flow: u64, held: &[Vec<u8>]) {
+    if held.is_empty() {
+        env::storage_remove(&held_key(flow));
+    } else {
+        env::storage_write(&held_key(flow), &borsh::to_vec(held).unwrap());
+    }
+}
+
+fn release_key(flow: u64, storage_key: &[u8]) {
+    if read_record(storage_key).is_some_and(|r| r.holder == flow) {
+        env::storage_remove(storage_key);
+    }
+}
+
+/// Releases every lock held by `flow`. Called when the flow ends.
+pub(crate) fn release_flow(flow: u64) {
+    if flow == 0 {
+        return;
+    }
+    let held = read_held(flow);
+    if held.is_empty() {
+        return;
+    }
+    for key in &held {
+        release_key(flow, key);
+    }
+    write_held(flow, &[]);
 }
 
 impl<K> Locks<K> {
     pub fn new<S: IntoStorageKey>(prefix: S) -> Self {
         Self { prefix: prefix.into_storage_key(), _key: PhantomData }
     }
-
-    fn nonce_key(&self) -> Vec<u8> {
-        let mut k = self.prefix.clone();
-        k.push(0);
-        k
-    }
 }
 
-impl<K: BorshSerialize + 'static> Locks<K> {
+impl<K: BorshSerialize> Locks<K> {
     fn storage_key(&self, key: &K) -> Vec<u8> {
         let mut k = self.prefix.clone();
-        k.push(1);
         key.serialize(&mut k).expect("near-flow: failed to serialize lock key");
         k
     }
 
-    fn record(&self, storage_key: &[u8]) -> Option<LockRecord> {
-        env::storage_read(storage_key).and_then(|b| LockRecord::try_from_slice(&b).ok())
-    }
-
-    /// Acquires `key` with no expiry.
-    pub fn acquire(&mut self, key: &K) -> Result<Guard<LockGuard<K>>, Locked> {
+    /// Acquires `key` for the current flow, with no expiry. Acquiring a key
+    /// the flow already holds succeeds.
+    ///
+    /// Must be called from flow code (an `async fn` in `#[flows]`).
+    pub fn acquire(&mut self, key: &K) -> Result<(), Locked> {
         self.acquire_inner(key, None)
     }
 
-    /// Acquires `key`; once `expires_after_ns` have passed, another
-    /// transaction may take the lock over. This is a recovery backstop, not a
-    /// substitute for releasing.
-    pub fn acquire_with_expiry(
-        &mut self,
-        key: &K,
-        expires_after_ns: u64,
-    ) -> Result<Guard<LockGuard<K>>, Locked> {
+    /// Like [`Locks::acquire`]; once `expires_after_ns` have passed, another
+    /// flow may take the lock over. A recovery backstop, not a substitute for
+    /// the flow ending.
+    pub fn acquire_with_expiry(&mut self, key: &K, expires_after_ns: u64) -> Result<(), Locked> {
         self.acquire_inner(key, Some(expires_after_ns))
     }
 
-    fn acquire_inner(
-        &mut self,
-        key: &K,
-        expires_after_ns: Option<u64>,
-    ) -> Result<Guard<LockGuard<K>>, Locked> {
+    fn acquire_inner(&mut self, key: &K, expires_after_ns: Option<u64>) -> Result<(), Locked> {
         let storage_key = self.storage_key(key);
         let now = env::block_timestamp();
-        if let Some(rec) = self.record(&storage_key) {
-            let expired = rec.expires_at.is_some_and(|t| now >= t);
-            if !expired {
+        let current = current_flow();
+        if let Some(rec) = read_record(&storage_key) {
+            if rec.live(now) {
+                if current != 0 && rec.holder == current {
+                    return Ok(());
+                }
                 return Err(Locked { acquired_at: rec.acquired_at, expires_at: rec.expires_at });
             }
         }
-        let nonce_key = self.nonce_key();
-        let nonce = env::storage_read(&nonce_key)
-            .and_then(|b| u64::try_from_slice(&b).ok())
-            .unwrap_or(0)
-            .wrapping_add(1);
-        env::storage_write(&nonce_key, &borsh::to_vec(&nonce).unwrap());
+        let flow = current_flow_or_allocate();
         let rec = LockRecord {
-            nonce,
+            holder: flow,
             acquired_at: now,
             expires_at: expires_after_ns.map(|d| now.saturating_add(d)),
         };
         env::storage_write(&storage_key, &borsh::to_vec(&rec).unwrap());
-        Ok(Guard::new(LockGuard { storage_key, nonce, _key: PhantomData }))
+        let mut held = read_held(flow);
+        if !held.contains(&storage_key) {
+            held.push(storage_key);
+        }
+        write_held(flow, &held);
+        Ok(())
+    }
+
+    /// Releases `key` early, if the current flow holds it.
+    pub fn release(&mut self, key: &K) {
+        let flow = current_flow();
+        if flow == 0 {
+            return;
+        }
+        let storage_key = self.storage_key(key);
+        release_key(flow, &storage_key);
+        let mut held = read_held(flow);
+        held.retain(|k| k != &storage_key);
+        write_held(flow, &held);
     }
 
     /// Whether `key` is currently held (and not expired).
     pub fn is_locked(&self, key: &K) -> bool {
-        let now = env::block_timestamp();
-        self.record(&self.storage_key(key)).is_some_and(|rec| !rec.expires_at.is_some_and(|t| now >= t))
+        read_record(&self.storage_key(key)).is_some_and(|r| r.live(env::block_timestamp()))
     }
 
     /// Removes a lock regardless of its holder: an administrative recovery
-    /// path. A stale guard for it becomes a no-op on release.
+    /// path.
     pub fn force_release(&mut self, key: &K) {
         env::storage_remove(&self.storage_key(key));
-    }
-}
-
-impl<K> LockGuard<K> {
-    fn release_now(self) {
-        let current = env::storage_read(&self.storage_key).and_then(|b| LockRecord::try_from_slice(&b).ok());
-        // Only release our own acquisition; after an expiry the lock may have
-        // been taken over by someone else.
-        if current.is_some_and(|rec| rec.nonce == self.nonce) {
-            env::storage_remove(&self.storage_key);
-        }
-    }
-}
-
-impl<K: 'static> Guard<LockGuard<K>> {
-    /// Releases the lock now, before the flow ends.
-    pub fn release(self) {
-        self.commit().release_now();
-    }
-}
-
-/// Releasing is the compensation of a lock, and it runs on every exit
-/// (`ON_OK`). It needs no contract state.
-impl<K: 'static> Compensate for LockGuard<K> {
-    type Contract = ();
-    const ON_OK: bool = true;
-
-    fn compensate(self, _contract: &mut ()) {
-        self.release_now();
     }
 }

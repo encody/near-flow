@@ -1,10 +1,8 @@
 //! Support code for `#[near_flow::flows]`. Not a stable API.
 
-use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
 use std::ops::ControlFlow;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
@@ -17,7 +15,6 @@ pub use serde_json;
 
 use crate::call::{Awaitable, CallDescriptor, Forwarded};
 use crate::config;
-use crate::Compensate;
 
 pub use crate::call::{Pick, PickOther, PickUnit, PickValue};
 
@@ -25,6 +22,9 @@ pub use crate::call::{Pick, PickOther, PickUnit, PickValue};
 /// the `.await`, one Borsh blob each.
 #[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Continuation {
+    /// The flow's id, or 0 if it has none yet (one is allocated when the
+    /// flow first acquires a lock).
+    pub flow: u64,
     pub step: u16,
     /// `SCHEMA_HASH` of the step's layout.
     pub schema: [u8; 8],
@@ -68,23 +68,20 @@ pub enum Outcome<T> {
     Fail(String),
 }
 
-/// `return v` inside a flow: the value is computed, then live guards are
-/// dropped in exiting mode (handing them to the registry).
+/// `return v` inside a flow.
 pub fn returning<R>(value: R) -> Exit<R> {
-    set_mode(DropMode::Exiting);
     Exit::Return(value)
 }
 
 /// `return call.forward()` inside a flow.
 pub fn forwarding<R>(call: CallDescriptor) -> Exit<R> {
-    set_mode(DropMode::Exiting);
     Exit::Forward(call)
 }
 
 impl<T> Outcome<T> {
-    /// Whether live guards are kept (`true`) or compensated (`false`).
-    pub fn keeps_guards(&self) -> bool {
-        !matches!(self, Outcome::Fail(_))
+    /// Whether the flow ends with this outcome (anything but an `.await`).
+    pub fn ends_flow(&self) -> bool {
+        !matches!(self, Outcome::Await { .. })
     }
 }
 
@@ -149,8 +146,9 @@ pub struct FlowMeta {
 }
 
 impl FlowMeta {
+    /// The continuation for `step`, carrying the current flow id.
     pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>) -> Continuation {
-        Continuation { step, schema: self.schemas[step as usize], vars }
+        Continuation { flow: current_flow(), step, schema: self.schemas[step as usize], vars }
     }
 
     pub fn schema_matches(&self, cont: &Continuation) -> bool {
@@ -163,7 +161,6 @@ impl FlowMeta {
 pub struct FlowHandle<C> {
     pub meta: &'static FlowMeta,
     pub resume: fn(&mut C, Continuation, Vec<RawResult>) -> StepOutcome,
-    pub abort: fn(&mut C, Continuation),
 }
 
 impl<C> Clone for FlowHandle<C> {
@@ -194,38 +191,13 @@ impl<T> Witness<T> {
 impl<T: BorshDeserialize> Witness<T> {
     pub fn restore(&self, bytes: Option<Vec<u8>>) -> T {
         let bytes = bytes.unwrap_or_else(|| env::panic_str("near-flow: missing captured local"));
-        match decode_exact::<T>(&bytes) {
-            Some(v) => ManuallyDrop::into_inner(v),
-            None => env::panic_str("near-flow: failed to decode captured local"),
-        }
-    }
-
-    /// For abort mode, which must not fail: an undecodable local is skipped.
-    pub fn restore_lenient(&self, bytes: Option<Vec<u8>>) -> Option<T> {
-        bytes.and_then(|b| decode_exact::<T>(&b)).map(ManuallyDrop::into_inner)
-    }
-}
-
-/// Decodes exactly `bytes`. A value with trailing bytes is leaked rather than
-/// dropped (it may be a guard, whose drop has meaning).
-fn decode_exact<T: BorshDeserialize>(bytes: &[u8]) -> Option<ManuallyDrop<T>> {
-    let mut slice = bytes;
-    let value = match T::deserialize(&mut slice) {
-        Ok(v) => ManuallyDrop::new(v),
-        Err(e) => {
-            drop(e);
-            return None;
-        }
-    };
-    if slice.is_empty() {
-        Some(value)
-    } else {
-        None
+        T::try_from_slice(&bytes)
+            .unwrap_or_else(|_| env::panic_str("near-flow: failed to decode captured local"))
     }
 }
 
 /// Serializes a captured local and forgets it: it continues to exist only in
-/// the continuation, so carrying a guard across an `.await` is not a drop.
+/// the continuation (and is dropped when the next step restores and ends it).
 pub fn stash<T: BorshSerialize>(value: T) -> Vec<u8> {
     let bytes = borsh::to_vec(&value)
         .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize captured local"));
@@ -310,81 +282,50 @@ impl<T> FlowFromResidual<Option<Infallible>> for Option<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Guards: drop mode and the per-receipt registry
+// The current flow
 // ---------------------------------------------------------------------------
 
-/// What a `Guard` does when dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropMode {
-    /// Mid-flow: dropping an unresolved guard is a bug (panics).
-    Running,
-    /// The flow is returning: guards go to the registry.
-    Exiting,
-    /// A panicked step is being compensated: guards go to the registry.
-    Aborting,
-}
-
-struct Deposited {
-    value: Box<dyn Any>,
-    on_ok: bool,
-    compensate: fn(Box<dyn Any>, &mut dyn Any),
-}
-
 thread_local! {
-    // Wasm is single-threaded: these are plain statics there.
-    static MODE: Cell<DropMode> = const { Cell::new(DropMode::Running) };
-    static REGISTRY: RefCell<Vec<Deposited>> = const { RefCell::new(Vec::new()) };
+    // Wasm is single-threaded: this is a plain static there.
+    static CURRENT_FLOW: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn guard_drop_mode() -> DropMode {
-    MODE.with(Cell::get)
+const NEXT_FLOW_KEY: &[u8] = b"__nf:next_flow";
+
+/// The id of the flow whose step is running (0 if it has none yet).
+pub fn current_flow() -> u64 {
+    CURRENT_FLOW.with(Cell::get)
 }
 
-fn set_mode(mode: DropMode) {
-    MODE.with(|m| m.set(mode));
-}
-
-/// Called at the start of every step (and of abort mode).
-pub fn begin_step(abort: bool) {
-    set_mode(if abort { DropMode::Aborting } else { DropMode::Running });
-    REGISTRY.with(|r| r.borrow_mut().clear());
-}
-
-fn compensate_erased<T: Compensate>(value: Box<dyn Any>, contract: &mut dyn Any) {
-    let Ok(value) = value.downcast::<T>() else { return };
-    if let Some(c) = contract.downcast_mut::<T::Contract>() {
-        value.compensate(c);
-    } else if let Some(unit) = (&mut () as &mut dyn Any).downcast_mut::<T::Contract>() {
-        // Compensations that need no contract state (`Contract = ()`).
-        value.compensate(unit);
-    } else {
-        env::log_str(&format!(
-            "near-flow: cannot compensate `{}`: its `Compensate::Contract` is not this contract",
-            std::any::type_name::<T>()
-        ));
+/// The current flow's id, allocating one (from a counter in storage) if it
+/// has none yet.
+pub(crate) fn current_flow_or_allocate() -> u64 {
+    let id = current_flow();
+    if id != 0 {
+        return id;
     }
+    let next = env::storage_read(NEXT_FLOW_KEY)
+        .and_then(|b| u64::try_from_slice(&b).ok())
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    env::storage_write(NEXT_FLOW_KEY, &borsh::to_vec(&next).unwrap());
+    CURRENT_FLOW.with(|c| c.set(next));
+    next
 }
 
-pub(crate) fn deposit_guard<T: Compensate>(value: T) {
-    REGISTRY.with(|r| {
-        r.borrow_mut().push(Deposited {
-            value: Box::new(value),
-            on_ok: T::ON_OK,
-            compensate: compensate_erased::<T>,
-        })
-    });
+/// Called at the start of every step with the continuation's flow id.
+pub fn begin_step(flow: u64) {
+    CURRENT_FLOW.with(|c| c.set(flow));
 }
 
-/// Resolves the guards handed in while the flow exited: kept when `ok`
-/// (unless `ON_OK`), compensated otherwise. Restores running mode.
-pub fn settle_guards<C: 'static>(contract: &mut C, ok: bool) {
-    set_mode(DropMode::Running);
-    let deposited = REGISTRY.with(|r| std::mem::take(&mut *r.borrow_mut()));
-    for d in deposited {
-        if !ok || d.on_ok {
-            (d.compensate)(d.value, contract as &mut dyn Any);
-        }
+/// Called after every step: when the flow ends (`Ok`, `Err`, forward), its
+/// locks are released.
+pub fn end_step<T>(outcome: &Outcome<T>) {
+    if outcome.ends_flow() {
+        crate::locks::release_flow(current_flow());
     }
+    CURRENT_FLOW.with(|c| c.set(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +381,9 @@ pub fn entry<C: 'static, T: serde::Serialize>(
 
     match outcome {
         Outcome::Done(v) => PromiseOrValue::Value(v),
-        Outcome::Fail(msg) => PromiseOrValue::Promise(reject(msg.as_bytes())),
+        // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
+        // does: nothing external has happened yet.
+        Outcome::Fail(msg) => env::panic_str(&msg),
         Outcome::Await { calls, next } => PromiseOrValue::Promise(schedule_step(handle.meta, calls, next)),
         Outcome::Forward(d) => PromiseOrValue::Promise(d.into_promise()),
     }
@@ -471,7 +414,7 @@ pub fn check_schema(meta: &FlowMeta, cont: &Continuation) {
 }
 
 /// The finalizer: judges the step's outcome and schedules whatever comes next.
-pub fn finalize<C>(contract: &mut C, handle: FlowHandle<C>, cont: Continuation) {
+pub fn finalize<C>(_contract: &mut C, handle: FlowHandle<C>, cont: Continuation) {
     let meta = handle.meta;
     let outcome = match env::promise_result_checked(0, usize::MAX) {
         Ok(bytes) => StepOutcome::try_from_slice(&bytes).ok(),
@@ -480,18 +423,11 @@ pub fn finalize<C>(contract: &mut C, handle: FlowHandle<C>, cont: Continuation) 
     match outcome {
         Some(outcome) => act(meta, outcome),
         None => {
-            // The step panicked: its changes were reverted, but the guards it
-            // received are still live.
-            let step = cont.step;
-            if meta.schema_matches(&cont) {
-                (handle.abort)(contract, cont);
-            } else {
-                env::log_str(&format!(
-                    "near-flow: flow `{}` step {} has an unknown layout; no guards compensated",
-                    meta.name, step
-                ));
-            }
-            let msg = format!("near-flow: flow `{}` failed: step {} panicked", meta.name, step);
+            // The step panicked and its changes were reverted. Compensation
+            // lives in flow code, so there is nothing to undo here: release
+            // the flow's locks and report the failure.
+            crate::locks::release_flow(cont.flow);
+            let msg = format!("near-flow: flow `{}` failed: step {} panicked", meta.name, cont.step);
             reject(msg.as_bytes()).as_return().detach();
         }
     }

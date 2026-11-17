@@ -38,28 +38,10 @@ impl From<Reverted> for AuditError {
 }
 
 /// A deliberate choice, made once: in an audit, an unreadable balance is an
-/// error (nothing is compensated either way).
+/// error (an audit changes nothing, so there is nothing to undo).
 impl From<Unreadable> for AuditError {
     fn from(e: Unreadable) -> Self {
         AuditError::Unreadable(e)
-    }
-}
-
-/// A debit from a user's balance. As a `Guard<Withdrawal>` it is refunded
-/// automatically if the flow that made it fails.
-#[near(serializers = [borsh])]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Withdrawal {
-    pub user: AccountId,
-    pub token: AccountId,
-    pub amount: u128,
-}
-
-impl Compensate for Withdrawal {
-    type Contract = Exchange;
-
-    fn compensate(self, c: &mut Exchange) {
-        c.credit(&self.user, &self.token, self.amount);
     }
 }
 
@@ -97,19 +79,21 @@ impl Exchange {
         U128(self.balances.get(&(account_id, token)).copied().unwrap_or(0))
     }
 
-    /// Sends `amount` of `token` to the caller. If the transfer reverts, the
-    /// debit is refunded automatically.
+    /// Sends `amount` of `token` to the caller, refunding the balance if the
+    /// transfer reverts.
     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
         let user = env::predecessor_account_id();
-        let _w = self.debit(&user, &token, amount.0)?; // Guard<Withdrawal>: the refund is armed
+        self.debit(&user, &token, amount.0)?; // the contract's own balance logic
 
-        FungibleToken::at(&token)
-            .ft_transfer(user, amount, None)
-            .deposit(ONE_YOCTO)
-            .await // receipt boundary; `_w` travels with the flow
-            .map_err(|Reverted| WithdrawError::TransferFailed)?; // reverted: `_w` is refunded automatically
+        let Ok(()) =
+            FungibleToken::at(&token).ft_transfer(user.clone(), amount, None).deposit(ONE_YOCTO).await
+        // receipt boundary; user, token, amount travel with the flow
+        else {
+            self.credit(&user, &token, amount.0); // reverted: refund, in plain sight
+            return Err(WithdrawError::TransferFailed);
+        };
 
-        Ok(amount) // kept: the tokens left
+        Ok(amount) // the tokens left; the debit stands
     }
 
     /// Like `withdraw`, but when `check_liquidity` is set it first asks the
@@ -122,14 +106,12 @@ impl Exchange {
     ) -> Result<U128, WithdrawError> {
         let user = env::predecessor_account_id();
         let held = if check_liquidity {
-            let held = FungibleToken::at(&token)
-                .ft_balance_of(env::current_account_id())
-                .await
-                .map_err(|Reverted| WithdrawError::BalanceCheckFailed)?;
-            match held {
-                Ok(held) => held.0,
-                // The query committed but its answer is unreadable: refuse.
-                Err(_unreadable) => return Err(WithdrawError::BalanceCheckFailed),
+            // Nothing has changed yet, so there is nothing to undo whichever
+            // way the query goes.
+            match FungibleToken::at(&token).ft_balance_of(env::current_account_id()).await {
+                Ok(Ok(held)) => held.0,
+                Ok(Err(_unreadable)) => return Err(WithdrawError::BalanceCheckFailed),
+                Err(Reverted) => return Err(WithdrawError::BalanceCheckFailed),
             }
         } else {
             u128::MAX
@@ -140,25 +122,25 @@ impl Exchange {
 
         // `self` was reloaded after the `.await` above; the balance check
         // happens here, after it.
-        let w = self.debit(&user, &token, amount.0)?;
-        let res = FungibleToken::at(&token).ft_transfer(user, amount, None).deposit(ONE_YOCTO).await;
-        if res.is_err() {
-            // Explicit resolution, equivalent to what `?` would trigger.
-            w.compensate(self);
+        self.debit(&user, &token, amount.0)?;
+        let Ok(()) =
+            FungibleToken::at(&token).ft_transfer(user.clone(), amount, None).deposit(ONE_YOCTO).await
+        else {
+            self.credit(&user, &token, amount.0);
             return Err(WithdrawError::TransferFailed);
-        }
-        Ok(U128(w.commit().amount))
+        };
+        Ok(amount)
     }
 
     /// Reads the exchange's holdings of two tokens in parallel. Only one
-    /// audit of `token_a` may run at a time.
+    /// audit of `token_a` may run at a time; the lock is released when the
+    /// flow ends, however it ends.
     pub async fn audit(
         &mut self,
         token_a: AccountId,
         token_b: AccountId,
     ) -> Result<(U128, U128), AuditError> {
-        // A lock guard is released on every exit (`Ok`, `Err` or panic).
-        let _lock = self.audits.acquire(&token_a).map_err(|_| AuditError::Busy)?;
+        self.audits.acquire(&token_a).map_err(|_| AuditError::Busy)?;
         let me = env::current_account_id();
         let (a, b) = join!(
             FungibleToken::at(&token_a).ft_balance_of(me.clone()),
@@ -176,21 +158,14 @@ impl Exchange {
 }
 
 impl Exchange {
-    /// The only way to debit returns the guard, so a debit cannot exist
-    /// without its refund armed.
-    fn debit(
-        &mut self,
-        user: &AccountId,
-        token: &AccountId,
-        amount: u128,
-    ) -> Result<Guard<Withdrawal>, WithdrawError> {
+    fn debit(&mut self, user: &AccountId, token: &AccountId, amount: u128) -> Result<(), WithdrawError> {
         let key = (user.clone(), token.clone());
         let balance = self.balances.get(&key).copied().unwrap_or(0);
         if balance < amount {
             return Err(WithdrawError::InsufficientBalance);
         }
         self.balances.insert(key, balance - amount);
-        Ok(Withdrawal { user: user.clone(), token: token.clone(), amount }.guard())
+        Ok(())
     }
 
     fn credit(&mut self, user: &AccountId, token: &AccountId, amount: u128) {

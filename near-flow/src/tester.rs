@@ -82,18 +82,23 @@ struct Inner<C> {
 /// let run = t.start(|c| c.withdraw(tok.clone(), U128(100)));
 /// t.interleave(|c| c.withdraw(tok.clone(), U128(100)));   // a concurrent transaction
 /// run.resolve(0, Err(Reverted));
-/// t.panic_next_step();                                   // exercise the finalizer path
 /// t.settle();
-/// assert_eq!(t.contract().balance_of(&user, &tok), 100);  // Withdrawal::compensate refunded
+/// assert_eq!(t.contract().balance_of(&user, &tok), 100);  // the else branch refunded the user
+///
+/// let run = t.start(|c| c.withdraw(tok.clone(), U128(100)));
+/// run.succeed(0);
+/// t.panic_next_step();                                   // a bug after a successful transfer
+/// t.settle();
+/// assert_eq!(t.contract().balance_of(&user, &tok), 0);    // the debit stands: no double refund
 /// ```
 ///
 /// Each step runs on the in-memory contract, and storage goes to near-sdk's
 /// mocked blockchain, so set up `testing_env!` as for any unit test. When a
 /// step panics (really, or via [`FlowTester::panic_next_step`]) its changes to
-/// the contract struct are reverted, the guards it received are compensated,
-/// and the run fails, just as on chain. Changes the panicking step made directly
-/// to mocked storage (for example through near-sdk collections) are *not*
-/// rolled back by the tester; [`crate::Locks`] are released by compensation as usual.
+/// the contract struct are reverted, the flow's locks are released and the
+/// run fails, just as on chain. A flow that returns `Err` in step 0 reverts
+/// the contract struct too. Changes made directly to mocked storage (for
+/// example through near-sdk collections) are *not* rolled back by the tester.
 pub struct FlowTester<C> {
     inner: Rc<RefCell<Inner<C>>>,
 }
@@ -122,16 +127,30 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
         }
     }
 
-    fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (R, Vec<FlowRun<C>>) {
+    fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Vec<FlowRun<C>>) {
         let prev = RECORDING.with(|r| r.borrow_mut().replace(Vec::new()));
         let out = {
             let mut inner = self.inner.borrow_mut();
-            let out = catch_unwind(AssertUnwindSafe(|| f(&mut inner.contract)));
-            match out {
-                Ok(out) => out,
+            let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
+            match catch_unwind(AssertUnwindSafe(|| f(&mut inner.contract))) {
+                Ok(out) => Some(out),
                 Err(p) => {
-                    RECORDING.with(|r| *r.borrow_mut() = prev);
-                    std::panic::resume_unwind(p);
+                    // A flow that returned `Err` in step 0 reverts its
+                    // transaction: restore the contract and report the run
+                    // as failed. Any other panic propagates.
+                    let failed_start = RECORDING.with(|r| {
+                        r.borrow()
+                            .as_ref()
+                            .and_then(|v| v.last())
+                            .is_some_and(|s| matches!(s.outcome, StepOutcome::Fail(_)))
+                    });
+                    if !failed_start {
+                        RECORDING.with(|r| *r.borrow_mut() = prev);
+                        std::panic::resume_unwind(p);
+                    }
+                    inner.contract =
+                        C::try_from_slice(&snapshot).expect("near-flow: contract state must deserialize");
+                    None
                 }
             }
         };
@@ -161,13 +180,14 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     }
 
     /// Runs `f` as another transaction between steps. Flows it starts are
-    /// tracked and returned.
-    pub fn interleave<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (R, Vec<FlowRun<C>>) {
+    /// tracked and returned. The value is `None` if the transaction reverted
+    /// because a flow returned `Err` in step 0.
+    pub fn interleave<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Vec<FlowRun<C>>) {
         self.record(f)
     }
 
-    /// The next step to run panics (its changes revert and the guards it
-    /// received are compensated).
+    /// The next step to run panics: its changes revert, the flow's locks are
+    /// released and the run fails.
     pub fn panic_next_step(&mut self) {
         self.inner.borrow_mut().panic_next_step = true;
     }
@@ -284,8 +304,8 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
     };
 
     if let Some(reason) = failure {
-        // As the finalizer does on chain: compensate the guards the step received.
-        (handle.abort)(&mut inner.contract, next);
+        // As the finalizer does on chain: release the flow's locks.
+        crate::locks::release_flow(next.flow);
         inner.runs[id].state = RunState::Finished(RunOutcome::Failed(format!(
             "near-flow: flow `{flow}` failed: step {step} panicked: {reason}"
         )));

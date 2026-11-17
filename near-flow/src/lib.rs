@@ -23,15 +23,18 @@
 //! impl Exchange {
 //!     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
 //!         let user = env::predecessor_account_id();
-//!         let _w = self.debit(&user, &token, amount.0)?;           // Guard<Withdrawal>: the refund is armed
+//!         self.debit(&user, &token, amount.0)?;                    // the contract's own balance logic
 //!
-//!         FungibleToken::at(&token)
-//!             .ft_transfer(user, amount, None)
+//!         let Ok(()) = FungibleToken::at(&token)
+//!             .ft_transfer(user.clone(), amount, None)
 //!             .deposit(ONE_YOCTO)
-//!             .await                                               // receipt boundary; `_w` travels with the flow
-//!             .map_err(|Reverted| WithdrawError::TransferFailed)?; // reverted: `_w` is refunded automatically
+//!             .await                                               // receipt boundary; user, token, amount travel with the flow
+//!         else {
+//!             self.credit(&user, &token, amount.0);                // reverted: refund, in plain sight
+//!             return Err(WithdrawError::TransferFailed);
+//!         };
 //!
-//!         Ok(amount)                                               // kept: the tokens left
+//!         Ok(amount)                                               // the tokens left; the debit stands
 //!     }
 //! }
 //! ```
@@ -39,7 +42,6 @@
 #[doc(hidden)]
 pub mod __private;
 mod call;
-mod guard;
 mod locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod tester;
@@ -48,8 +50,7 @@ pub use call::{
     Awaitable, Borsh, Call, CallDescriptor, CallResult, DecodeWith, Forwarded, Join, Json, Reverted,
     UnitCall, Unreadable, ValueCall,
 };
-pub use guard::{Compensate, Guard};
-pub use locks::{LockGuard, Locked, Locks};
+pub use locks::{Locked, Locks};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tester::{FlowRun, FlowTester, RunOutcome};
 
@@ -83,8 +84,7 @@ macro_rules! join {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, Call, CallResult, Compensate, Guard, Join, LockGuard, Locked, Locks, Reverted,
-        Unreadable, ONE_YOCTO,
+        ext, flows, join, Call, CallResult, Join, Locked, Locks, Reverted, Unreadable, ONE_YOCTO,
     };
 }
 
@@ -94,7 +94,7 @@ mod reject_export {
     ///
     /// Finalizers schedule a call to it when a flow fails, so that the caller
     /// of the flow observes a failed receipt *after* the flow's own state
-    /// changes (including compensation) have committed. It always panics.
+    /// changes (including any refund) have committed. It always panics.
     #[no_mangle]
     pub extern "C" fn __flow_reject() {
         use near_sdk::env;

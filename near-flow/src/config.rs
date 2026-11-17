@@ -20,7 +20,7 @@ pub const RESUME_GAS: Gas = Gas::from_tgas(15);
 pub const RESUME_WEIGHT: u64 = 1;
 
 /// Static gas reserved for each finalizer. It must cover reading the step
-/// outcome, compensating guards and scheduling the next step.
+/// outcome, releasing locks and scheduling the next step.
 pub const FINALIZE_GAS: Gas = Gas::from_tgas(15);
 /// Gas weight of each finalizer. Finalizers fund every later step, so they
 /// get a larger share of unused gas than a single call or resume.

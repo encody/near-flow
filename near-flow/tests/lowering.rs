@@ -1,7 +1,6 @@
 //! Flow bodies of various shapes, driven off-chain with `FlowTester`.
 
 use near_flow::prelude::*;
-#[allow(unused_imports)]
 use near_flow::Unreadable;
 use near_flow::{FlowTester, RunOutcome};
 use near_sdk::serde_json::json;
@@ -15,30 +14,21 @@ trait Svc {
     fn name(&self) -> String;
 }
 
-/// Adds `n` to `held`; compensating moves it to `compensated`.
-#[near(serializers = [borsh])]
-pub struct Hold {
-    n: u64,
-}
-
-impl Compensate for Hold {
-    type Contract = Lab;
-    fn compensate(self, c: &mut Lab) {
-        c.held -= self.n;
-        c.compensated += self.n;
-    }
-}
-
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
 pub struct Lab {
     log: Vec<String>,
     held: u64,
-    compensated: u64,
+    refunded: u64,
+    locks: Locks<String>,
 }
 
 fn val(r: CallResult<u64>) -> u64 {
     r.ok().and_then(|r| r.ok()).unwrap_or(0)
+}
+
+fn add(a: u64, r: CallResult<u64>) -> u64 {
+    a + val(r)
 }
 
 #[near_flow::flows]
@@ -46,7 +36,7 @@ fn val(r: CallResult<u64>) -> u64 {
 impl Lab {
     #[init]
     pub fn new() -> Self {
-        Self { log: Vec::new(), held: 0, compensated: 0 }
+        Self { log: Vec::new(), held: 0, refunded: 0, locks: Locks::new(b"l".to_vec()) }
     }
 
     /// Awaits inside `match` arms (one arm awaits twice), the arms rejoin with
@@ -68,9 +58,11 @@ impl Lab {
         Ok(format!("{name}/{prefix}{value}"))
     }
 
-    /// Two awaits in one statement.
+    /// A local evaluated before the `.await` in the same statement is
+    /// fine: it has the same value either side.
     pub async fn sum_two(&mut self, svc: AccountId) -> u64 {
-        let total = val(Svc::at(&svc).get("a".into()).await) + val(Svc::at(&svc).get("b".into()).await);
+        let a = val(Svc::at(&svc).get("a".into()).await);
+        let total = add(a, Svc::at(&svc).get("b".into()).await);
         total
     }
 
@@ -103,10 +95,9 @@ impl Lab {
         Some(acc)
     }
 
-    /// A guard carried across two awaits; the step after either may panic.
+    /// Holds `n` across two awaits; the step after either may panic.
     pub async fn hold(&mut self, svc: AccountId, n: u64, panic_at: u8) -> Result<u64, String> {
         self.held += n;
-        let h = Hold { n }.guard();
         let _ = Svc::at(&svc).get("1".into()).await;
         self.log.push("after 1".into());
         if panic_at == 1 {
@@ -117,54 +108,53 @@ impl Lab {
         if panic_at == 2 {
             panic!("boom at 2");
         }
-        Ok(h.n + val(r))
+        Ok(n + val(r))
     }
 
-    /// Outcome-based defaults: kept on `Ok`, compensated on `Err`, with the
-    /// explicit resolutions for the unusual cases.
-    pub async fn outcome(&mut self, svc: AccountId, n: u64, mode: u8) -> Result<u64, String> {
+    /// Compensation as ordinary code: `let ... else` on a `Call<()>`, then a
+    /// `match` with all three outcomes of a value call.
+    pub async fn reserve(&mut self, svc: AccountId, n: u64) -> Result<u64, String> {
         self.held += n;
-        let _h = Hold { n }.guard(); // not used after the await: `_` keeps it armed
-        let r = Svc::at(&svc).put("k".into(), n).await;
-        match mode {
-            0 => Ok(n),                                    // kept
-            1 => r.map(|()| n).map_err(|e| e.to_string()), // compensated iff reverted
-            2 => {
-                _h.commit(); // Err, but keep the effect
-                Err("committed".into())
+        let Ok(()) = Svc::at(&svc).put("k".into(), n).await else {
+            self.held -= n;
+            self.refunded += n;
+            return Err("put reverted".into());
+        };
+        match Svc::at(&svc).get("k".into()).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_unreadable)) => Err("unreadable; reservation kept".into()),
+            Err(Reverted) => {
+                self.held -= n;
+                self.refunded += n;
+                Err("get reverted".into())
             }
-            3 => {
-                _h.compensate(self); // Ok, but undo it
-                Ok(0)
-            }
-            _ => Err("plain error".into()), // compensated
         }
     }
 
-    /// Fails in step 0, after arming a guard: compensated in the same receipt.
+    /// `Err` in step 0 reverts the step.
     pub async fn fail_early(&mut self, n: u64) -> Result<(), String> {
         self.held += n;
-        let _h = Hold { n }.guard();
         Err("early".into())
     }
 
-    /// Bug: the guard is dropped mid-flow. The safety net panics.
-    pub async fn drops_guard(&mut self, svc: AccountId, n: u64) -> Result<(), String> {
-        self.held += n;
-        let _carried = Hold { n }.guard();
-        let _ = Svc::at(&svc).get("x".into()).await;
-        self.held += 1;
-        let dropped = Hold { n: 1 }.guard();
-        drop(dropped);
-        Ok(())
+    /// Takes a lock across an `.await`; ends according to `end`.
+    pub async fn locked(&mut self, svc: AccountId, key: String, end: u8) -> Result<(), String> {
+        self.locks.acquire(&key).map_err(|e| e.to_string())?;
+        let _ = Svc::at(&svc).get(key.clone()).await;
+        match end {
+            0 => Ok(()),
+            1 => Err("asked to fail".into()),
+            2 => panic!("asked to panic"),
+            _ => {
+                self.locks.release(&key);
+                let _ = Svc::at(&svc).get(key).await;
+                Ok(())
+            }
+        }
     }
 
-    /// Bug: a guard named without `_` and not used after the `.await` is not
-    /// carried, so it is dropped at the `.await`.
-    pub async fn forgets_guard(&mut self, svc: AccountId) -> Result<(), String> {
-        let h = Hold { n: 0 }.guard();
-        let _ = Svc::at(&svc).get("x".into()).await;
-        Ok(())
+    pub fn is_locked(&self, key: String) -> bool {
+        self.locks.is_locked(&key)
     }
 
     /// Fire and forget; no await at all.
@@ -294,7 +284,7 @@ fn option_flow() {
 }
 
 #[test]
-fn real_panics_revert_the_step_and_compensate_guards() {
+fn real_panics_revert_only_the_panicking_step() {
     let mut t = tester();
 
     let run = t.start(|c| c.hold(svc(), 10, 1));
@@ -302,8 +292,8 @@ fn real_panics_revert_the_step_and_compensate_guards() {
     t.settle();
     let err = run.error().unwrap();
     assert!(err.contains("step 1 panicked: boom at 1"), "{err}");
-    assert_eq!((t.contract().held, t.contract().compensated), (0, 10));
-    // The panicking step's own write was reverted.
+    // Step 0's write committed; the panicking step's write reverted.
+    assert_eq!(t.contract().held, 10);
     assert!(t.contract().log().is_empty());
 
     let run = t.start(|c| c.hold(svc(), 20, 2));
@@ -312,68 +302,85 @@ fn real_panics_revert_the_step_and_compensate_guards() {
     run.resolve(0, Ok(json!(1)));
     t.settle();
     assert!(run.error().unwrap().contains("boom at 2"));
-    assert_eq!((t.contract().held, t.contract().compensated), (0, 30));
     assert_eq!(t.contract().log(), vec!["after 1"]);
 
-    // No panic: the flow ends `Ok`, so the guard is kept.
     let run = t.start(|c| c.hold(svc(), 1, 0));
     run.succeed(0);
     t.settle();
     run.resolve(0, Ok(json!(41)));
     t.settle();
     assert_eq!(run.result::<u64>(), Some(42));
-    assert_eq!((t.contract().held, t.contract().compensated), (1, 30));
 }
 
-fn outcome_of(mode: u8, revert: bool) -> (Option<String>, u64, u64) {
+fn reserve_with(
+    first: Option<bool>,
+    second: Option<Result<near_sdk::serde_json::Value, ()>>,
+) -> (Option<String>, u64, u64) {
     let mut t = tester();
-    let run = t.start(|c| c.outcome(svc(), 5, mode));
-    if revert {
-        run.revert(0);
-    } else {
-        run.succeed(0);
+    let run = t.start(|c| c.reserve(svc(), 5));
+    match first {
+        Some(true) => run.succeed(0),
+        _ => run.revert(0),
     }
     t.settle();
+    match second {
+        Some(Ok(v)) => {
+            run.resolve(0, Ok(v));
+            t.settle();
+        }
+        Some(Err(())) => {
+            run.revert(0);
+            t.settle();
+        }
+        None => {}
+    }
     let c = t.contract();
-    (run.error(), c.held, c.compensated)
+    (run.error(), c.held, c.refunded)
 }
 
 #[test]
-fn guards_resolve_by_outcome() {
-    assert_eq!(outcome_of(0, false), (None, 5, 0), "Ok: kept");
-    assert_eq!(outcome_of(1, false), (None, 5, 0), "Ok: kept");
-    assert_eq!(outcome_of(1, true), (Some("the called receipt reverted".into()), 0, 5), "Err: compensated");
-    assert_eq!(outcome_of(2, false), (Some("committed".into()), 5, 0), "Err + commit: kept");
-    assert_eq!(outcome_of(3, false), (None, 0, 5), "Ok + compensate: undone");
-    assert_eq!(outcome_of(4, false), (Some("plain error".into()), 0, 5), "Err: compensated");
+fn compensation_is_ordinary_code() {
+    assert_eq!(reserve_with(Some(false), None), (Some("put reverted".into()), 0, 5));
+    assert_eq!(reserve_with(Some(true), Some(Ok(json!(7)))), (None, 5, 0));
+    assert_eq!(
+        reserve_with(Some(true), Some(Ok(json!("garbage")))),
+        (Some("unreadable; reservation kept".into()), 5, 0)
+    );
+    assert_eq!(reserve_with(Some(true), Some(Err(()))), (Some("get reverted".into()), 0, 5));
 }
 
 #[test]
-fn err_in_step_zero_compensates_in_the_same_receipt() {
+fn err_in_step_zero_reverts_the_step() {
     let mut t = tester();
     let run = t.start(|c| c.fail_early(9));
     assert_eq!(run.error().unwrap(), "early");
-    assert_eq!((t.contract().held, t.contract().compensated), (0, 9));
+    assert_eq!(t.contract().held, 0);
 }
 
 #[test]
-fn dropping_a_guard_mid_flow_fails_the_step_and_compensates_carried_guards() {
+fn locks_are_released_on_every_exit() {
+    for end in [0u8, 1, 2] {
+        let mut t = tester();
+        let run = t.start(|c| c.locked(svc(), "k".into(), end));
+        assert!(t.contract().is_locked("k".into()));
+        let (_, busy) = t.interleave(|c| c.locked(svc(), "k".into(), 0));
+        assert_eq!(busy[0].error().unwrap(), "locked since 0");
+        run.succeed(0);
+        t.settle();
+        assert_eq!(run.is_done(), end == 0, "end {end}");
+        assert!(!t.contract().is_locked("k".into()), "end {end}");
+    }
+
+    // Released early, before the flow's next `.await`.
     let mut t = tester();
-    let run = t.start(|c| c.drops_guard(svc(), 4));
-    assert_eq!(t.contract().held, 4);
+    let run = t.start(|c| c.locked(svc(), "k".into(), 3));
     run.succeed(0);
     t.settle();
-    let err = run.error().unwrap();
-    assert!(err.contains("was dropped before its flow ended"), "{err}");
-    // The step's writes were reverted; the carried guard was compensated.
-    assert_eq!((t.contract().held, t.contract().compensated), (0, 4));
-}
-
-#[test]
-#[should_panic(expected = "was dropped before its flow ended")]
-fn a_guard_not_carried_across_an_await_is_caught() {
-    let mut t = tester();
-    t.start(|c| c.forgets_guard(svc()));
+    assert!(run.is_pending());
+    assert!(!t.contract().is_locked("k".into()));
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_done());
 }
 
 #[test]

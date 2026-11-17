@@ -7,7 +7,7 @@ use crate::config;
 use crate::RawResult;
 
 /// The callee's receipt reverted: none of its changes happened, so
-/// compensating is always correct. `?` on an awaited call propagates only
+/// undoing your own effects is always correct. `?` on an awaited call propagates only
 /// this.
 #[derive(
     Clone,
@@ -33,7 +33,7 @@ impl std::fmt::Display for Reverted {
 impl std::error::Error for Reverted {}
 
 /// The callee **committed**, but its return value cannot be read. Treating
-/// this as a revert would compensate an effect that already happened, so
+/// this as a revert would undo an effect that already happened, so
 /// near-flow ships no `From<Unreadable>` impls: handling it is an explicit
 /// choice.
 #[non_exhaustive]

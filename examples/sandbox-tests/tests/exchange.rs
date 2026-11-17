@@ -157,7 +157,7 @@ async fn on_chain_flows() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn guards_resolve_by_outcome_on_chain() -> anyhow::Result<()> {
+async fn failure_semantics_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
     let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
     let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
@@ -175,33 +175,40 @@ async fn guards_resolve_by_outcome_on_chain() -> anyhow::Result<()> {
         let locked: bool = probe.view("is_locked").args_json(json!({ "token": ft.id() })).await?.json()?;
         anyhow::Ok((s, locked))
     };
-    let run = |amount: &'static str, end: &'static str| {
+    let run = |token: &near_workspaces::AccountId, amount: &'static str, end: &'static str| {
         user.call(probe.id(), "reserve_and_check")
-            .args_json(json!({ "token": ft.id(), "amount": amount, "end": end }))
+            .args_json(json!({ "token": token, "amount": amount, "end": end }))
             .max_gas()
             .transact()
     };
 
-    // A panic in the step after the `.await`: its writes revert; the
-    // finalizer compensates the carried `Reserved` guard and releases the
-    // lock; then the flow fails.
-    let res = run("5", "panic").await?;
+    // A panic in the step after a successful call: that step's write
+    // reverts, step 0's reservation stands (no compensation runs), the
+    // finalizer releases the lock and the flow fails.
+    let res = run(ft.id(), "5", "panic").await?;
     assert!(res.is_failure(), "{res:#?}");
     let text = failure_text(&res);
     assert!(text.contains("step 1 panicked"), "{text}");
-    assert_eq!(state().await?, (("0".into(), "5".into(), 0), false));
+    assert_eq!(state().await?, (("5".into(), "0".into(), 0), false));
 
-    // `Err`: state commits, the guard is compensated in the same receipt,
-    // then the caller sees a failure.
-    let res = run("3", "err").await?;
+    // `Err` in a later step: the step commits, the lock is released, then the
+    // caller sees a failure.
+    let res = run(ft.id(), "3", "err").await?;
     assert!(res.is_failure(), "{res:#?}");
     assert!(failure_text(&res).contains("asked to fail"), "{}", failure_text(&res));
-    assert_eq!(state().await?, (("0".into(), "8".into(), 1), false));
+    assert_eq!(state().await?, (("8".into(), "0".into(), 1), false));
 
-    // `Ok`: the guard is kept, and the lock is still released (`ON_OK`).
-    let res = run("7", "ok").await?;
+    // The call reverts (the probe account itself is not a token): the
+    // `else` branch undoes the reservation and that undo commits.
+    let res = run(probe.id(), "4", "ok").await?;
+    assert!(res.is_failure(), "{res:#?}");
+    assert!(failure_text(&res).contains("balance read reverted"), "{}", failure_text(&res));
+    assert_eq!(state().await?, (("8".into(), "4".into(), 1), false));
+
+    // `Ok`: committed, and the lock is released.
+    let res = run(ft.id(), "7", "ok").await?;
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "42");
-    assert_eq!(state().await?, (("7".into(), "8".into(), 2), false));
+    assert_eq!(state().await?, (("15".into(), "4".into(), 2), false));
     Ok(())
 }
