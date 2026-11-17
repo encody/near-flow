@@ -172,6 +172,48 @@ impl<T: serde::Serialize> Outcome<T> {
     }
 }
 
+/// Type-checks that a flow without a spelled-out `Result<T, E>` return type
+/// does not return a `Result` through an alias: `ReturnProbe::<R>(..).kind()`
+/// is [`ResultReturnMustBeSpelledOut`] exactly when `R` is a `Result`.
+pub struct ReturnProbe<R>(pub PhantomData<R>);
+
+pub struct InfallibleReturn;
+
+/// A flow's `Result` return type must be written `Result<T, E>`, not as an
+/// alias, so that its `Err` fails the flow.
+///
+/// ```compile_fail
+/// use near_sdk::{near, PanicOnDefault};
+///
+/// pub type Res<T> = Result<T, String>;
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> Res<u64> {
+///         Err("e".into())
+///     }
+/// }
+/// ```
+pub struct ResultReturnMustBeSpelledOut;
+
+impl<T, E> ReturnProbe<Result<T, E>> {
+    pub fn kind(&self) -> ResultReturnMustBeSpelledOut {
+        ResultReturnMustBeSpelledOut
+    }
+}
+
+pub trait ProbeInfallible {
+    fn kind(&self) -> InfallibleReturn {
+        InfallibleReturn
+    }
+}
+impl<R> ProbeInfallible for ReturnProbe<R> {}
+
 /// Static description of one flow.
 pub struct FlowMeta {
     pub name: &'static str,
@@ -188,12 +230,19 @@ pub struct FlowMeta {
 }
 
 impl FlowMeta {
-    /// The continuation for `step`, carrying the current flow id.
-    pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>, calls: CallsMeta) -> Continuation {
+    /// The continuation for `step`, carrying the current flow id. `types`
+    /// are the type names of the step's captured locals and awaited call.
+    pub fn continuation(
+        &'static self,
+        step: u16,
+        vars: Vec<Vec<u8>>,
+        calls: CallsMeta,
+        types: &[&str],
+    ) -> Continuation {
         Continuation {
             flow: current_flow(),
             step,
-            schema: self.schemas[step as usize],
+            schema: self.layout_hash(step, types),
             vars,
             caps: calls.caps,
             trace: current_trace(),
@@ -209,8 +258,16 @@ impl FlowMeta {
         }
     }
 
-    pub fn schema_matches(&self, cont: &Continuation) -> bool {
-        self.schemas.get(cont.step as usize) == Some(&cont.schema)
+    fn layout_hash(&self, step: u16, types: &[&str]) -> [u8; 8] {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let base = self.schemas.get(step as usize).copied().unwrap_or_default();
+        for part in std::iter::once(&base[..]).chain(types.iter().flat_map(|t| [t.as_bytes(), b"\0"])) {
+            for &b in part {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h.to_le_bytes()
     }
 }
 
@@ -244,6 +301,10 @@ impl<T> Witness<T> {
 
     #[inline(always)]
     pub fn bind(&self, _value: &T) {}
+
+    pub fn type_name(&self) -> &'static str {
+        std::any::type_name::<T>()
+    }
 }
 
 impl<T: BorshDeserialize> Witness<T> {
@@ -362,7 +423,8 @@ impl<T> FlowFromResidual<Option<Infallible>> for Option<T> {
 
 thread_local! {
     // Wasm is single-threaded: these are plain statics there.
-    static CURRENT_FLOW: Cell<u64> = const { Cell::new(0) };
+    // `None` outside flow code; `Some(0)` in a step of a flow with no id yet.
+    static CURRENT_FLOW: Cell<Option<u64>> = const { Cell::new(None) };
     static CURRENT_TRACE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -378,7 +440,11 @@ const NEXT_FLOW_KEY: &[u8] = b"__nf:next_flow";
 
 /// The id of the flow whose step is running (0 if it has none yet).
 pub fn current_flow() -> u64 {
-    CURRENT_FLOW.with(Cell::get)
+    CURRENT_FLOW.with(Cell::get).unwrap_or(0)
+}
+
+pub(crate) fn in_flow() -> bool {
+    CURRENT_FLOW.with(Cell::get).is_some()
 }
 
 /// The current flow's id, allocating one (from a counter in storage) if it
@@ -394,13 +460,31 @@ pub(crate) fn current_flow_or_allocate() -> u64 {
         .wrapping_add(1)
         .max(1);
     env::storage_write(NEXT_FLOW_KEY, &borsh::to_vec(&next).unwrap());
-    CURRENT_FLOW.with(|c| c.set(next));
+    CURRENT_FLOW.with(|c| c.set(Some(next)));
     next
+}
+
+/// The flow state around a step: a flow's entry method may be called from
+/// another flow's step, whose state must survive it.
+pub struct OuterFlow {
+    flow: Option<u64>,
+    trace: String,
+}
+
+pub fn outer_flow() -> OuterFlow {
+    OuterFlow { flow: CURRENT_FLOW.with(Cell::get), trace: current_trace() }
+}
+
+pub(crate) fn restore_flow(outer: OuterFlow) {
+    CURRENT_FLOW.with(|c| c.set(outer.flow));
+    if TRACE {
+        CURRENT_TRACE.with(|t| *t.borrow_mut() = outer.trace);
+    }
 }
 
 /// Called at the start of every step with its continuation.
 pub fn begin_step(cont: &Continuation) {
-    CURRENT_FLOW.with(|c| c.set(cont.flow));
+    CURRENT_FLOW.with(|c| c.set(Some(cont.flow)));
     if TRACE {
         CURRENT_TRACE.with(|t| t.borrow_mut().clone_from(&cont.trace));
     }
@@ -408,11 +492,11 @@ pub fn begin_step(cont: &Continuation) {
 
 /// Called after every step: when the flow ends (`Ok`, `Err`, forward), its
 /// locks are released.
-pub fn end_step<T>(outcome: &Outcome<T>) {
+pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
     if outcome.ends_flow() {
         crate::locks::release_flow(current_flow());
     }
-    CURRENT_FLOW.with(|c| c.set(0));
+    restore_flow(outer);
 }
 
 // ---------------------------------------------------------------------------
@@ -570,13 +654,13 @@ pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
         .collect()
 }
 
-/// Checks a continuation's layout before resuming it. A mismatch panics, so
-/// the finalizer sees a failed step.
-pub fn check_schema(meta: &FlowMeta, cont: &Continuation) {
-    if !meta.schema_matches(cont) {
+/// Checks a continuation's layout before resuming step `step`. A mismatch
+/// panics, so the finalizer sees a failed step.
+pub fn check_layout(meta: &FlowMeta, step: u16, schema: &[u8; 8], types: &[&str]) {
+    if meta.layout_hash(step, types) != *schema {
         env::panic_str(&format!(
-            "near-flow: flow `{}` cannot resume step {}: unknown layout (contract upgraded?)",
-            meta.name, cont.step
+            "near-flow: flow `{}` cannot resume step {step}: unknown layout (contract upgraded?)",
+            meta.name
         ));
     }
 }

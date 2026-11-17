@@ -310,7 +310,17 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 }
             }
         };
-        let started = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), prev));
+        let mut started = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), prev));
+        if out.is_none() {
+            // The failing flow's start is the last; the others' receipts never existed.
+            let failed = started.pop();
+            for s in started.drain(..) {
+                if let RunState::Pending { next, .. } = s.state {
+                    crate::locks::release_flow(next.flow);
+                }
+            }
+            started.extend(failed);
+        }
         let mut runs = Vec::new();
         let mut inner = self.inner.borrow_mut();
         for s in started {
@@ -478,6 +488,7 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
     } else {
         let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
         let _active = Activate::new();
+        let outer = crate::__private::outer_flow();
         let res =
             catch_unwind(AssertUnwindSafe(|| (handle.resume)(&mut inner.contract, next.clone(), results)));
         match res {
@@ -490,6 +501,12 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
             Err(p) => {
                 inner.contract =
                     C::try_from_slice(&snapshot).expect("near-flow: contract state must deserialize");
+                // Mocked storage isn't rolled back: free locks under an id this step allocated.
+                let allocated = crate::__private::current_flow();
+                if allocated != next.flow {
+                    crate::locks::release_flow(allocated);
+                }
+                crate::__private::restore_flow(outer);
                 Some(panic_message(&*p))
             }
         }

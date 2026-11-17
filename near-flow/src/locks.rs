@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::{env, IntoStorageKey};
 
-use crate::__private::{current_flow, current_flow_or_allocate};
+use crate::__private::{current_flow, current_flow_or_allocate, in_flow};
 
 /// Mutual exclusion across `.await`s.
 ///
@@ -115,7 +115,7 @@ impl<K: BorshSerialize> Locks<K> {
     /// Acquires `key` for the current flow, with no expiry. Acquiring a key
     /// the flow already holds succeeds.
     ///
-    /// Must be called from flow code (an `async fn` in `#[flows]`).
+    /// Panics outside flow code (an `async fn` in `#[flows]`).
     pub fn acquire(&mut self, key: &K) -> Result<(), Locked> {
         self.acquire_inner(key, None)
     }
@@ -128,6 +128,11 @@ impl<K: BorshSerialize> Locks<K> {
     }
 
     fn acquire_inner(&mut self, key: &K, expires_after_ns: Option<u64>) -> Result<(), Locked> {
+        if !in_flow() {
+            env::panic_str(
+                "near-flow: `Locks::acquire` called outside flow code; nothing would release the lock",
+            );
+        }
         let storage_key = self.storage_key(key);
         let now = env::block_timestamp();
         let current = current_flow();

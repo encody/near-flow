@@ -207,6 +207,39 @@ impl Lab {
             .map_err(|e| e.to_string())
     }
 
+    /// One branch awaits, the other returns early.
+    pub async fn await_or_return(&mut self, svc: AccountId, go: bool) -> Result<u64, String> {
+        let v = if go {
+            ext_svc::ext_awaitable(svc).get("k".into()).await.map_err(|e| e.to_string())?.unwrap_or(0)
+        } else {
+            return Err("not going".into());
+        };
+        Ok(v + 1)
+    }
+
+    pub async fn no_await(&mut self) -> u64 {
+        1
+    }
+
+    /// Calls another flow's entry method while holding a lock.
+    pub async fn nested(&mut self, svc: AccountId) -> Result<(), String> {
+        self.locks.acquire(&"n".to_string()).map_err(|e| e.to_string())?;
+        let _ = self.no_await();
+        let _ = ext_svc::ext_awaitable(svc).get("n".into()).await;
+        Ok(())
+    }
+
+    /// Takes its first lock after an `.await`, then panics.
+    pub async fn lock_then_panic(&mut self, svc: AccountId) {
+        let _ = ext_svc::ext_awaitable(svc).get("p".into()).await;
+        let _ = self.locks.acquire(&"p".to_string());
+        panic!("after acquiring");
+    }
+
+    pub fn acquire_outside_flow(&mut self) {
+        let _ = self.locks.acquire(&"o".to_string());
+    }
+
     pub fn log(&self) -> Vec<String> {
         self.log.clone()
     }
@@ -524,4 +557,56 @@ fn tester_trace_shows_locations_and_values() {
     );
     assert!(trace[2].contains("committed 7 -> ok: tail at near-flow/tests/lowering.rs:"), "{}", trace[2]);
     assert!(trace[2].ends_with("returned 7"), "{}", trace[2]);
+}
+
+#[test]
+fn branch_that_returns_early_joins_with_one_that_awaits() {
+    let mut t = tester();
+    let run = t.start(|c| c.await_or_return(svc(), true));
+    run.resolve(0, Ok(json!(41)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(42));
+
+    let run = t.start(|c| c.await_or_return(svc(), false));
+    assert_eq!(run.error().unwrap(), "not going");
+}
+
+#[test]
+fn nested_flow_entry_keeps_the_outer_flows_locks() {
+    let mut t = tester();
+    let (_, runs) = t.interleave(|c| c.nested(svc()));
+    let run = runs.into_iter().find(|r| r.is_pending()).unwrap();
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_done());
+    assert!(!t.contract().is_locked("n".into()));
+}
+
+#[test]
+#[should_panic(expected = "`Locks::acquire` called outside flow code")]
+fn acquire_outside_flow_code_panics() {
+    tester().contract_mut().acquire_outside_flow();
+}
+
+#[test]
+fn panicking_step_releases_locks_it_took() {
+    let mut t = tester();
+    let run = t.start(|c| c.lock_then_panic(svc()));
+    run.succeed(0);
+    t.settle();
+    assert!(run.error().unwrap().contains("after acquiring"));
+    assert!(!t.contract().is_locked("p".into()));
+}
+
+#[test]
+fn reverted_transaction_starts_no_flows() {
+    let mut t = tester();
+    let (out, runs) = t.interleave(|c| {
+        let _ = c.locked(svc(), "r".into(), 0);
+        let _ = c.fail_early(1);
+    });
+    assert!(out.is_none());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].error().unwrap(), "early");
+    assert!(!t.contract().is_locked("r".into()));
 }

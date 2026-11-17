@@ -227,9 +227,9 @@ impl<'a> Lowerer<'a> {
             }
             return out;
         }
-        // A block that ends in `return ..;` (or a panic) has no value; adding
-        // `Exit::Return(())` after it would not type-check.
-        if !(diverges && matches!(k, Cont::Tail)) {
+        // A block that ends in `return ..;` (or a panic) has no value: passing
+        // `()` on to the continuation would not type-check.
+        if !diverges {
             out.extend(self.apply(None, scope, k));
         }
         out
@@ -355,17 +355,20 @@ impl<'a> Lowerer<'a> {
         let stash = self.stash(&captured);
         let meta = self.meta;
         let cap = self.cap;
+        let captured_witnesses = captured.iter().map(|&id| witness(id));
+        let types = quote!(&[#(#captured_witnesses.type_name(),)* #w.type_name()]);
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #w.bind(&__flow_call);
             let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
             return ::near_flow::__private::Exit::Await {
                 calls: __flow_calls,
-                next: #meta.continuation(#next, #stash, __flow_meta),
+                next: #meta.continuation(#next, #stash, __flow_meta, #types),
             };
         };
 
-        let mut body = self.restore(&captured);
+        let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, &__flow_schema, #types););
+        body.extend(self.restore(&captured));
         let ph = placeholder(aw);
         body.extend(quote! {
             let #ph = ::near_flow::__private::resume_awaitable(&#w, &mut __flow_results);

@@ -183,6 +183,12 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
                  available in v0.1",
             ));
         }
+        if a.path().is_ident("result_serializer") {
+            return Err(syn::Error::new(
+                a.span(),
+                "near-flow: a flow's result is always JSON; `#[result_serializer]` is not supported",
+            ));
+        }
     }
     check_forbidden(&f.block)?;
 
@@ -247,6 +253,22 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
         None => quote!(|__flow_r| ::core::result::Result::Ok(__flow_r)),
     };
 
+    let return_check = match &err_ty {
+        Some(_) => TokenStream::new(),
+        None => {
+            let check_fn = format_ident!("__flow_{}_return_check", name);
+            quote_spanned! {ret.span()=>
+                #[allow(dead_code)]
+                fn #check_fn() {
+                    #[allow(unused_imports)]
+                    use ::near_flow::__private::ProbeInfallible as _;
+                    let _: ::near_flow::__private::InfallibleReturn =
+                        ::near_flow::__private::ReturnProbe::<#ret>(::core::marker::PhantomData).kind();
+                }
+            }
+        }
+    };
+
     let span = f.sig.ident.span();
     // `#[cfg(..)]` on a flow applies to everything generated for it.
     let cfgs: Vec<&syn::Attribute> = f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
@@ -264,6 +286,9 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
         };
 
         #cfgs
+        #return_check
+
+        #cfgs
         #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, clippy::all)]
         fn #step_fn(
             &mut self,
@@ -277,8 +302,9 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
             let mut __flow_cont = __flow_cont;
             let mut __flow_results = __flow_results.into_iter();
             '__flow_loop: loop {
-                let ::near_flow::__private::Continuation { step: __flow_step, vars: __flow_vars, .. } =
-                    ::core::mem::take(&mut __flow_cont);
+                let ::near_flow::__private::Continuation {
+                    step: __flow_step, schema: __flow_schema, vars: __flow_vars, ..
+                } = ::core::mem::take(&mut __flow_cont);
                 let mut __flow_vars = __flow_vars.into_iter();
                 match __flow_step {
                     #(#arms)*
@@ -294,10 +320,11 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Outcome<#ok_ty> {
+            let __flow_outer = ::near_flow::__private::outer_flow();
             let __flow_outcome =
                 self.#step_fn(__flow_params, __flow_cont, __flow_results).into_outcome(#convert);
             // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
-            ::near_flow::__private::end_step(&__flow_outcome);
+            ::near_flow::__private::end_step(&__flow_outcome, __flow_outer);
             __flow_outcome
         }
 
@@ -307,7 +334,6 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::StepResult {
-            ::near_flow::__private::check_schema(&Self::#meta_const, &__flow_cont);
             self.#drive_fn(::core::option::Option::None, __flow_cont, __flow_results).into_step_result()
         }
 
@@ -418,6 +444,19 @@ mod tests {
             quote! { let Some(x) = o else { X::at(&t).go().await; return Err("e".into()); }; Ok(a) },
         );
         assert!(err.contains("not in a supported position"), "{err}");
+    }
+
+    #[test]
+    fn rejects_result_serializer() {
+        let item = quote! {
+            #[near]
+            impl C {
+                #[result_serializer(borsh)]
+                pub async fn f(&mut self) -> u64 { 1 }
+            }
+        };
+        let err = super::expand(proc_macro2::TokenStream::new(), item).unwrap_err().to_string();
+        assert!(err.contains("`#[result_serializer]` is not supported"), "{err}");
     }
 
     #[test]
