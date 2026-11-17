@@ -399,7 +399,8 @@ async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
 /// less gas still, the receipt fails before the budget check.
 async fn budget(user: &Account, contract: &Contract, method: &str, args: &Value) -> anyhow::Result<u64> {
     for tgas in 2..30 {
-        let res = user.call(contract.id(), method).args_json(args).gas(Gas::from_tgas(tgas)).transact().await?;
+        let res =
+            user.call(contract.id(), method).args_json(args).gas(Gas::from_tgas(tgas)).transact().await?;
         let text = failure_text(&res);
         if let Some(gas) = text.split("of prepaid gas (").nth(1).and_then(|t| t.split(" gas)").next()) {
             return Ok(gas.parse()?);
@@ -438,5 +439,27 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
         );
         assert!(res.is_success(), "{method} with exactly {gas} gas: {res:#?}");
     }
+    Ok(())
+}
+
+/// The upgrade procedure: drain, deploy, stop draining.
+#[tokio::test]
+async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
+    let env = setup().await?;
+    let withdraw = json!({ "token": env.ft.id(), "amount": "1" });
+
+    let res = env.call("start_drain", json!({})).await?;
+    assert!(failure_text(&res).contains("private"), "only the contract may drain: {}", failure_text(&res));
+    env.exchange.call("start_drain").transact().await?.into_result()?;
+
+    let res = env.call("withdraw", withdraw.clone()).await?;
+    assert!(failure_text(&res).contains("the contract is draining flows"), "{}", failure_text(&res));
+    assert_eq!(env.exchange_balance().await?, "100", "methods that aren't flows still work");
+    assert!(env.exchange.view("drain_complete").await?.json::<bool>()?);
+
+    env.exchange.as_account().deploy(&wasm("near-flow-example-exchange")).await?.into_result()?;
+    env.exchange.call("stop_drain").transact().await?.into_result()?;
+    let res = env.call("withdraw", withdraw).await?;
+    assert!(res.is_success(), "{res:#?}");
     Ok(())
 }

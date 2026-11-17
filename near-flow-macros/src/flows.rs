@@ -249,6 +249,9 @@ fn expand_flow(
         }
     }
     check_forbidden(&f.block)?;
+    // A captured local's type may be inferred in any step, so a continuation
+    // is only safe to resume on exactly the flow that created it.
+    let flow_code = format!("{} {}", f.sig.to_token_stream(), f.block.to_token_stream());
 
     let name = f.sig.ident.clone();
     let upper = name.to_string().to_uppercase();
@@ -331,8 +334,8 @@ fn expand_flow(
     let exits = rw.exits.borrow().clone();
     let exit_kinds = exits.iter().map(|(k, _)| k.clone());
     let exit_locations = exits.iter().map(|(_, l)| l.clone());
-    let schemas = lowered.layouts.iter().map(|l| {
-        let h = fnv64(&format!("near-flow/{name_str}/{l}"));
+    let schemas = (0..lowered.segments.len()).map(|n| {
+        let h = fnv64(&format!("near-flow/{name_str}/{n}/{flow_code}"));
         quote!([#(#h),*])
     });
     let resume_str = resume_method.to_string();
@@ -458,6 +461,7 @@ fn expand_flow(
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::StepResult {
+            ::near_flow::__private::check_alive(&Self::#meta_const, &__flow_cont);
             self.#drive_fn(::core::option::Option::None, __flow_cont, __flow_results).into_step_result()
         }
 
@@ -477,6 +481,7 @@ fn expand_flow(
     let entry: ImplItem = syn::parse_quote_spanned! {span=>
         #(#attrs)*
         #vis fn #name(&mut self, #(#entry_params),*) -> ::near_flow::__private::near_sdk::PromiseOrValue<#ok_ty> {
+            ::near_flow::__private::check_drain(&Self::#meta_const);
             ::near_flow::__private::check_budget(&Self::#meta_const);
             let __flow_outcome = self.#drive_fn(
                 ::core::option::Option::Some((#(#param_idents,)*)),
@@ -582,6 +587,29 @@ mod tests {
         );
         let awaits = (0..46).map(|_| quote! { let _ = X::at(&t).go().await; });
         assert_eq!(expand_err(quote! { #(#awaits)* Ok(a) }), "");
+    }
+
+    #[test]
+    fn any_edit_to_a_flow_changes_every_step_hash() {
+        let schemas = |first: proc_macro2::TokenStream| {
+            let item = quote! {
+                #[near]
+                impl C {
+                    pub async fn f(&mut self, t: AccountId) -> u64 {
+                        #first
+                        let _ = X::at(&t).go().await;
+                        amount
+                    }
+                }
+            };
+            let out = super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string();
+            let (start, end) = (out.find("schemas :").unwrap(), out.find("entry :").unwrap());
+            out[start..end].to_owned()
+        };
+        // Only step 0 changes, but step 1 restores `amount`, whose type step 0 infers.
+        let a = schemas(quote! { let amount = 5u64; });
+        let b = schemas(quote! { let amount = 5u128; });
+        assert_ne!(a, b);
     }
 
     #[test]

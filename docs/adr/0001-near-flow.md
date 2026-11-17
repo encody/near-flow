@@ -206,7 +206,7 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 2. **Build the CFG.** Branches that rejoin after an `.await` share their continuation, so code after an `if` is never duplicated.
 3. **Liveness analysis** (syntactic) decides which locals cross each `.await`. Those locals make up the step's captured set.
 4. **Emit step code.** Step 0 goes into the public entry method; every other step becomes a `match` arm in `__flow_<name>_resume`. The arm starts by reading the call result into the user's `let ... else` or `match`.
-5. **Hash each step's code** (its tokens, the joins it runs and the `.await` it resumes from) into a `SCHEMA_HASH`, so a continuation can only resume the exact code that created it.
+5. **Hash the flow's code** (its signature and body) with each step's number into a `SCHEMA_HASH`, so a continuation can only resume the exact code that created it. Hashing only the step's own code isn't enough: a captured local's type may be inferred in an earlier step.
 
 ### Continuation encoding
 
@@ -214,7 +214,7 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 #[derive(BorshSerialize, BorshDeserialize)]
 pub struct Continuation {
     pub step: u16,
-    pub schema: [u8; 8],      // SCHEMA_HASH of this step's code
+    pub schema: [u8; 8],      // SCHEMA_HASH: the flow's code and this step's number
     pub vars: Vec<Vec<u8>>,   // one Borsh blob per captured local
 }
 ```
@@ -417,7 +417,7 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 A NEAR account runs one version of its code at a time, so a flow in flight during an upgrade would resume on code it didn't start on. Durable-execution systems avoid this by keeping each run on the code it started with and retiring old code once its runs finish (Temporal's pinned workflows, Restate's immutable deployments, Azure Durable Functions' side-by-side deployments); migrating or patching in-flight runs is the costly fallback, kept for long-running workflows. On NEAR, keeping a run on its code means draining before the deploy. Flows wait only a few blocks between steps, so a drain takes seconds.
 
-- **Strict detection.** Each continuation carries its step's `SCHEMA_HASH`, a hash of the step's code. A resume with any other hash panics; the finalizer releases the flow's locks and the caller sees a failure. A continuation therefore never runs code other than the code that created it. Any compensation in that step doesn't run either, which is why upgrades drain first. The hash doesn't include `type_name`s, so upgrading the compiler alone rejects nothing.
+- **Strict detection.** Each continuation carries its step's `SCHEMA_HASH`, a hash of the whole flow's code and the step's number (a captured local's type may be inferred in an earlier step, so the step's own code isn't enough). A resume with any other hash panics; the finalizer releases the flow's locks and the caller sees a failure. A continuation therefore never runs code other than the code that created it. Any compensation in that step doesn't run either, which is why upgrades drain first. The hash doesn't include `type_name`s, so upgrading the compiler alone rejects nothing.
 - **Draining.** near-flow records each flow in flight in contract storage, with the block height of its latest step, and removes it when the outermost finalizer runs. `near_flow::drain::start()` stops new flows from starting: entry methods reject before doing anything, and methods that aren't flows are unaffected. `near_flow::drain::is_complete(stale_after_blocks)` says whether no flow has made progress within `stale_after_blocks`; `near_flow::drain::in_flight()` lists what is still recorded; `near_flow::drain::stop()` lets flows start again. The threshold must exceed the longest wait between two steps; yield waits up to 200 blocks, so the default is 500. near-flow doesn't decide who may drain: the contract exposes these in its own admin methods.
 - **Stuck flows.** Every step is followed by a finalizer that removes the flow's record when the flow ends, so a flow with no progress within the threshold means a receipt near-flow scheduled never ran. That is almost always a bug: in near-flow (a finalizer reservation too small) or in the contract (hand-edited gas bounds, say); extreme network congestion is the rare exception. Such a flow ages out of `is_complete` rather than blocking every future drain, but it may still hold locks. `near_flow::drain::stuck(stale_after_blocks)` lists these flows, and `near_flow::drain::abandon(flow_id, stale_after_blocks)` removes one's record and releases its locks, logging the flow and its last step's block height. It refuses a flow that made progress within the threshold. Each resume step checks that its flow's record still exists, so a receipt arriving after its flow was abandoned can't continue it. Abandoning is recovery after investigating the bug, not a routine step.
 - **The upgrade procedure** is: start a drain, poll until it is complete, deploy, stop the drain. Requests that arrive meanwhile fail with a message to retry.

@@ -140,6 +140,17 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   profiled or required, and gas comes from overrides, hints and `near_flow::config`'s
   defaults. Each awaited, forwarded or detached call without a hint or override gets a
   compile warning, since it would only get leftover gas.
+- **Upgrades.** A continuation only resumes the exact flow code that created it: any edit to a
+  flow makes its in-flight continuations fail (locks released, the caller sees a failure)
+  instead of running different code. So upgrade a contract by draining its flows first, with
+  the primitives in `near_flow::drain`, exposed in the contract's own admin methods (see
+  `examples/exchange`): `drain::start()` rejects new flows (other methods are unaffected), poll
+  `drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS)` until true (normally seconds), deploy,
+  then `drain::stop()`. Each flow in flight has a storage record with its latest step's block
+  height; a flow with no progress for `stale_after_blocks` (500 by default) is *stuck*, which
+  almost always means a bug in near-flow or the contract. It no longer holds up a drain;
+  `drain::stuck(..)` lists such flows and `drain::abandon(id, ..)` releases one's locks and
+  stops it for good.
 - **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
   off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
   calls are read back from near-sdk's mocked receipts. `t.trace()` / `t.print_trace()`
@@ -169,16 +180,13 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   one built with near-sdk's builder. Receipt fees assume arguments under about 50 KB. After
   `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
   that cargo rebuilds it whenever the lockfile changes.
-- These ADR items are not implemented yet: legacy step layouts (`#[flow(legacy)]`),
-  recording deployed schema hashes, `#[flow(stored)]`, bounded loops, `flow::signal`, and
-  NEP-297 events. Schema hashes are emitted and checked when a step resumes. They cover
-  the captured names, any spelled types, and the `type_name` of every captured local and
-  awaited call.
+- These ADR items are not implemented yet: `#[flow(stored)]`, bounded loops, `flow::signal`,
+  and NEP-297 events.
 - `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but
   not raw storage writes made through near-sdk collections.
 - `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id
   and call labels, in addition to the ADR's fields. The flow id is allocated from a storage
-  counter the first time a flow acquires a lock (0 otherwise). The trace id is the entry
+  counter the first time a flow acquires a lock or awaits. The trace id is the entry
   receipt's random seed.
 
 ## Building and testing

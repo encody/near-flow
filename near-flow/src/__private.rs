@@ -256,19 +256,15 @@ pub struct FlowMeta {
 }
 
 impl FlowMeta {
-    /// The continuation for `step`, carrying the current flow id. `types`
-    /// are the type names of the step's captured locals and awaited call.
-    pub fn continuation(
-        &'static self,
-        step: u16,
-        vars: Vec<Vec<u8>>,
-        calls: CallsMeta,
-        types: &[&str],
-    ) -> Continuation {
+    /// The continuation for `step`. The flow gets an id now if it has none,
+    /// and is recorded as in flight.
+    pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>, calls: CallsMeta) -> Continuation {
+        let flow = current_flow_or_allocate();
+        crate::drain::record_step(flow, self.name);
         Continuation {
-            flow: current_flow(),
+            flow,
             step,
-            schema: self.layout_hash(step, types),
+            schema: self.schemas.get(step as usize).copied().unwrap_or_default(),
             vars,
             caps: calls.caps,
             trace: current_trace(),
@@ -282,18 +278,6 @@ impl FlowMeta {
             Some((kind, loc)) => format!("{kind} at {loc}"),
             None => "unknown exit".to_owned(),
         }
-    }
-
-    fn layout_hash(&self, step: u16, types: &[&str]) -> [u8; 8] {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let base = self.schemas.get(step as usize).copied().unwrap_or_default();
-        for part in std::iter::once(&base[..]).chain(types.iter().flat_map(|t| [t.as_bytes(), b"\0"])) {
-            for &b in part {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        h.to_le_bytes()
     }
 }
 
@@ -327,10 +311,6 @@ impl<T> Witness<T> {
 
     #[inline(always)]
     pub fn bind(&self, _value: &T) {}
-
-    pub fn type_name(&self) -> &'static str {
-        std::any::type_name::<T>()
-    }
 }
 
 impl<T: BorshDeserialize> Witness<T> {
@@ -547,7 +527,7 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
 /// locks are released.
 pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
     if outcome.ends_flow() {
-        crate::locks::release_flow(current_flow());
+        crate::drain::end_flow(current_flow());
     }
     let ended = CURRENT_STEP.with(|s| s.borrow_mut().take());
     ENDED_STEP.with(|s| *s.borrow_mut() = ended);
@@ -849,12 +829,31 @@ pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
         .collect()
 }
 
-/// Checks a continuation's layout before resuming step `step`. A mismatch
-/// panics, so the finalizer sees a failed step.
-pub fn check_layout(meta: &FlowMeta, step: u16, schema: &[u8; 8], types: &[&str]) {
-    if meta.layout_hash(step, types) != *schema {
+/// Checks that a continuation was created by this code before resuming step
+/// `step`. A mismatch panics, so the finalizer sees a failed step.
+pub fn check_layout(meta: &FlowMeta, step: u16, schema: &[u8; 8]) {
+    if meta.schemas.get(step as usize) != Some(schema) {
         env::panic_str(&format!(
-            "near-flow: flow `{}` cannot resume step {step}: unknown layout (contract upgraded?)",
+            "near-flow: flow `{}` cannot resume step {step}: it was started by other code (contract upgraded \
+             without draining?)",
+            meta.name
+        ));
+    }
+}
+
+/// Refuses to resume a flow that was abandoned.
+pub fn check_alive(meta: &FlowMeta, cont: &Continuation) {
+    if !crate::drain::is_recorded(cont.flow) {
+        env::panic_str(&format!("near-flow: flow `{}` ({}) was abandoned", meta.name, cont.flow));
+    }
+}
+
+/// Refuses to start a flow while the contract drains flows, unless called
+/// from a flow already in flight.
+pub fn check_drain(meta: &FlowMeta) {
+    if crate::drain::is_draining() && !in_flow() {
+        env::panic_str(&format!(
+            "near-flow: not starting flow `{}`: the contract is draining flows for an upgrade; retry shortly",
             meta.name
         ));
     }
@@ -903,7 +902,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
             // The step panicked and its changes were reverted. Compensation
             // lives in flow code, so there is nothing to undo here: release
             // the flow's locks and report the failure.
-            crate::locks::release_flow(args.flow);
+            crate::drain::end_flow(args.flow);
             if TRACE && !args.outermost {
                 log_trace(format!(
                     "{}step {} panicked, locks released",

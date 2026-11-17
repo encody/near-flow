@@ -37,8 +37,6 @@ pub struct Param {
 struct Var {
     ident: Ident,
     mutable: bool,
-    /// Declared type, when the binding spelled it out (parameters always do).
-    ty: Option<syn::Type>,
 }
 
 #[derive(Clone, Default)]
@@ -54,15 +52,7 @@ enum Cont {
     Join { label: usize, bind: Option<(Pat, Vec<usize>)>, inputs: Vec<usize> },
 }
 
-pub enum SegmentKind {
-    Entry,
-    AfterAwait,
-    Join,
-}
-
 pub struct Segment {
-    pub kind: SegmentKind,
-    pub inputs: Vec<usize>,
     pub body: TokenStream,
     /// For a segment after an `.await`: where that `.await` is.
     pub location: Option<String>,
@@ -99,8 +89,6 @@ pub struct Lowered {
     pub witnesses: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
-    /// Per segment: a stable description of its layout, for the schema hash.
-    pub layouts: Vec<String>,
 }
 
 struct Lowerer<'a> {
@@ -146,7 +134,7 @@ impl Scope {
 impl<'a> Lowerer<'a> {
     fn declare(&mut self, b: &Binding, scope: &mut Scope) -> usize {
         let id = self.vars.len();
-        self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, ty: b.ty.clone() });
+        self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable });
         scope.vars.push(id);
         id
     }
@@ -416,19 +404,17 @@ impl<'a> Lowerer<'a> {
         let stash = self.stash(&captured);
         let meta = self.meta;
         let cap = self.cap;
-        let captured_witnesses = captured.iter().map(|&id| witness(id));
-        let types = quote!(&[#(#captured_witnesses.type_name(),)* #w.type_name()]);
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #w.bind(&__flow_call);
             let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
             return ::near_flow::__private::Exit::Await {
                 calls: __flow_calls,
-                next: #meta.continuation(#next, #stash, __flow_meta, #types),
+                next: #meta.continuation(#next, #stash, __flow_meta),
             };
         };
 
-        let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, &__flow_schema, #types););
+        let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, &__flow_schema););
         body.extend(self.restore(&captured));
         let ph = placeholder(aw);
         body.extend(quote! {
@@ -437,15 +423,10 @@ impl<'a> Lowerer<'a> {
         let mut next_scope = Scope { vars: captured.clone() };
         // The awaited value is an ordinary local from here on: a later
         // `.await` in the same statement may need to carry it.
-        let ph_id = self.declare(&Binding { ident: ph, mutable: false, ty: None }, &mut next_scope);
+        let ph_id = self.declare(&Binding { ident: ph, mutable: false }, &mut next_scope);
         body.extend(self.binds(&[ph_id]));
         body.extend(self.in_segment(next, |l| l.lower_block(remaining, &mut next_scope, k, live_out)));
-        self.segments[next as usize] = Some(Segment {
-            kind: SegmentKind::AfterAwait,
-            inputs: captured,
-            body,
-            location: Some(await_location),
-        });
+        self.segments[next as usize] = Some(Segment { body, location: Some(await_location) });
         pre
     }
 
@@ -479,7 +460,7 @@ impl<'a> Lowerer<'a> {
         let mut body = self.restore(&inputs);
         let mut next_scope = Scope { vars: inputs.clone() };
         body.extend(self.in_segment(n, |l| l.lower_block(rest, &mut next_scope, k, live_out)));
-        self.segments[n as usize] = Some(Segment { kind: SegmentKind::Join, inputs, body, location: None });
+        self.segments[n as usize] = Some(Segment { body, location: None });
         code
     }
 
@@ -589,30 +570,6 @@ fn expr_to_stmts(e: Expr) -> Vec<Stmt> {
     }
 }
 
-fn layouts(l: &Lowerer<'_>, segments: &[Segment]) -> Vec<String> {
-    segments
-        .iter()
-        .enumerate()
-        .map(|(n, s)| {
-            let kind = match s.kind {
-                SegmentKind::Entry => "entry",
-                SegmentKind::AfterAwait => "await",
-                SegmentKind::Join => "join",
-            };
-            let vars: Vec<String> = s
-                .inputs
-                .iter()
-                .map(|&id| {
-                    let v = &l.vars[id];
-                    let ty = v.ty.as_ref().map(|t| t.to_token_stream().to_string()).unwrap_or_default();
-                    format!("{}{}:{}", if v.mutable { "mut " } else { "" }, v.ident, ty)
-                })
-                .collect();
-            format!("{n}/{kind}/{}", vars.join(","))
-        })
-        .collect()
-}
-
 fn run_pass<'a>(
     params: &[Param],
     body: &syn::Block,
@@ -642,10 +599,8 @@ fn run_pass<'a>(
     let entry = l.alloc_segment();
     rw.segment.set(entry);
     let mut scope = Scope::default();
-    let bindings: Vec<Binding> = params
-        .iter()
-        .map(|p| Binding { ident: p.ident.clone(), mutable: p.mutable, ty: Some(p.ty.clone()) })
-        .collect();
+    let bindings: Vec<Binding> =
+        params.iter().map(|p| Binding { ident: p.ident.clone(), mutable: p.mutable }).collect();
     let ids = l.declare_all(&bindings, &mut scope);
     let names = params.iter().map(|p| {
         let m = p.mutable.then(|| quote!(mut));
@@ -659,8 +614,7 @@ fn run_pass<'a>(
     };
     code.extend(l.binds(&ids));
     code.extend(l.lower_block(body.stmts.clone(), &mut scope, &Cont::Tail, &BTreeSet::new()));
-    l.segments[entry as usize] =
-        Some(Segment { kind: SegmentKind::Entry, inputs: Vec::new(), body: code, location: None });
+    l.segments[entry as usize] = Some(Segment { body: code, location: None });
     let segments = std::mem::take(&mut l.segments).into_iter().map(|s| s.expect("segment")).collect();
     (l, segments)
 }
@@ -697,7 +651,6 @@ pub fn lower(
         })
         .collect();
 
-    let layouts = layouts(&l, &segments);
     let forwards = rw.forwards.borrow();
     let edges = l
         .edges
@@ -723,5 +676,5 @@ pub fn lower(
             }
         })
         .collect();
-    Ok(Lowered { segments, edges, witnesses, join_consts, layouts })
+    Ok(Lowered { segments, edges, witnesses, join_consts })
 }

@@ -341,7 +341,6 @@ pub fn uses_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
 pub struct Binding {
     pub ident: Ident,
     pub mutable: bool,
-    pub ty: Option<syn::Type>,
 }
 
 /// Variables bound by a pattern. Identifiers that start with an uppercase
@@ -349,36 +348,32 @@ pub struct Binding {
 /// assume).
 pub fn pattern_bindings(pat: &Pat) -> Vec<Binding> {
     let mut out = Vec::new();
-    collect_pat(pat, None, &mut out);
+    collect_pat(pat, &mut out);
     out
 }
 
-fn collect_pat(pat: &Pat, ty: Option<&syn::Type>, out: &mut Vec<Binding>) {
+fn collect_pat(pat: &Pat, out: &mut Vec<Binding>) {
     match pat {
         Pat::Ident(p) => {
             let name = p.ident.to_string();
             let looks_const = name.chars().next().is_some_and(|c| c.is_uppercase());
             if !looks_const || p.subpat.is_some() || p.mutability.is_some() || p.by_ref.is_some() {
-                out.push(Binding {
-                    ident: p.ident.clone(),
-                    mutable: p.mutability.is_some(),
-                    ty: ty.cloned(),
-                });
+                out.push(Binding { ident: p.ident.clone(), mutable: p.mutability.is_some() });
             }
             if let Some((_, sub)) = &p.subpat {
-                collect_pat(sub, None, out);
+                collect_pat(sub, out);
             }
         }
-        Pat::Type(p) => collect_pat(&p.pat, Some(&p.ty), out),
-        Pat::Tuple(p) => p.elems.iter().for_each(|e| collect_pat(e, None, out)),
-        Pat::TupleStruct(p) => p.elems.iter().for_each(|e| collect_pat(e, None, out)),
-        Pat::Struct(p) => p.fields.iter().for_each(|f| collect_pat(&f.pat, None, out)),
-        Pat::Slice(p) => p.elems.iter().for_each(|e| collect_pat(e, None, out)),
-        Pat::Reference(p) => collect_pat(&p.pat, None, out),
-        Pat::Paren(p) => collect_pat(&p.pat, ty, out),
+        Pat::Type(p) => collect_pat(&p.pat, out),
+        Pat::Tuple(p) => p.elems.iter().for_each(|e| collect_pat(e, out)),
+        Pat::TupleStruct(p) => p.elems.iter().for_each(|e| collect_pat(e, out)),
+        Pat::Struct(p) => p.fields.iter().for_each(|f| collect_pat(&f.pat, out)),
+        Pat::Slice(p) => p.elems.iter().for_each(|e| collect_pat(e, out)),
+        Pat::Reference(p) => collect_pat(&p.pat, out),
+        Pat::Paren(p) => collect_pat(&p.pat, out),
         Pat::Or(p) => {
             if let Some(first) = p.cases.first() {
-                collect_pat(first, None, out);
+                collect_pat(first, out);
             }
         }
         _ => {}

@@ -79,6 +79,24 @@ impl Exchange {
         U128(self.balances.get(&(account_id, token)).copied().unwrap_or(0))
     }
 
+    /// Upgrade, step 1: stop new flows. Upgrade with the contract account's
+    /// own key, so only it may drain.
+    #[private]
+    pub fn start_drain(&mut self) {
+        near_flow::drain::start();
+    }
+
+    /// Upgrade, step 2: poll until true, then deploy.
+    pub fn drain_complete(&self) -> bool {
+        near_flow::drain::is_complete(near_flow::drain::DEFAULT_STALE_AFTER_BLOCKS)
+    }
+
+    /// Upgrade, step 3: after deploying, let flows start again.
+    #[private]
+    pub fn stop_drain(&mut self) {
+        near_flow::drain::stop();
+    }
+
     /// Sends `amount` of `token` to the caller, refunding the balance if the
     /// transfer reverts.
     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
