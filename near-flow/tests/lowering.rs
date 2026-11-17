@@ -657,3 +657,80 @@ fn gas_settings_count_in_the_budget() {
     let mut t = FlowTester::new(Lab::new());
     t.start(|c| c.hinted(svc()));
 }
+
+fn at_block(height: u64) {
+    testing_env!(VMContextBuilder::new()
+        .current_account_id("lab.near".parse().unwrap())
+        .predecessor_account_id("user.near".parse().unwrap())
+        .block_height(height)
+        .build());
+}
+
+#[test]
+fn flows_are_recorded_while_in_flight() {
+    use near_flow::drain;
+    let mut t = tester();
+    let run = t.start(|c| c.sum_two(svc()));
+    let records = drain::in_flight();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].flow, "sum_two");
+    run.resolve(0, Ok(json!(1)));
+    t.settle();
+    assert_eq!(drain::in_flight().len(), 1, "still waiting for the second call");
+    run.resolve(0, Ok(json!(1)));
+    t.settle();
+    assert!(run.is_done());
+    assert!(drain::in_flight().is_empty());
+
+    // A flow that ends in step 0 is never in flight.
+    t.start(|c| c.fire(svc()));
+    assert!(drain::in_flight().is_empty());
+}
+
+#[test]
+fn a_drain_rejects_new_flows_and_lets_running_ones_finish() {
+    use near_flow::drain;
+    let mut t = tester();
+    let run = t.start(|c| c.locked(svc(), "k".into(), 0));
+    drain::start();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.interleave(|c| c.locked(svc(), "other".into(), 0));
+    }));
+    let message = refused.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
+    assert!(message.contains("not starting flow `locked`: the contract is draining flows"), "{message}");
+    assert!(t.contract().log().is_empty(), "methods that aren't flows still work");
+    assert!(!drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS));
+
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_done());
+    assert!(drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS));
+
+    drain::stop();
+    let run = t.start(|c| c.locked(svc(), "k".into(), 0));
+    assert!(run.is_pending());
+}
+
+#[test]
+fn stuck_flows_age_out_and_can_be_abandoned() {
+    use near_flow::drain::{self, AbandonError};
+    let mut t = tester();
+    let run = t.start(|c| c.locked(svc(), "k".into(), 0));
+    let id = drain::in_flight()[0].id;
+    assert!(matches!(drain::abandon(id, 500), Err(AbandonError::StillProgressing(_))));
+    assert!(drain::stuck(500).is_empty());
+
+    at_block(500);
+    assert_eq!(drain::stuck(500).len(), 1);
+    assert!(drain::is_complete(500), "a stuck flow doesn't hold up a drain");
+    assert!(t.contract().is_locked("k".into()));
+    assert_eq!(drain::abandon(id, 500).unwrap().flow, "locked");
+    assert!(!t.contract().is_locked("k".into()), "abandoning releases the flow's locks");
+    assert!(drain::in_flight().is_empty());
+    assert_eq!(drain::abandon(id, 500), Err(AbandonError::NotFound));
+
+    // Its late receipt can't continue it.
+    run.succeed(0);
+    t.settle();
+    assert!(run.error().unwrap().contains("was abandoned"), "{:?}", run.error());
+}

@@ -329,7 +329,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
             let failed = started.pop();
             for s in started.drain(..) {
                 if let RunState::Pending { next, .. } = s.state {
-                    crate::locks::release_flow(next.flow);
+                    crate::drain::end_flow(next.flow);
                 }
             }
             started.extend(failed);
@@ -525,7 +525,7 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
                 // Mocked storage isn't rolled back: free locks under an id this step allocated.
                 let allocated = crate::__private::current_flow();
                 if allocated != next.flow {
-                    crate::locks::release_flow(allocated);
+                    crate::drain::end_flow(allocated);
                 }
                 crate::__private::restore_flow(outer);
                 Some(panic_message(&*p))
@@ -539,7 +539,7 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
     inner.trace.push(line);
     if let Some(reason) = failure {
         // As the finalizer does on chain: release the flow's locks.
-        crate::locks::release_flow(next.flow);
+        crate::drain::end_flow(next.flow);
         inner.runs[id].state = RunState::Finished(RunOutcome::Failed(format!(
             "near-flow: flow `{flow}` failed: step {step} panicked: {reason}"
         )));

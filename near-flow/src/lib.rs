@@ -42,6 +42,7 @@
 #[doc(hidden)]
 pub mod __private;
 mod call;
+pub mod drain;
 mod locks;
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 mod tester;
