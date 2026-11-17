@@ -67,17 +67,28 @@ pub struct Segment {
     pub location: Option<String>,
 }
 
+/// Where control can go from a segment without another receipt boundary in
+/// between, other than ending the flow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    /// Segments resumed after an `.await` in this segment.
+    pub awaits: Vec<u16>,
+    /// Join segments this segment jumps to (in the same receipt).
+    pub joins: Vec<u16>,
+    /// Whether this segment may end with `.forward()`.
+    pub forwards: bool,
+}
+
 pub struct Lowered {
     pub segments: Vec<Segment>,
+    /// Per segment.
+    pub edges: Vec<Edges>,
     /// Witness idents for captured locals and for awaited operands.
     pub witnesses: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
     /// Per segment: a stable description of its layout, for the schema hash.
     pub layouts: Vec<String>,
-    /// Number of `.await`s in the body (an upper bound on the depth of any
-    /// path through the flow).
-    pub awaits: usize,
 }
 
 struct Lowerer<'a> {
@@ -86,6 +97,9 @@ struct Lowerer<'a> {
     known_captured: Option<HashSet<usize>>,
     segments: Vec<Option<Segment>>,
     join_labels: Vec<Option<u16>>,
+    /// Per segment: awaited successors and join labels jumped to.
+    edges: Vec<(Vec<u16>, Vec<usize>)>,
+    current: u16,
     awaits: usize,
     errors: Vec<syn::Error>,
     rw: &'a Rewriter,
@@ -150,7 +164,18 @@ impl<'a> Lowerer<'a> {
 
     fn alloc_segment(&mut self) -> u16 {
         self.segments.push(None);
+        self.edges.push(Default::default());
         u16::try_from(self.segments.len() - 1).expect("near-flow: too many steps")
+    }
+
+    fn in_segment<R>(&mut self, n: u16, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.current;
+        self.current = n;
+        self.rw.segment.set(n);
+        let out = f(self);
+        self.current = prev;
+        self.rw.segment.set(prev);
+        out
     }
 
     fn restore(&self, inputs: &[usize]) -> TokenStream {
@@ -316,6 +341,7 @@ impl<'a> Lowerer<'a> {
                         ));
                     }
                 }
+                self.edges[self.current as usize].1.push(*label);
                 let stash = self.stash(inputs);
                 let label = join_const(*label);
                 out.extend(quote! {
@@ -347,6 +373,7 @@ impl<'a> Lowerer<'a> {
         live.extend(live_out.iter().cloned());
         let captured = self.capture(scope, &live);
         let next = self.alloc_segment();
+        self.edges[self.current as usize].0.push(next);
 
         let operand_span = operand.span();
         let await_location = crate::analysis::location(operand_span);
@@ -378,7 +405,7 @@ impl<'a> Lowerer<'a> {
         // `.await` in the same statement may need to carry it.
         let ph_id = self.declare(&Binding { ident: ph, mutable: false, ty: None }, &mut next_scope);
         body.extend(self.binds(&[ph_id]));
-        body.extend(self.lower_block(remaining, &mut next_scope, k, live_out));
+        body.extend(self.in_segment(next, |l| l.lower_block(remaining, &mut next_scope, k, live_out)));
         self.segments[next as usize] = Some(Segment {
             kind: SegmentKind::AfterAwait,
             inputs: captured,
@@ -417,7 +444,7 @@ impl<'a> Lowerer<'a> {
         self.join_labels[label] = Some(n);
         let mut body = self.restore(&inputs);
         let mut next_scope = Scope { vars: inputs.clone() };
-        body.extend(self.lower_block(rest, &mut next_scope, k, live_out));
+        body.extend(self.in_segment(n, |l| l.lower_block(rest, &mut next_scope, k, live_out)));
         self.segments[n as usize] = Some(Segment { kind: SegmentKind::Join, inputs, body, location: None });
         code
     }
@@ -566,6 +593,8 @@ fn run_pass<'a>(
         known_captured: known,
         segments: Vec::new(),
         join_labels: Vec::new(),
+        edges: Vec::new(),
+        current: 0,
         awaits: 0,
         errors: Vec::new(),
         rw,
@@ -573,6 +602,7 @@ fn run_pass<'a>(
         cap,
     };
     let entry = l.alloc_segment();
+    rw.segment.set(entry);
     let mut scope = Scope::default();
     let bindings: Vec<Binding> = params
         .iter()
@@ -629,5 +659,16 @@ pub fn lower(
         .collect();
 
     let layouts = layouts(&l, &segments);
-    Ok(Lowered { segments, witnesses, join_consts, layouts, awaits: l.awaits })
+    let forwards = rw.forwards.borrow();
+    let edges = l
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(n, (awaits, labels))| Edges {
+            awaits: awaits.clone(),
+            joins: labels.iter().map(|&label| l.join_labels[label].expect("join label")).collect(),
+            forwards: forwards.contains(&(n as u16)),
+        })
+        .collect();
+    Ok(Lowered { segments, edges, witnesses, join_consts, layouts })
 }

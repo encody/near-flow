@@ -415,6 +415,10 @@ pub struct Rewriter {
     /// the rewriter. An exit's index in this table travels in `FlowOutcome`
     /// so traces can name the line a flow ended on.
     pub exits: Exits,
+    /// The segment being lowered, set by the lowerer.
+    pub segment: std::rc::Rc<std::cell::Cell<u16>>,
+    /// Segments containing a `.forward()` exit.
+    pub forwards: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<u16>>>,
 }
 
 pub type Exits = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
@@ -426,16 +430,24 @@ pub fn location(span: Span) -> String {
 
 impl Rewriter {
     pub fn new(ok_ty: TokenStream) -> Self {
-        Rewriter { ok_ty, exits: Exits::default() }
+        Rewriter { ok_ty, exits: Exits::default(), segment: Default::default(), forwards: Default::default() }
     }
 
     fn copy(&self) -> Self {
-        Rewriter { ok_ty: self.ok_ty.clone(), exits: self.exits.clone() }
+        Rewriter {
+            ok_ty: self.ok_ty.clone(),
+            exits: self.exits.clone(),
+            segment: self.segment.clone(),
+            forwards: self.forwards.clone(),
+        }
     }
 
     /// Index of an exit in the table (deduplicated, so both lowering passes
     /// agree).
     pub fn exit_index(&self, kind: &str, span: Span) -> u16 {
+        if kind == "forward" {
+            self.forwards.borrow_mut().insert(self.segment.get());
+        }
         let entry = (kind.to_owned(), location(span));
         let mut exits = self.exits.borrow_mut();
         let i = exits.iter().position(|e| *e == entry).unwrap_or_else(|| {

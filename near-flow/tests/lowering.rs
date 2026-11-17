@@ -610,3 +610,15 @@ fn reverted_transaction_starts_no_flows() {
     assert_eq!(runs[0].error().unwrap(), "early");
     assert!(!t.contract().is_locked("r".into()));
 }
+
+#[test]
+#[should_panic(expected = "needs at least 49.0 Tgas of prepaid gas, got 20.0 Tgas")]
+fn underfunded_flow_fails_before_step_zero() {
+    testing_env!(VMContextBuilder::new()
+        .current_account_id("lab.near".parse().unwrap())
+        .predecessor_account_id("user.near".parse().unwrap())
+        .prepaid_gas(near_sdk::Gas::from_tgas(20))
+        .build());
+    let mut t = FlowTester::new(Lab::new());
+    t.start(|c| c.sum_two(svc()));
+}
