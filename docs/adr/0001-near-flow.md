@@ -34,6 +34,7 @@ Key commitments:
 - **Implicit message passing.** Locals that live across an `.await` travel to the next step in the continuation. There is no message type to learn.
 - **Compensation is ordinary code.** A call's result says whether the callee reverted. Undo work goes in a `let ... else` or `match` directly on the `.await`. There is no compensation primitive.
 - **The finalizer is always on.** Every resume step is followed by a finalizer receipt, so a panicking step always ends the flow cleanly: its locks are released and the caller sees a failure. This is not optional.
+- **Each step schedules its own next call.** Calls are built and scheduled in the receipt that creates them, because a `Promise` can't be serialized and handed to another receipt. Finalizers nest and unwind once the flow ends; only the outermost one reports to the caller.
 - **Flow code never panics on purpose.** It returns `Err`; the step's changes (including any refund) commit, and the flow is then marked failed.
 - **Gas is budgeted up front**, from a gas lockfile measured in sandbox tests.
 
@@ -75,7 +76,7 @@ impl Exchange {
 | --- | --- | --- |
 | `call.await` | Run the call, resume with `Result<Result<T, Unreadable>, Reverted>` (`Result<(), Reverted>` for `Call<()>`) | `call.then(resume).then(finalize)` |
 | `join!(a, b, ...).await` | Run in parallel, resume with a tuple of per-call results | `promise_and`, then `.then(resume).then(finalize)` |
-| `return call.forward()` | Tail call; the caller receives the callee's result | Scheduled by the finalizer via `promise_return` |
+| `return call.forward()` | Tail call; the caller receives the callee's result. The flow's locks are released before the call runs | `call.then(__flow_wrap)`, scheduled by the step and returned via `promise_return` |
 | `call.detach()` | Fire and forget, no resume | Plain promise, no `then` |
 | `flow::signal::<T>(name).await` | Wait for data from a later transaction or a relayer | `promise_yield_create` / `promise_yield_resume` |
 
@@ -93,7 +94,7 @@ There is no `select!` or race primitive: NEAR runs a callback only after every j
 ### What `Err` means in each step
 
 - **Step 0 (before the first `.await`):** returning `Err` reverts the step, as near-sdk's `#[handle_result]` does today. Nothing external has happened yet, so the transaction simply fails.
-- **Later steps:** returning `Err` commits the step's changes, so refunds written in an `else` branch persist, and then fails the flow through `__flow_reject`. The generated resume method therefore never hands the user's `Result` to near-sdk directly: near-sdk panics on `Err`, which would revert the refund. It returns a `StepOutcome` instead (see Receipt topology).
+- **Later steps:** returning `Err` commits the step's changes, so refunds written in an `else` branch persist, and then fails the flow through `__flow_reject`. The generated resume method therefore never hands the user's `Result` to near-sdk directly: near-sdk panics on `Err`, which would revert the refund. It reports the outcome in a `FlowOutcome` value instead (see Receipt topology).
 
 ## Integration with near-sdk
 
@@ -106,8 +107,9 @@ near-flow is a companion crate, not a new SDK: it rewrites flows into ordinary m
 | Method | Visibility | Role |
 | --- | --- | --- |
 | `<name>` | Public, as written | Runs step 0 up to the first `.await`, then schedules the call, resume and finalizer |
-| `__flow_<name>_resume` | `#[private]`, Borsh arguments | Restores captured locals, reads typed results, runs the next step, returns a `StepOutcome` |
-| `__flow_<name>_finalize` | `#[private]` | Judges the step's outcome, releases the flow's locks if it failed, schedules the next step, forwards or rejects |
+| `__flow_<name>_resume` | `#[private]`, Borsh arguments | Restores captured locals, reads typed results, runs the next step. Then either schedules the next call with its own resume and finalizer and returns that promise, or returns a `FlowOutcome` |
+| `__flow_<name>_finalize` | `#[private]` | Catches a panic in its resume step and releases the flow's locks. An inner finalizer passes the `FlowOutcome` up; the outermost returns the value or schedules `__flow_reject` |
+| `__flow_wrap` | `#[private]`, one per contract | Follows a `.forward()` call and turns its result into a `FlowOutcome` |
 | `__flow_reject` | `#[private]`, one per contract | Panics with the flow's error so upstream callers see a failure |
 
 Per-flow names avoid collisions across `impl` blocks and read clearly in explorers. All calls go through near-sdk's `Promise` and `function_call_weight`.
@@ -228,46 +230,54 @@ After every `.await`, `self` is freshly loaded by `#[near]` and may have been ch
 ### Feasibility checks
 
 - **Hand-expanded prototype.** A std-only expansion of `withdraw` and a value-returning `deposit` (stand-ins for Borsh, contract state and promise results; receipts modelled as commit-or-revert) compiled on stable Rust and behaved as designed: captured locals deserialized with no type annotations, `let ... else` worked on the resumed result, the refund committed with its step, and a panic after a successful call kept the debit without refunding.
-- **near-sdk.** `#[handle_result]` methods panic on `Err`, and a panic reverts the receipt, which is why generated resume methods return `StepOutcome`. `env::promise_yield_create` / `promise_yield_resume` exist in near-sdk 5, with a 200-block timeout ([docs](https://docs.near.org/smart-contracts/anatomy/yield-resume)). NEAR's own guidance is to settle failed cross-contract calls rather than panic in callbacks ([docs](https://docs.near.org/smart-contracts/security/cross-contract-calls/callback-panics)), which is the model this design generates.
-- **Not yet verified:** a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, the name of the builder type near-sdk generates for an ext trait, whether near-sdk's `#[ext_contract]` accepts `#[result_serializer]` on trait methods, and re-exporting near-sdk's generated module under the user's chosen name (`ext_awaitable` delegates to that builder through its public `with_*` methods and generated methods, so its private fields are never touched). These are the first prototype milestones.
+- **near-sdk.** `#[handle_result]` methods panic on `Err`, and a panic reverts the receipt, which is why generated resume methods report failure in a `FlowOutcome` value instead. `env::promise_yield_create` / `promise_yield_resume` exist in near-sdk 5, with a 200-block timeout ([docs](https://docs.near.org/smart-contracts/anatomy/yield-resume)). NEAR's own guidance is to settle failed cross-contract calls rather than panic in callbacks ([docs](https://docs.near.org/smart-contracts/security/cross-contract-calls/callback-panics)), which is the model this design generates.
+- **Receipt topology simulation.** A model of NEAR receipt execution (atomic receipts, `promise_then` / `promise_and`, `promise_return` re-routing, static gas plus NEP-264 weights, the 300 Tgas cap) ran the topology above in 19 scenarios ([`0001-sim/`](0001-sim/)): sequential calls, a revert with refund, a panic after a successful call, a panic inside the `else` branch (the refund is lost, as documented), `.forward()` committing and reverting, `join!` with one revert, a step-0 `Err`, an underfunded transaction, a resume step over its gas bound, a callee out of gas, a callee returning its own promise chain, `.detach()`, a flow awaiting another contract's flow, a plain contract awaiting a flow, two flows racing for one lock, and an injected finalizer failure. Every case gave the caller the expected result, settled every receipt and left no lock held. Re-routed results never needed more than one hop, at any depth.
+- **Not yet verified:** real gas costs per host function (the simulation assumes 6 Tgas per finalizer), whether nested `promise_return` behaves the same on a real node at depth N (a near-workspaces test), a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, the name of the builder type near-sdk generates for an ext trait, whether near-sdk's `#[ext_contract]` accepts `#[result_serializer]` on trait methods, and re-exporting near-sdk's generated module under the user's chosen name (`ext_awaitable` delegates to that builder through its public `with_*` methods and generated methods, so its private fields are never touched). These are the first prototype milestones.
 
 ## Receipt topology and failure semantics
 
-Every resume step is followed by a finalizer, and **the finalizer, not the step, schedules whatever comes next**.
+**Each step schedules its own next call.** A call is built with near-sdk's generated method, which returns a `Promise`. A `Promise` can't be serialized, so it must be scheduled in the receipt that built it. When a resume step awaits again, it schedules the next call, a resume after it and a finalizer after that, and returns that finalizer with `promise_return`. Each finalizer therefore receives the result of the finalizer below it. When the flow ends, the finalizers unwind one receipt per block, and only the outermost one, attached by the entry method, reports to the caller.
 
 ```mermaid
-flowchart LR
-    E["Entry: step 0<br/>runs to first .await"] --> C["External call k<br/>the callee's receipt"]
-    C --> R["Resume step k<br/>restore locals, run"]
-    R --> F["Finalize step k<br/>check result, act"]
-    F -- "await: schedule call k+1,<br/>then resume, then finalize" --> C
-    F --> FW["Forward<br/>schedule tail call"]
-    F --> D["Done<br/>return the value"]
-    F --> X["Fail or panic<br/>release locks"]
-    X --> RJ["__flow_reject<br/>caller sees failure"]
+flowchart TB
+    E["Entry: step 0<br/>schedules call 1, resume 1, finalize 1"] --> C1["Call 1"]
+    C1 --> R1["Resume 1"]
+    R1 --> F1["Finalize 1 (outermost)"]
+    R1 -. "awaits again: schedules and returns" .-> C2["Call 2"]
+    C2 --> R2["Resume 2: last step"]
+    R2 --> F2["Finalize 2"]
+    F2 -. "FlowOutcome" .-> F1
+    F1 --> D["Done: return the value"]
+    F1 --> RJ["Failed: __flow_reject<br/>caller sees failure"]
 ```
 
-A resume step never schedules calls itself. It returns a `StepOutcome` to its finalizer, which acts on it and links the rest of the flow with `promise_return`, so the final result reaches the original caller.
+The step's outcome travels up as an ordinary successful value:
 
 ```rust
-enum StepOutcome {
-    Await { calls: Vec<CallDescriptor>, next: Continuation }, // receiver, method, args, deposit, gas
-    Forward(CallDescriptor),
-    Done(Vec<u8>),
-    Fail(Vec<u8>),
+#[derive(BorshSerialize, BorshDeserialize)]
+enum FlowOutcome {
+    Done(Vec<u8>),    // the bytes the caller receives: the encoded return value, or a forwarded call's result
+    Failed(Vec<u8>),  // the flow's error, a panic, or a forwarded call that reverted
 }
 ```
 
-This makes the finalizer unambiguous: a `Failed` result always means the step itself panicked, never that a later call failed. Compensation lives in the step's own code, so a panic reverts only that step's changes; the finalizer releases the flow's locks and rejects. The cost is one extra receipt hop per step, roughly one more block of latency. This is accepted: flows rarely make more than three cross-contract calls, so the added gas and latency are small.
+- **A resume step** either schedules the next call and returns its promise, or ends the flow: it releases the flow's locks and returns `Done` or `Failed`. It never panics on `Err`, so a refund in an `else` branch commits.
+- **A finalizer** reads its own resume step's result. `Failed` there can mean only one thing: that resume step panicked. The finalizer releases the flow's locks and produces `Failed`; otherwise it passes the `FlowOutcome` through unchanged. The outermost finalizer then returns `Done`'s bytes as its own result, or schedules `__flow_reject`.
+- **`.forward()`** ends the flow with a tail call: the step releases the flow's locks, schedules the call, then `__flow_wrap` after it, and returns the wrap. The wrap turns a committed result into `Done` with the callee's bytes and a revert into `Failed`. Without it, a forwarded revert would reach a finalizer as `Failed` and be mistaken for a panic in the flow.
+
+The chain of returned promises is one level deep at every point: each finalizer depends directly on the receipt below it, so there is no recursion and no stack that grows with the number of steps. A flow with N sequential awaits takes about 3N + 1 blocks: three receipts per step, then N finalizers unwinding one per block. A failure adds one receipt for `__flow_reject`, and `.forward()` adds one for `__flow_wrap`. The extra latency is accepted: flows rarely make more than three cross-contract calls.
 
 | Situation | Detected by | What happens | Upstream caller sees |
 | --- | --- | --- | --- |
 | Step 0 returns `Err` or panics | Runtime | The step reverts; nothing external has happened | Failure |
 | An awaited call reverts | Resume step | Flow code receives `Err(Reverted)` and handles it, typically in a `let ... else` | Depends on the flow |
-| Flow returns `Ok` | Generated exit code | State commits; the flow's locks are released | The value |
-| A later step returns `Err` | Generated exit code | State commits (including any refund); locks are released; then `__flow_reject` panics | Failure |
-| A resume step panics | Finalizer, via `Failed` | The step's changes revert; the finalizer releases the flow's locks; then reject | Failure |
-| Finalizer fails | Must not happen | Reserved gas prevents it; lock TTL is the backstop | Failure |
+| Flow returns `Ok` | Generated exit code | State commits; the flow's locks are released; `Done` unwinds | The value |
+| A later step returns `Err` | Generated exit code | State commits (including any refund); locks are released; `Failed` unwinds; then `__flow_reject` panics | Failure |
+| A resume step panics | Its finalizer, via `Failed` | The step's changes revert; the finalizer releases the flow's locks; `Failed` unwinds; then reject | Failure |
+| A forwarded call commits / reverts | `__flow_wrap` | `Done` with the callee's bytes / `Failed` | The callee's result / failure |
+| A finalizer fails | Must not happen | Reserved gas prevents it. If it happens anyway, the finalizer above sees `Failed` and treats it as a panic: locks are released, but the caller is told the flow failed even if it had succeeded. Lock TTL is the backstop | Failure |
+
+The last row is accepted rather than handled with another `FlowOutcome` state: finalizers run only generated code, so a failing finalizer means a bug in near-flow itself.
 
 The rule for flow authors: **never panic on purpose**. Return `Err`, and the framework commits the step and then reports the failure.
 
@@ -356,7 +366,7 @@ If call A succeeds and a later call B reverts, undoing A may itself need a cross
 
 ### Locks
 
-`Locks<K>` covers steps that need exclusive access across an `.await`, such as a pool being rebalanced: `self.pool_locks.acquire(&k)?` records the current flow id as the holder. Locks are released when the flow ends: by generated exit code on `Ok` or `Err`, and by the finalizer when a step panics or the flow is rejected. Because locks are keyed by flow id in storage, release needs no type information and no handle in the flow's locals; `release(&k)` is available to free one early. Lock state lives in storage so other transactions can see it, which means storage staking applies; locks record `created_at` and accept an optional `expires_after` as a recovery backstop.
+`Locks<K>` covers steps that need exclusive access across an `.await`, such as a pool being rebalanced: `self.pool_locks.acquire(&k)?` records the current flow id as the holder. Locks are released when the flow ends: by generated exit code on `Ok`, `Err` or `.forward()`, and by the finalizer when a step panics. A forwarded call therefore runs without the flow's locks; use `.await` if it needs them. Because locks are keyed by flow id in storage, release needs no type information and no handle in the flow's locals; `release(&k)` is available to free one early. Lock state lives in storage so other transactions can see it, which means storage staking applies; locks record `created_at` and accept an optional `expires_after` as a recovery backstop.
 
 ## Gas
 
@@ -367,6 +377,8 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 3. **Upfront budget check.** From the step graph and the lockfile, the macro computes the cost of the most expensive path, finalizers included. The entry method checks `prepaid_gas >= critical_path` before any side effect, so an underfunded transaction fails at once, not four receipts in with a lock held. Each resume step's reservation covers decoding a result at its length cap.
 
 **Finalizer gas is reserved, not weighted.** Each finalizer gets a fixed amount counted on every path, so it can never be starved by a greedy step.
+
+**Depth.** Every finalizer stays pending until the flow ends, and each holds its reserved gas, so the prepaid gas a flow needs grows linearly with its number of sequential awaits. In the simulation, with 5 Tgas per call and a 1 Tgas resume bound, a flow needs about 3.5 + 16·N Tgas, which allows N = 18 under the 300 Tgas cap; only about 9 Tgas per step is actually burnt. Lockfile-measured finalizer bounds raise that ceiling. The macro rejects at compile time any flow whose most expensive path exceeds 300 Tgas, rather than leaving every call to it to fail the upfront check.
 
 **Loops.** A loop containing `.await` has no computable budget without a bound, so it requires `#[flow(max_iterations = N)]` or it won't compile.
 
@@ -421,6 +433,8 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 | Real Rust `Future`s with a custom executor | Compiler-generated futures hold references and are pinned in memory; they can't be serialized |
 | Combinators with closures (`.then_map(\|r\| ...)`) | Closures can't be serialized either; this collapses back to today's named callbacks |
 | A clean-room SDK replacing `near-sdk` | Unnecessary: macro ordering lets near-flow emit plain near-sdk methods |
+| The finalizer schedules the next step, from call descriptors (receiver, method, args, deposit, gas) returned by the resume step | near-flow would have to reimplement near-sdk's argument encoding for every call, and `.returns::<R>()` couldn't work: it wraps a `Promise` that near-sdk has already built, which can't be turned back into a descriptor |
+| Linking steps with yield/resume (`promise_yield_create`) | A yielded receipt times out after 200 blocks, and every step would need an extra transaction or relayer to resume it |
 | Optional finalizer | Rejected: a panicking step could leave locks held permanently and the caller without a failure, and NEAR gas is cheap |
 | A new keyword such as `.await_receipt` | `.await` is already a keyword with full editor support and no other meaning in contracts |
 | Balance primitives in the crate (a Debit/Ledger type, or pending-balance escrow records) | Outside the mandate of a control-flow crate; contracts write their own balance logic in ordinary flow code |
@@ -451,7 +465,9 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 
 ### Decided
 
-- **Finalizer after every step, scheduling the next step.** The extra hop per step is accepted; most flows make three or fewer cross-contract calls.
+- **Finalizer after every step; each step schedules its own next call; finalizers unwind.** Only the outermost finalizer reports to the caller, through a two-variant `FlowOutcome`. `.forward()` goes through `__flow_wrap`. The extra receipts are accepted; most flows make three or fewer cross-contract calls.
+- **A failing finalizer is not handled specially.** The finalizer above treats it as a panic, which is safe (locks are released) but may report a succeeded flow as failed. It can only happen through a bug in near-flow.
+- **Flows over the 300 Tgas cap don't compile.**
 - **Implicit message passing; compensation is ordinary code.** Captured locals carry messages between steps. Undo work goes in a `let ... else` or `match` directly on the `.await`; near-flow has no compensation primitive.
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
 - **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
