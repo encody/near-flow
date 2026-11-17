@@ -22,15 +22,29 @@ fn parse_args(attr: TokenStream) -> syn::Result<TokenStream> {
     Ok(quote!(::core::option::Option::Some(#n)))
 }
 
-// Mirrors near-flow's `config`: entry step, then per `.await` a resume
-// reservation plus a finalizer that stays pending until the flow ends.
-const ENTRY_TGAS: u64 = 10;
-const RESUME_TGAS: u64 = 10;
-const FINALIZE_TGAS: u64 = 8;
-const MAX_PREPAID_TGAS: u64 = 300;
+/// The contract crate's `flow-gas.lock`, if it has one, and its path.
+fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>> {
+    let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") else { return Ok(None) };
+    let path = std::path::Path::new(&dir).join(near_flow_profile::FILE_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!("near-flow: reading {}: {e}", path.display()),
+            ))
+        }
+    };
+    let lock = near_flow_profile::Lockfile::parse(&text).map_err(|e| {
+        syn::Error::new(proc_macro2::Span::call_site(), format!("near-flow: {}: {e}", path.display()))
+    })?;
+    Ok(Some((lock, path.display().to_string())))
+}
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let cap = parse_args(attr)?;
+    let lockfile = load_lockfile()?;
     let mut item: ItemImpl = syn::parse2(item)?;
     if item.trait_.is_some() {
         return Err(syn::Error::new(
@@ -54,13 +68,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut errors = Vec::new();
     for it in std::mem::take(&mut item.items) {
         match it {
-            ImplItem::Fn(f) if f.sig.asyncness.is_some() => match expand_flow(f, &cap) {
-                Ok((public, helper)) => {
-                    new_items.extend(public);
-                    helpers.extend(helper);
+            ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
+                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0)) {
+                    Ok((public, helper)) => {
+                        new_items.extend(public);
+                        helpers.extend(helper);
+                    }
+                    Err(e) => errors.push(e),
                 }
-                Err(e) => errors.push(e),
-            },
+            }
             other => new_items.push(other),
         }
     }
@@ -69,8 +85,16 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
     let self_ty = &item.self_ty;
+    // Rebuilds the contract when the lockfile changes.
+    let track = lockfile.map(|(_, path)| {
+        quote!(
+            const _: &[u8] = ::core::include_bytes!(#path);
+        )
+    });
     Ok(quote! {
         #item
+
+        #track
 
         #[doc(hidden)]
         #[allow(clippy::all, clippy::pedantic, non_snake_case)]
@@ -173,7 +197,11 @@ fn fnv64(s: &str) -> [u8; 8] {
     h.to_le_bytes()
 }
 
-fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
+fn expand_flow(
+    mut f: ImplItemFn,
+    cap: &TokenStream,
+    lockfile: Option<&near_flow_profile::Lockfile>,
+) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
     let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
         if a.path().is_ident("flow") {
@@ -205,17 +233,45 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
     let meta_path = quote!(Self::#meta_const);
     let rw = Rewriter::new(ok_ty.to_token_stream());
     let lowered = lower(&params, &f.block, &rw, &meta_path, cap)?;
-    let needed = ENTRY_TGAS + lowered.awaits as u64 * (RESUME_TGAS + FINALIZE_TGAS);
-    if needed > MAX_PREPAID_TGAS {
+    let gas = crate::gas::plan(&lowered.edges, lockfile.map(|l| l.flows.get(&name.to_string())));
+    if gas.budget > crate::gas::MAX_PREPAID_GAS {
         return Err(syn::Error::new(
             f.sig.ident.span(),
             format!(
-                "near-flow: this flow's reserved gas ({needed} Tgas for {} `.await`s, counted conservatively) \
-                 exceeds the 300 Tgas cap; split it into smaller flows",
-                lowered.awaits
+                "near-flow: this flow's most expensive path needs {} of prepaid gas, over the {} cap; \
+                 split it into smaller flows",
+                crate::gas::tgas(gas.budget),
+                crate::gas::tgas(crate::gas::MAX_PREPAID_GAS)
             ),
         ));
     }
+    let budget = gas.budget;
+    let step_gas = gas.steps.iter().map(|s| {
+        let (resume, finalize, calls) = (s.resume, s.finalize, &s.calls);
+        quote!(::near_flow::__private::StepGas { resume: #resume, finalize: #finalize, calls: &[#(#calls),*] })
+    });
+    let unprofiled_warning = match &gas.unprofiled {
+        Some(missing) if !missing.is_empty() => {
+            let note = format!(
+                "near-flow: flow `{name}` has no {} bounds for {}; using near-flow's default reservations. \
+                 Run `cargo near-flow profile`.",
+                near_flow_profile::FILE_NAME,
+                missing.join(", ")
+            );
+            let warn_const = format_ident!("__FLOW_{}_UNPROFILED", upper);
+            let warn_fn = format_ident!("__flow_{}_unprofiled", name);
+            quote! {
+                #[deprecated(note = #note)]
+                #[allow(dead_code)]
+                const #warn_const: () = ();
+                #[allow(dead_code)]
+                fn #warn_fn() {
+                    Self::#warn_const
+                }
+            }
+        }
+        _ => TokenStream::new(),
+    };
 
     let name_str = name.to_string();
     let entry_location = crate::analysis::location(f.sig.ident.span());
@@ -277,6 +333,9 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
         #cfgs
         const #meta_const: ::near_flow::__private::FlowMeta = ::near_flow::__private::FlowMeta {
             name: #name_str,
+            package: if ::near_flow::__private::PROFILE { ::core::env!("CARGO_PKG_NAME") } else { "" },
+            budget: #budget,
+            gas: &[#(#step_gas),*],
             resume_method: #resume_str,
             finalize_method: #finalize_str,
             schemas: &[#(#schemas),*],
@@ -287,6 +346,9 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
 
         #cfgs
         #return_check
+
+        #cfgs
+        #unprofiled_warning
 
         #cfgs
         #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, clippy::all)]
@@ -353,6 +415,7 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
     let entry: ImplItem = syn::parse_quote_spanned! {span=>
         #(#attrs)*
         #vis fn #name(&mut self, #(#entry_params),*) -> ::near_flow::__private::near_sdk::PromiseOrValue<#ok_ty> {
+            ::near_flow::__private::check_budget(&Self::#meta_const);
             let __flow_outcome = self.#drive_fn(
                 ::core::option::Option::Some((#(#param_idents,)*)),
                 ::near_flow::__private::Continuation {
@@ -444,6 +507,15 @@ mod tests {
             quote! { let Some(x) = o else { X::at(&t).go().await; return Err("e".into()); }; Ok(a) },
         );
         assert!(err.contains("not in a supported position"), "{err}");
+    }
+
+    #[test]
+    fn rejects_flows_over_the_gas_cap() {
+        let awaits = (0..55).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let err = expand_err(quote! { #(#awaits)* Ok(a) });
+        assert!(err.contains("needs 1003.0 Tgas of prepaid gas, over the 1000.0 Tgas cap"), "{err}");
+        let awaits = (0..54).map(|_| quote! { let _ = X::at(&t).go().await; });
+        assert_eq!(expand_err(quote! { #(#awaits)* Ok(a) }), "");
     }
 
     #[test]

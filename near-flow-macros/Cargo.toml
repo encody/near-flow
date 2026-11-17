@@ -14,3 +14,4 @@ proc-macro = true
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "visit", "visit-mut", "extra-traits"] }
+near-flow-profile.workspace = true

@@ -14,6 +14,10 @@ tester = ["near-sdk/unit-testing"]
 # it only from a contract crate (`trace = ["near-flow/trace"]`), never from a
 # library.
 trace = []
+# Gas profiling (`cargo near-flow profile`): every generated receipt also
+# writes a tag line that `near-flow-profile` reads. Implies `trace`, so the
+# measured bounds hold for traced deployments.
+profile = ["trace"]
 
 [dependencies]
 near-flow-macros.workspace = true

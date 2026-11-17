@@ -158,8 +158,17 @@ enum Source {
 
 impl Source {
     fn build(self) -> Promise {
+        self.build_with_min_gas(Gas::from_gas(0))
+    }
+
+    /// A call configured after the method gets at least `min` static gas; a
+    /// prebuilt promise keeps the gas near-sdk's builder gave it.
+    fn build_with_min_gas(self, min: Gas) -> Promise {
         match self {
-            Source::Lazy { build, config } => build(config),
+            Source::Lazy { build, mut config } => {
+                config.static_gas = config.static_gas.max(min);
+                build(config)
+            }
             Source::Built(p) => p,
         }
     }
@@ -349,6 +358,10 @@ impl Pending {
 
     pub(crate) fn build(self) -> Promise {
         self.source.build()
+    }
+
+    pub(crate) fn build_with_min_gas(self, min: Gas) -> Promise {
+        self.source.build_with_min_gas(min)
     }
 }
 

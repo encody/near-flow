@@ -18,12 +18,14 @@ use serde_json::{json, Value};
 /// The probe is built with near-flow's `trace` feature (as a testnet
 /// deployment would be), in its own cargo invocation: Cargo unifies features
 /// across one build, so building it together with the exchange would turn
-/// tracing on for the exchange too.
+/// tracing on for the exchange too. Under `cargo near-flow profile`, both are
+/// built with near-flow's `profile` feature.
 fn wasm(package: &str) -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     let dir = BUILT.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let target = root.join("target/sandbox-wasm");
+        let profiling = near_flow_profile::profiling();
+        let target = root.join(if profiling { "target/sandbox-wasm-profile" } else { "target/sandbox-wasm" });
         let build = |packages: &[&str], features: Option<&str>| {
             let mut cmd = Command::new(env!("CARGO"));
             cmd.current_dir(&root)
@@ -34,8 +36,12 @@ fn wasm(package: &str) -> Vec<u8> {
             for p in packages {
                 cmd.args(["-p", p]);
             }
-            if let Some(f) = features {
-                cmd.args(["--features", f]);
+            let mut features: Vec<&str> = features.into_iter().collect();
+            if profiling {
+                features.push(near_flow_profile::CONTRACT_FEATURE);
+            }
+            if !features.is_empty() {
+                cmd.args(["--features", &features.join(",")]);
             }
             assert!(cmd.status().expect("cargo build").success(), "building {packages:?} failed");
         };
@@ -99,8 +105,14 @@ impl Env {
     }
 
     async fn call(&self, method: &str, args: Value) -> anyhow::Result<ExecutionFinalResult> {
-        Ok(self.user.call(self.exchange.id(), method).args_json(args).max_gas().transact().await?)
+        Ok(record(self.user.call(self.exchange.id(), method).args_json(args).max_gas().transact().await?))
     }
+}
+
+/// Records the transaction's gas under `cargo near-flow profile`.
+fn record(res: ExecutionFinalResult) -> ExecutionFinalResult {
+    near_flow_profile::record(&res);
+    res
 }
 
 fn failure_text(res: &ExecutionFinalResult) -> String {
@@ -203,7 +215,7 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
     // A panic in the step after a successful call: that step's write
     // reverts, step 0's reservation stands (no compensation runs), the
     // finalizer releases the lock and the flow fails.
-    let res = run(ft.id(), "5", "panic").await?;
+    let res = record(run(ft.id(), "5", "panic").await?);
     assert!(res.is_failure(), "{res:#?}");
     let text = failure_text(&res);
     assert!(text.contains("step 1 panicked"), "{text}");
@@ -211,20 +223,20 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
 
     // `Err` in a later step: the step commits, the lock is released, then the
     // caller sees a failure.
-    let res = run(ft.id(), "3", "err").await?;
+    let res = record(run(ft.id(), "3", "err").await?);
     assert!(res.is_failure(), "{res:#?}");
     assert!(failure_text(&res).contains("asked to fail"), "{}", failure_text(&res));
     assert_eq!(state().await?, (("8".into(), "0".into(), 1), false));
 
     // The call reverts (the probe account itself is not a token): the
     // `else` branch undoes the reservation and that undo commits.
-    let res = run(probe.id(), "4", "ok").await?;
+    let res = record(run(probe.id(), "4", "ok").await?);
     assert!(res.is_failure(), "{res:#?}");
     assert!(failure_text(&res).contains("balance read reverted"), "{}", failure_text(&res));
     assert_eq!(state().await?, (("8".into(), "4".into(), 1), false));
 
     // `Ok`: committed, and the lock is released.
-    let res = run(ft.id(), "7", "ok").await?;
+    let res = record(run(ft.id(), "7", "ok").await?);
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "42");
     assert_eq!(state().await?, (("15".into(), "4".into(), 2), false));
@@ -246,34 +258,37 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     let user = worker.dev_create_account().await?;
 
     // Depth 3: the value comes back through three nested finalizers.
-    let res = user
-        .call(probe.id(), "three_reads")
-        .args_json(json!({ "token": ft.id() }))
-        .max_gas()
-        .transact()
-        .await?;
+    let res = record(
+        user.call(probe.id(), "three_reads")
+            .args_json(json!({ "token": ft.id() }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "126");
 
     // `.forward()` after an `.await`: `__flow_wrap`, then the outermost
     // finalizer returns the callee's bytes.
-    let res = user
-        .call(probe.id(), "read_then_forward")
-        .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
-        .max_gas()
-        .transact()
-        .await?;
+    let res = record(
+        user.call(probe.id(), "read_then_forward")
+            .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "42");
 
     // A forwarded call that reverts: the caller sees a failure, and the
     // step's own write committed.
-    let res = user
-        .call(probe.id(), "read_then_forward")
-        .args_json(json!({ "token": ft.id(), "forward_to": probe.id() }))
-        .max_gas()
-        .transact()
-        .await?;
+    let res = record(
+        user.call(probe.id(), "read_then_forward")
+            .args_json(json!({ "token": ft.id(), "forward_to": probe.id() }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
     assert!(res.is_failure(), "{res:#?}");
     assert!(failure_text(&res).contains("forwarded call reverted"), "{}", failure_text(&res));
     let s: (String, String, u64) = probe.view("state").await?.json()?;
@@ -306,7 +321,7 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
     };
 
     // `Ok`: entry, resume, outermost finalizer, each with a source location.
-    let res = run("ok").await?;
+    let res = record(run("ok").await?);
     assert!(res.is_success(), "{res:#?}");
     let lines = logs(&res);
     assert_eq!(lines.len(), 3, "{lines:#?}");
@@ -324,12 +339,12 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
 
     // `Err` in a later step: the outermost finalizer names the exit, then
     // `__flow_reject` logs the failure.
-    let lines = logs(&run("err").await?);
+    let lines = logs(&record(run("err").await?));
     assert!(lines.iter().any(|l| l.contains("failed: tail at examples/probe/src/lib.rs:")), "{lines:#?}");
     assert!(lines.iter().any(|l| l.contains("rejecting: probe: asked to fail")), "{lines:#?}");
 
     // A panic: the outermost finalizer reports it.
-    let lines = logs(&run("panic").await?);
+    let lines = logs(&record(run("panic").await?));
     assert!(
         lines
             .iter()
@@ -339,21 +354,23 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
 
     // A nested finalizer that only passes the outcome up logs nothing:
     // three awaits, so entry + 3 resumes + the outermost finalizer.
-    let res = user
-        .call(probe.id(), "three_reads")
-        .args_json(json!({ "token": ft.id() }))
-        .max_gas()
-        .transact()
-        .await?;
+    let res = record(
+        user.call(probe.id(), "three_reads")
+            .args_json(json!({ "token": ft.id() }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
     assert_eq!(logs(&res).len(), 5, "{:#?}", logs(&res));
 
     // `.forward()` after an `.await`: `__flow_wrap` logs the forwarded call.
-    let res = user
-        .call(probe.id(), "read_then_forward")
-        .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
-        .max_gas()
-        .transact()
-        .await?;
+    let res = record(
+        user.call(probe.id(), "read_then_forward")
+            .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
     let lines = logs(&res);
     assert!(lines.iter().any(|l| l.ends_with("forwarded call committed")), "{lines:#?}");
     assert!(lines.iter().any(|l| l.contains("ok: forward at examples/probe/src/lib.rs:")), "{lines:#?}");
@@ -362,6 +379,9 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
+    if near_flow_profile::profiling() {
+        return Ok(());
+    }
     let env = setup().await?;
     let res = env.call("withdraw", json!({ "token": env.ft.id(), "amount": "1" })).await?;
     assert!(res.is_success(), "{res:#?}");

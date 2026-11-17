@@ -214,9 +214,27 @@ pub trait ProbeInfallible {
 }
 impl<R> ProbeInfallible for ReturnProbe<R> {}
 
+/// Gas reserved for the receipts of one step, in gas units.
+pub struct StepGas {
+    /// Static gas of the step's resume receipt: the step itself and the most
+    /// expensive path after it.
+    pub resume: u64,
+    /// Static gas of the finalizer after it (plus `REJECT_GAS` when outermost).
+    pub finalize: u64,
+    /// Minimum static gas of each awaited call the step resumes from.
+    pub calls: &'static [u64],
+}
+
 /// Static description of one flow.
 pub struct FlowMeta {
     pub name: &'static str,
+    /// The contract crate's package name (`profile` feature only; empty
+    /// otherwise).
+    pub package: &'static str,
+    /// Prepaid gas the most expensive path needs, checked before step 0.
+    pub budget: u64,
+    /// Per step (index 0, the entry, is unused).
+    pub gas: &'static [StepGas],
     pub resume_method: &'static str,
     pub finalize_method: &'static str,
     /// `SCHEMA_HASH` per step.
@@ -503,6 +521,27 @@ pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
 // Debug tracing
 // ---------------------------------------------------------------------------
 
+/// Whether near-flow was built with its `profile` feature.
+pub const PROFILE: bool = cfg!(feature = "profile");
+
+fn log_tag(package: &str, flow: &str, kind: &str, step: u16, calls: usize) {
+    env::log_str(&format!("near-flow-profile: {package} {flow} {kind} {step} {calls}"));
+}
+
+/// Fails the transaction before step 0 runs if it can't fund the flow's most
+/// expensive path.
+pub fn check_budget(meta: &FlowMeta) {
+    let prepaid = env::prepaid_gas();
+    if prepaid.as_gas() < meta.budget {
+        env::panic_str(&format!(
+            "near-flow: flow `{}` needs at least {} of prepaid gas, got {}",
+            meta.name,
+            tgas(near_sdk::Gas::from_gas(meta.budget)),
+            tgas(prepaid)
+        ));
+    }
+}
+
 /// Whether near-flow was built with its `trace` feature. Checked here, not
 /// with `#[cfg]` in generated code, which would test the user crate's
 /// features. When false, the tracing code and its strings compile away.
@@ -537,6 +576,9 @@ fn prefix(meta: &FlowMeta, trace: &str) -> String {
 /// without the `trace` feature): the entry receipt's random seed, in full,
 /// so an explorer search for it finds every receipt of the flow.
 pub fn trace_start(meta: &FlowMeta) -> String {
+    if PROFILE {
+        log_tag(meta.package, meta.name, "entry", 0, 0);
+    }
     if !TRACE {
         return String::new();
     }
@@ -548,6 +590,9 @@ pub fn trace_start(meta: &FlowMeta) -> String {
 
 /// A resume receipt's trace line, written before the step's code runs.
 pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult]) {
+    if PROFILE {
+        log_tag(meta.package, meta.name, "resume", cont.step, results.len());
+    }
     if !TRACE {
         return;
     }
@@ -597,15 +642,25 @@ fn own_call(method: &str, args: Vec<u8>, gas: near_sdk::Gas, weight: u64) -> Pro
 /// `calls` (joined), then resume with `next`, then a finalizer for it.
 /// Returns the finalizer, which the caller returns with `promise_return`.
 fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outermost: bool) -> Promise {
-    let mut calls = calls.into_iter().map(Pending::build);
+    let gas = meta.gas.get(next.step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
+    let mut calls = calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| p.build_with_min_gas(near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0))));
     let first = calls.next().unwrap_or_else(|| env::panic_str("near-flow: nothing to await"));
     let joined = calls.fold(first, Promise::and);
     let finalize_args =
         FinalizeArgs { flow: next.flow, step: next.step, outermost, trace: next.trace.clone() };
     let resume_args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
-    let resume = own_call(meta.resume_method, resume_args, config::RESUME_GAS, config::RESUME_WEIGHT);
-    let finalize =
-        own_call(meta.finalize_method, borsh::to_vec(&finalize_args).unwrap(), config::FINALIZE_GAS, 0);
+    let resume =
+        own_call(meta.resume_method, resume_args, near_sdk::Gas::from_gas(gas.resume), config::RESUME_WEIGHT);
+    let finalize_gas = gas.finalize + if outermost { config::REJECT_GAS.as_gas() } else { 0 };
+    let finalize = own_call(
+        meta.finalize_method,
+        borsh::to_vec(&finalize_args).unwrap(),
+        near_sdk::Gas::from_gas(finalize_gas),
+        0,
+    );
     joined.then(resume).then(finalize)
 }
 
@@ -688,6 +743,9 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
 /// finalizers below), catches a panic, and passes the outcome up, or, if
 /// outermost, reports it to the caller.
 pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
+    if PROFILE {
+        log_tag(meta.package, meta.name, "finalize", args.step, 0);
+    }
     let outcome = match env::promise_result_checked(0, usize::MAX) {
         Ok(bytes) => FlowOutcome::try_from_slice(&bytes).ok(),
         Err(_) => None,
@@ -737,6 +795,9 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
 /// Body of the contract-wide `__flow_wrap`: turns a forwarded call's result
 /// into a `FlowOutcome`.
 pub fn wrap() {
+    if PROFILE {
+        log_tag("-", "-", "wrap", 0, 0);
+    }
     let args = env::input().and_then(|b| WrapArgs::try_from_slice(&b).ok());
     let (exit, trace_prefix) = args.map(|a| (a.exit, a.trace_prefix)).unwrap_or((0, String::new()));
     let outcome = match env::promise_result_checked(0, usize::MAX) {

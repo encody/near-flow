@@ -51,6 +51,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 | --- | --- |
 | `near-flow` | Runtime: `Call<R>`, `join!`, `Reverted` / `Unreadable`, `Locks`, `FlowTester` |
 | `near-flow-macros` | `#[flows]` (lowering) and `#[ext]` (typed interfaces) |
+| `near-flow-profile` | The `flow-gas.lock` format, and `record` for sandbox tests (feature `sandbox`) |
+| `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
 | `examples/exchange` | The ADR's withdrawal example, plus `join!`, locks, awaiting branches, `.forward()` |
 | `examples/mock-ft`, `examples/probe` | Contracts for the sandbox tests |
 | `examples/sandbox-tests` | End-to-end tests on a NEAR sandbox node |
@@ -98,12 +100,28 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   Without the feature the tracing code and strings are compiled out. Features unify
   across one `cargo build`, so build a traced contract on its own.
+- **Gas.** Every flow has a budget: the prepaid gas its most expensive path needs, finalizers
+  included. The entry method checks it before step 0 runs, so an underfunded transaction
+  fails at once. A flow whose budget exceeds the protocol's 1 PGas limit doesn't compile. Each resume step's
+  static gas covers the rest of its path, and each awaited call gets at least its measured
+  gas, plus NEP-264 weights for unused gas. The bounds come from `flow-gas.lock` beside the
+  contract's `Cargo.toml`, and from the defaults in `near_flow::config` for steps it doesn't
+  cover. With a lockfile present, a flow with uncovered steps gets a compile warning.
+
+  `cargo near-flow profile [--check] [--margin <percent>] [<cargo test arguments>]` runs
+  `cargo test` with profiling on and writes each profiled crate's lockfile: the worst gas
+  observed per receipt, plus a margin (20% by default). `--check` writes nothing and fails
+  if a measurement exceeds its bound, for CI. The sandbox tests must cooperate: build the
+  contracts with `--features near-flow/profile` when `near_flow_profile::profiling()` is
+  true, and pass every transaction result to `near_flow_profile::record` (see
+  `examples/sandbox-tests`). The `profile` feature implies `trace`, so the bounds hold for
+  traced deployments.
 - **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
   off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
   calls are read back from near-sdk's mocked receipts. `t.trace()` / `t.print_trace()`
   give a full off-chain trace, with call arguments, results and return values.
 
-## Rules and limitations (v0.1)
+## Rules and limitations (v0.2)
 
 - `.await` may appear in statements, `let` and `let ... else` initializers, `match`
   scrutinees, the tail expression, and inside the branches of a statement-level `if` /
@@ -120,12 +138,17 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - `self` is reloaded from storage after every `.await`.
 - Flows return JSON. The failure message for `Err(e)` uses `Display` if `E` implements it
   and `Debug` otherwise.
-- These ADR items are not implemented yet: the gas lockfile and upfront budget check,
-  legacy step layouts (`#[flow(legacy)]`), `#[flow(stored)]`, bounded loops,
-  `flow::signal`, and NEP-297 events. The compile-time 300 Tgas check counts every
-  `.await` (not just the longest path) with the static reservations in `near_flow::config`.
-  Schema hashes are emitted and checked. They cover the captured names and any spelled
-  types, but not inferred types.
+- Gas profiling measures what the tests exercise: decoding a result at its full length
+  cap, a `.forward()` from step 0, and calls whose static gas is set with `.gas(..)` above
+  their measured bound aren't covered by the budget. Calls built on near-sdk's builder
+  (`.returns::<R>()` and friends) keep the static gas set there. After
+  `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
+  that cargo rebuilds it whenever the lockfile changes.
+- These ADR items are not implemented yet: legacy step layouts (`#[flow(legacy)]`),
+  recording deployed schema hashes, `#[flow(stored)]`, bounded loops, `flow::signal`, and
+  NEP-297 events. Schema hashes are emitted and checked when a step resumes. They cover
+  the captured names, any spelled types, and the `type_name` of every captured local and
+  awaited call.
 - `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but
   not raw storage writes made through near-sdk collections.
 - `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id

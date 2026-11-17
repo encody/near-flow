@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "near-flow",
     "near-flow-macros",
+    "near-flow-profile",
+    "cargo-near-flow",
     "examples/exchange",
     "examples/mock-ft",
     "examples/probe",
@@ -13,6 +15,10 @@ members = [
 default-members = [
     "near-flow",
     "near-flow-macros",
+    "near-flow-profile",
+    "cargo-near-flow",
+    "near-flow-profile",
+    "cargo-near-flow",
     "examples/exchange",
     "examples/mock-ft",
     "examples/probe",
@@ -29,6 +35,7 @@ rust-version = "1.80"
 near-sdk = { version = "5.30", default-features = false }
 near-flow = { path = "near-flow", version = "0.1.0" }
 near-flow-macros = { path = "near-flow-macros", version = "0.1.0" }
+near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }
 
 [profile.release]
 codegen-units = 1
