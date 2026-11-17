@@ -436,6 +436,8 @@ If call A succeeds and a later call B reverts, undoing A may itself need a cross
 
 A flow checks up front that it has enough gas for its most expensive path, before it changes any state. Three mechanisms make that possible.
 
+[ADR 0002](0002-gas-never-underestimates.md) amends this section: estimates may overshoot but must never silently undershoot.
+
 1. **Gas weights by default (NEP-264).** Every call and every resume gets a static minimum plus a weight, so unused gas is shared out automatically. `.gas(min)` and `.gas_weight(w)` are overrides, not requirements.
 2. **Gas lockfile.** `cargo near-flow profile` runs the flows in sandbox tests and records, per step, the worst observed usage plus a margin in `flow-gas.lock`, stored next to the crate's `Cargo.toml` (see below). Real usage varies between runs, so the file holds bounds, not exact figures. The macro reads it at compile time; CI fails if a measured step exceeds its locked bound. Steps with no entry fall back to conservative defaults and produce a warning.
 3. **Upfront budget check.** From the step graph and the lockfile, the macro computes the cost of the most expensive path, finalizers included. The entry method checks `prepaid_gas >= critical_path` before any side effect, so an underfunded transaction fails at once, not four receipts in with a lock held. Each resume step's reservation covers decoding a result at its length cap.
