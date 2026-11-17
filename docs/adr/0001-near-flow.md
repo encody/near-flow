@@ -32,9 +32,9 @@ Key commitments:
 - **Coexists with `near-sdk`.** `#[near_flow::flows]` sits above `#[near]` and emits ordinary near-sdk methods.
 - **No user-written callbacks.** Each flow gets generated `__flow_<name>_resume` and `__flow_<name>_finalize` methods, always `#[private]`.
 - **Implicit message passing.** Locals that live across an `.await` travel to the next step in the continuation. There is no message type to learn.
-- **Typed compensation.** A type implements `Compensate` once. Wrapped in a `Guard<T>`, it is kept if the flow ends `Ok`, and compensated automatically if the flow returns `Err` or a step panics.
-- **The finalizer is always on.** Every resume step is followed by a finalizer receipt, so a panicking step can never leave a guard uncompensated. This is not optional.
-- **Flow code never panics on purpose.** It returns `Err`; the framework compensates, commits, and then marks the flow failed.
+- **Compensation is ordinary code.** A call's result says whether the callee reverted. Undo work goes in a `let ... else` or `match` directly on the `.await`. There is no compensation primitive.
+- **The finalizer is always on.** Every resume step is followed by a finalizer receipt, so a panicking step always ends the flow cleanly: its locks are released and the caller sees a failure. This is not optional.
+- **Flow code never panics on purpose.** It returns `Err`; the step's changes (including any refund) commit, and the flow is then marked failed.
 - **Gas is budgeted up front**, from a gas lockfile measured in sandbox tests.
 
 ## Developer-facing syntax
@@ -54,15 +54,18 @@ trait FungibleToken {
 impl Exchange {
     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
         let user = env::predecessor_account_id();
-        let _w = self.debit(&user, &token, amount.0)?;           // Guard<Withdrawal>: the refund is armed
+        self.debit(&user, &token, amount.0)?;                    // the contract's own balance logic
 
-        FungibleToken::at(&token)
-            .ft_transfer(user, amount, None)
+        let Ok(()) = FungibleToken::at(&token)
+            .ft_transfer(user.clone(), amount, None)
             .deposit(ONE_YOCTO)
-            .await                                               // receipt boundary; `_w` travels with the flow
-            .map_err(|Reverted| WithdrawError::TransferFailed)?; // reverted: `_w` is refunded automatically
+            .await                                               // receipt boundary; user, token, amount travel with the flow
+        else {
+            self.credit(&user, &token, amount.0);                // reverted: refund, in plain sight
+            return Err(WithdrawError::TransferFailed);
+        };
 
-        Ok(amount)                                               // kept: the tokens left
+        Ok(amount)                                               // the tokens left; the debit stands
     }
 }
 ```
@@ -84,8 +87,14 @@ There is no `select!` or race primitive: NEAR runs a callback only after every j
 - Locals that live across an `.await` must be owned and implement `BorshSerialize` and `BorshDeserialize`.
 - Borrows cannot cross an `.await`. This falls out of the transform: a borrow cannot be serialized.
 - `self` is reloaded from storage after every `.await`. Anything read before it may have changed.
-- v1 allows `.await` in statement position, `let` bindings, `if`/`match` arms and the tail. Loops containing `.await` need `#[flow(max_iterations = N)]` (v2).
+- **Where `.await` may appear.** In v1, the only thing evaluated before an `.await` in its statement is the call builder itself. Postfix operations on the result (`.map_err(..)`, `?`) and the `let ... else` / `match` around it are fine: they become the start of the next step. `foo(a(), call.await)` is rejected, because `a()` would have to run in the previous step.
+- v1 allows `.await` in statement position, `let` and `let ... else` bindings, `match` scrutinees, `if`/`match` arms and the tail. Loops containing `.await` need `#[flow(max_iterations = N)]` (v2).
 - A flow that returns before its first `.await` completes in the same receipt and returns a plain value, compatible with `PromiseOrValue`.
+
+### What `Err` means in each step
+
+- **Step 0 (before the first `.await`):** returning `Err` reverts the step, as near-sdk's `#[handle_result]` does today. Nothing external has happened yet, so the transaction simply fails.
+- **Later steps:** returning `Err` commits the step's changes, so refunds written in an `else` branch persist, and then fails the flow through `__flow_reject`. The generated resume method therefore never hands the user's `Result` to near-sdk directly: near-sdk panics on `Err`, which would revert the refund. It returns a `StepOutcome` instead (see Receipt topology).
 
 ## Integration with near-sdk
 
@@ -98,8 +107,8 @@ near-flow is a companion crate, not a new SDK: it rewrites flows into ordinary m
 | Method | Visibility | Role |
 | --- | --- | --- |
 | `<name>` | Public, as written | Runs step 0 up to the first `.await`, then schedules the call, resume and finalizer |
-| `__flow_<name>_resume` | `#[private]` | Restores captured locals, reads typed results, runs the next step |
-| `__flow_<name>_finalize` | `#[private]` | Judges the step's outcome, runs compensations, schedules the next step, forwards or rejects |
+| `__flow_<name>_resume` | `#[private]`, Borsh arguments | Restores captured locals, reads typed results, runs the next step, returns a `StepOutcome` |
+| `__flow_<name>_finalize` | `#[private]` | Judges the step's outcome, releases the flow's locks if it failed, schedules the next step, forwards or rejects |
 | `__flow_reject` | `#[private]`, one per contract | Panics with the flow's error so upstream callers see a failure |
 
 Per-flow names avoid collisions across `impl` blocks and read clearly in explorers. All calls go through near-sdk's `Promise` and `function_call_weight`.
@@ -115,10 +124,10 @@ The serializer (JSON or Borsh) comes from the trait annotation, matching near-sd
 
 The macro lowers each flow body to a control-flow graph of basic blocks, much as rustc lowers `async` to MIR. Each `.await` ends a step.
 
-1. **Parse and validate** the body: `.await` only in the positions v1 allows; reject `select!`-like patterns.
+1. **Parse and validate** the body: `.await` only in the positions v1 allows; reject `select!`-like patterns. `syn` 2 parses `let ... else` natively (`LocalInit::diverge`).
 2. **Build the CFG.** Branches that rejoin after an `.await` share their continuation, so code after an `if` is never duplicated.
-3. **Liveness analysis** (syntactic) decides which locals cross each `.await`. Those locals, guards included, make up the step's captured set.
-4. **Emit step code.** Step 0 goes into the public entry method; every other step becomes a `match` arm in `__flow_<name>_resume`.
+3. **Liveness analysis** (syntactic) decides which locals cross each `.await`. Those locals make up the step's captured set.
+4. **Emit step code.** Step 0 goes into the public entry method; every other step becomes a `match` arm in `__flow_<name>_resume`. The arm starts by reading the call result into the user's `let ... else` or `match`.
 5. **Hash each step's layout** (captured set plus CFG position) into a `SCHEMA_HASH`.
 
 ### Continuation encoding
@@ -128,7 +137,7 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 pub struct Continuation {
     pub step: u16,
     pub schema: [u8; 8],      // SCHEMA_HASH of this step's layout
-    pub vars: Vec<Vec<u8>>,   // one Borsh blob per captured local, guards included
+    pub vars: Vec<Vec<u8>>,   // one Borsh blob per captured local
 }
 ```
 
@@ -139,6 +148,12 @@ By default the continuation travels in the callback arguments: no storage stakin
 ### Reloading `self`
 
 After every `.await`, `self` is freshly loaded by `#[near]` and may have been changed by other transactions in between. An optional lint flags state read before an `.await` and relied on after it without re-validation.
+
+### Feasibility checks
+
+- **Hand-expanded prototype.** A std-only expansion of `withdraw` and a value-returning `deposit` (stand-ins for Borsh, contract state and promise results; receipts modelled as commit-or-revert) compiled on stable Rust and behaved as designed: captured locals deserialized with no type annotations, `let ... else` worked on the resumed result, the refund committed with its step, and a panic after a successful call kept the debit without refunding.
+- **near-sdk.** `#[handle_result]` methods panic on `Err`, and a panic reverts the receipt, which is why generated resume methods return `StepOutcome`. `env::promise_yield_create` / `promise_yield_resume` exist in near-sdk 5, with a 200-block timeout ([docs](https://docs.near.org/smart-contracts/anatomy/yield-resume)). NEAR's own guidance is to settle failed cross-contract calls rather than panic in callbacks ([docs](https://docs.near.org/smart-contracts/security/cross-contract-calls/callback-panics)), which is the model this design generates.
+- **Not yet verified:** a real `syn`-based expansion, Borsh round-trips of continuations on wasm, and gas figures. These are the first prototype milestones.
 
 ## Receipt topology and failure semantics
 
@@ -152,7 +167,7 @@ flowchart LR
     F -- "await: schedule call k+1,<br/>then resume, then finalize" --> C
     F --> FW["Forward<br/>schedule tail call"]
     F --> D["Done<br/>return the value"]
-    F --> X["Fail or panic<br/>compensate guards, commit"]
+    F --> X["Fail or panic<br/>release locks"]
     X --> RJ["__flow_reject<br/>caller sees failure"]
 ```
 
@@ -167,25 +182,25 @@ enum StepOutcome {
 }
 ```
 
-This makes the finalizer unambiguous. A `Failed` result always means the step itself panicked, never that a later call failed. The finalizer already holds the continuation, including every captured guard, so it can always compensate. The cost is one extra receipt hop per step, roughly one more block of latency. This is accepted: flows rarely make more than three cross-contract calls, so the added gas and latency are small.
+This makes the finalizer unambiguous: a `Failed` result always means the step itself panicked, never that a later call failed. Compensation lives in the step's own code, so a panic reverts only that step's changes; the finalizer releases the flow's locks and rejects. The cost is one extra receipt hop per step, roughly one more block of latency. This is accepted: flows rarely make more than three cross-contract calls, so the added gas and latency are small.
 
 | Situation | Detected by | What happens | Upstream caller sees |
 | --- | --- | --- | --- |
-| Entry (step 0) panics | Runtime | Whole transaction reverts; nothing was committed | Failure |
-| An awaited call reverts | Resume step | Flow code receives `Err(Reverted)` and handles it, usually with `?` | Depends on the flow |
-| Flow returns `Ok` | Generated exit code | Live guards are kept; state commits | The value |
-| Flow returns `Err` | Generated exit code | Live guards are compensated in the same receipt, state commits, then `__flow_reject` panics | Failure |
-| Resume step panics | Finalizer, via `Failed` | Step state reverted by the runtime; the finalizer compensates each captured guard; then reject | Failure |
-| Finalizer fails | Must not happen | Reserved gas and an infallible `compensate` prevent it; lock TTL is the backstop | Failure |
+| Step 0 returns `Err` or panics | Runtime | The step reverts; nothing external has happened | Failure |
+| An awaited call reverts | Resume step | Flow code receives `Err(Reverted)` and handles it, typically in a `let ... else` | Depends on the flow |
+| Flow returns `Ok` | Generated exit code | State commits; the flow's locks are released | The value |
+| A later step returns `Err` | Generated exit code | State commits (including any refund); locks are released; then `__flow_reject` panics | Failure |
+| A resume step panics | Finalizer, via `Failed` | The step's changes revert; the finalizer releases the flow's locks; then reject | Failure |
+| Finalizer fails | Must not happen | Reserved gas prevents it; lock TTL is the backstop | Failure |
 
-The rule for flow authors: **never panic on purpose**. Return `Err`, and the framework compensates, commits and then reports the failure.
+The rule for flow authors: **never panic on purpose**. Return `Err`, and the framework commits the step and then reports the failure.
 
 ## Call results and decode failures
 
 A call result separates the two ways a call can go wrong, because they need opposite handling: **did the callee's receipt revert, or did it commit with a result we can't read?**
 
 ```rust
-// Outer Err: the callee's receipt reverted, so compensating is always correct.
+// Outer Err: the callee's receipt reverted, so undoing your own effects is correct.
 // Inner Err: the callee committed, but its return value can't be read.
 pub type CallResult<T> = Result<Result<T, Unreadable>, Reverted>;
 
@@ -198,15 +213,29 @@ pub enum Unreadable {
 }
 ```
 
-`?` on the outer layer propagates only `Reverted`, and that is exactly the case where automatic compensation is right. Reaching the value forces a decision about `Unreadable`:
+The pattern you match on says whether the callee committed:
 
 ```rust
-let w = self.debit(&user, &token, amount.0)?;                  // Guard<Withdrawal>
+self.debit(&user, &token, amount.0)?;
 
-let shares = Pool::at(&pool).deposit(amount).await?;           // only Reverted propagates; `w` is refunded
-match shares {
-    Ok(shares) => { self.credit_shares(&user, shares); Ok(shares) }
-    Err(_unreadable) => { w.commit(); Err(DepositError::Unreadable) } // pool committed: keep the debit
+let Ok(result) = Pool::at(&pool).deposit(amount).await else {
+    self.credit(&user, &token, amount.0);                  // reverted: undo
+    return Err(DepositError::Reverted);
+};
+let Ok(shares) = result else {
+    return Err(DepositError::Unreadable);                  // committed: keep the debit
+};
+self.credit_shares(&user, shares);
+Ok(shares)
+```
+
+Or, to see all three outcomes together:
+
+```rust
+match Pool::at(&pool).deposit(amount).await {
+    Ok(Ok(shares)) => { self.credit_shares(&user, shares); Ok(shares) }
+    Ok(Err(_unreadable)) => Err(DepositError::Unreadable),
+    Err(Reverted) => { self.credit(&user, &token, amount.0); Err(DepositError::Reverted) }
 }
 ```
 
@@ -214,97 +243,41 @@ match shares {
 
 **What existing code does.** The reference fungible-token resolver in `near-contract-standards` (`internal_ft_resolve_transfer`) treats a failed promise and an undeserializable `U128` the same way: both fall back to "the whole amount is unused". The refund is then capped at the transferred amount and at what the receiver still holds ([source](https://github.com/near/near-sdk-rs/blob/master/near-contract-standards/src/fungible_token/core_impl.rs)). NEAR's docs show the same hand-rolled `if let Ok(..) = serde_json::from_slice(..)` pattern, and note that `#[callback_unwrap]` panics if the value can't be cast ([docs](https://docs.near.org/ko/sdk/rust/cross-contract/callbacks)). Recent near-sdk versions add `PromiseError::TooLong` for results over the length limit ([near-sdk 5.25 source](https://docs.rs/crate/near-sdk/5.25.0/source/src/types/vm_types.rs)).
 
-**Why not merge them.** The FT resolver gets away with it because its compensation is self-limiting. In general, treating an unreadable result as a revert would compensate an effect the callee already made, for example refunding a withdrawal after the tokens had left.
+**Why not merge them.** The FT resolver gets away with it because its compensation is self-limiting. In general, treating an unreadable result as a revert would undo an effect the callee already made, for example refunding a withdrawal after the tokens had left.
 
 **Rules:**
 
 - near-flow ships no `From<Unreadable>` impls. A second `?` on the inner layer compiles only if the flow's error type implements `From<Unreadable>`, which is a deliberate, visible choice made once.
 - Results are read with a length cap (`promise_result_checked`), surfacing `Unreadable::TooLong` instead of running out of gas on a huge payload.
 
-## Guards and locks
+## Compensation and locks
 
-Message passing between steps is implicit: any local that lives across an `.await` travels in the continuation. On top of that, near-flow adds one thing: **typed compensation**. A type declares how to undo its effect once, and the flow's outcome decides whether that undo runs.
+Message passing between steps is implicit: any local that lives across an `.await` travels in the continuation. Compensation is ordinary Rust in the branch that handles a call's result. near-flow adds no type, trait or handler for it.
 
-### `Compensate` and `Guard<T>`
+### Why a branch directly on the `.await` is enough
 
-```rust
-pub trait Compensate: BorshSerialize + BorshDeserialize + Sized {
-    type Contract;
-    /// When true, compensate also runs when the flow ends Ok (used by lock guards to release).
-    const ON_OK: bool = false;
-    fn compensate(self, contract: &mut Self::Contract);  // infallible
-    fn guard(self) -> Guard<Self> { Guard::new(self) }   // provided
-}
+The refund in a `let ... else` runs in the same receipt as the resume step and returns immediately, so nothing else runs before the step commits. On the success path there is nothing to undo.
 
-pub struct Guard<T: Compensate>(/* T, registry id */);
-
-impl<T: Compensate> Guard<T> {
-    pub fn new(value: T) -> Self;
-    pub fn commit(self) -> T;                            // keep the effect, whatever the outcome
-    pub fn compensate(self, contract: &mut T::Contract); // undo it now
-}
-impl<T: Compensate> Deref for Guard<T> { type Target = T; /* read-only access */ }
-```
-
-The name comes from the saga pattern: a compensating action semantically undoes a step that has already committed, because a real rollback isn't possible across receipts.
-
-### How a guard resolves
-
-| Flow ends with | A guard that is still live is... |
+| What happens | Result |
 | --- | --- |
-| `Ok` | kept: the effect stands (unless `ON_OK`, as for locks) |
-| `Err` | compensated automatically, in the same receipt |
-| A panic in any later step | compensated by the finalizer |
+| Transfer succeeds, flow finishes | Debit kept |
+| Transfer reverts | The `else` branch refunds and returns; the refund commits with the step |
+| Transfer succeeds, later code panics | The step reverts; the debit stands, which is correct because the tokens really left |
+| Transfer commits but its result is `Unreadable` | Matched separately; the debit is kept unless the flow decides otherwise |
 
-The only explicit resolutions are the unusual cases: `commit()` for "`Err`, but keep the effect" and `compensate()` for "`Ok`, but undo it".
+The remaining exposure is a panic inside the `else` branch itself, or in the generated prologue that restores captured locals. Reserved gas and the upfront budget check cover the prologue; the branch should stay small.
 
-### Example: a withdrawal in user code
+**Placement matters.** Code placed between an `.await` and the branch that handles its result reopens the window: if it panics after a revert, the refund never runs. Handle the result first. (A lint for this is an open question.)
 
-```rust
-#[derive(BorshSerialize, BorshDeserialize)]
-pub struct Withdrawal { user: AccountId, token: AccountId, amount: u128 }
+**`?` on a call means "nothing to undo".** If an earlier step changed state that must be reversed when the call reverts, write the branch, as you would in synchronous Rust. Forgetting it is not caught by the type system; in exchange, nothing happens that the function body doesn't show.
 
-impl Compensate for Withdrawal {
-    type Contract = Exchange;
-    fn compensate(self, c: &mut Exchange) { c.credit(&self.user, &self.token, self.amount) }
-}
+### Multi-step compensation
 
-impl Exchange {
-    // The only way to debit returns the guard, so a debit can't exist without its refund armed.
-    fn debit(&mut self, user: &AccountId, token: &AccountId, amount: u128) -> Result<Guard<Withdrawal>, Insufficient> {
-        /* adjust the balance */
-        Ok(Withdrawal { user: user.clone(), token: token.clone(), amount }.guard())
-    }
-}
-```
-
-The invariant lives in the contract's own API: no call site writes a refund, so there is nothing to forget. Pairing a type with `Guard` happens once, where the value is created; flow code only ever receives the guard. near-flow never touches the balance.
-
-Implementing `Compensate` only declares the undo; it arms nothing. `Withdrawal` stays a plain struct usable anywhere, and only a `Guard<Withdrawal>` carries the obligation. Two more patterns need no extra machinery:
-
-```rust
-// Different compensations over the same data: ordinary newtypes, one impl each.
-pub struct Refund(Transfer);    impl Compensate for Refund  { /* credit the sender */ }
-pub struct Reclaim(Transfer);   impl Compensate for Reclaim { /* debit the receiver */ }
-
-// A name for the guarded type in signatures: a type alias.
-pub type ArmedWithdrawal = Guard<Withdrawal>;
-```
-
-### How guards are tracked
-
-- **Within a receipt.** `Guard::new` registers the guard in a per-receipt registry, with a function pointer for its type. When the flow exits, generated code walks the registry. Wasm is single-threaded, so this is just a static.
-- **Across an `.await`.** A `Guard` is a captured local like any other. When it is deserialized in the next step it registers itself again, with its type inferred from how that step uses it.
-- **On a panic.** The finalizer re-enters the step's resume arm in abort mode, which deserializes the captured guards (re-registering them) and runs their compensations.
-- **Safety net.** A guard dropped mid-flow without being resolved panics in `Drop` at runtime, and the finalizer compensates it. A bug costs a failed transaction, never stuck funds.
-
-This needs no compile-time `Drop` trick, no `panic = "abort"` requirement and no type-based detection of guards among the captured locals.
-
-The wrapper is what makes this reliable. A bare `T: Compensate` could be built with a struct literal, moved into storage or another function, or destructured without the framework seeing, so on an `Err` exit it couldn't tell whether the value was still owed.
+If call A succeeds and a later call B reverts, undoing A may itself need a cross-contract call. B's `else` branch can start it with `.detach()`, but nothing confirms that the compensating call succeeds. This is inherent to sagas; flows that need confirmation should `.await` the compensating call and handle its result like any other.
 
 ### Locks
 
-`Locks<K>` covers steps that need exclusive access across an `.await`, such as a pool being rebalanced: `acquire(&k) -> Result<Guard<LockGuard<K>>, Locked>`. `LockGuard` sets `ON_OK = true`, so the lock is released on every exit: `Ok`, `Err` or panic. Lock state lives in storage so other transactions can see it, which means storage staking applies; locks record `created_at` and accept an optional `expires_after` as a recovery backstop.
+`Locks<K>` covers steps that need exclusive access across an `.await`, such as a pool being rebalanced: `self.pool_locks.acquire(&k)?` records the current flow id as the holder. Locks are released when the flow ends: by generated exit code on `Ok` or `Err`, and by the finalizer when a step panics or the flow is rejected. Because locks are keyed by flow id in storage, release needs no type information and no handle in the flow's locals; `release(&k)` is available to free one early. Lock state lives in storage so other transactions can see it, which means storage staking applies; locks record `created_at` and accept an optional `expires_after` as a recovery backstop.
 
 ## Gas
 
@@ -331,7 +304,7 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 A continuation serialized by version N can be resumed by version N+1, so every step layout is versioned.
 
-- Each continuation carries its step's `SCHEMA_HASH`; a resume with an unknown hash fails in the finalizer, which then compensates its guards.
+- Each continuation carries its step's `SCHEMA_HASH`; a resume with an unknown hash fails in the finalizer, which then releases the flow's locks and rejects.
 - When a flow's layout changes, old steps are kept with `#[flow(legacy = "<hash>")]` or migrated explicitly.
 - The lockfile records which hashes have been deployed. The macro refuses to drop a hash that may still be in flight unless the developer confirms it.
 
@@ -341,18 +314,23 @@ Flows are explicit state machines, so they can be driven off-chain with full con
 
 ```rust
 let mut t = FlowTester::new(contract);
+
 let run = t.start(|c| c.withdraw(tok, U128(100)));
 t.interleave(|c| c.withdraw(tok, U128(100)));       // concurrent tx between steps
 run.resolve(0, Err(Reverted));
-t.panic_next_step();                                  // exercise the finalizer path
-assert_eq!(t.contract().balance_of(&user), 100);     // Withdrawal::compensate refunded the user
+assert_eq!(t.contract().balance_of(&user), 100);     // the else branch refunded the user
+
+let run = t.start(|c| c.withdraw(tok, U128(100)));
+run.resolve(0, Ok(()));
+t.panic_next_step();                                  // a bug after a successful transfer
+assert_eq!(t.contract().balance_of(&user), 0);       // the debit stands: no double refund
 ```
 
 Deterministic interleaving tests are close to impossible with near-sdk today, and may be the largest practical win of this design.
 
 ### Observability
 
-Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step and outcome), `flow_compensated` (which guards ran) and `flow_completed`. Indexers can then reconstruct any flow from its events.
+Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step and outcome), `flow_failed` (returned `Err`, or panicked) and `flow_completed`. Indexers can then reconstruct any flow from its events.
 
 ## Alternatives, open questions and rollout
 
@@ -364,32 +342,33 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 | Real Rust `Future`s with a custom executor | Compiler-generated futures hold references and are pinned in memory; they can't be serialized |
 | Combinators with closures (`.then_map(\|r\| ...)`) | Closures can't be serialized either; this collapses back to today's named callbacks |
 | A clean-room SDK replacing `near-sdk` | Unnecessary: macro ordering lets near-flow emit plain near-sdk methods |
-| Optional finalizer | Rejected: a panicking step could leave guards uncompensated permanently, and NEAR gas is cheap |
+| Optional finalizer | Rejected: a panicking step could leave locks held permanently and the caller without a failure, and NEAR gas is cheap |
 | A new keyword such as `.await_receipt` | `.await` is already a keyword with full editor support and no other meaning in contracts |
-| Balance primitives in the crate (a Debit/Ledger type, or pending-balance escrow records) | Outside the mandate of a control-flow crate. Contracts build their own balance logic on `Guard<T>` |
-| `Baton<T>`: a must-use message wrapper, enforced by a compile-time `Drop` trick | Message passing is already implicit across `.await`. The trick gives late, misplaced errors and requires `panic = "abort"`; typed compensation with outcome-based defaults is safer and simpler |
-| Inline compensation blocks (`flow::on_abort!(...)`) | Procedural and easy to forget at each call site; a `Compensate` impl declares the undo once, on the type |
-| `impl !Drop` or `#[must_use]` alone for enforcement | Negative impls are nightly-only and don't prevent dropping; `#[must_use]` only catches immediate discards |
-| A flat `CallError` enum plus a lint for `Undecodable` arms | A proc macro can't see which locals are guards, so the lint fires in flows with nothing to compensate; on stable it can only warn via a `#[deprecated]` workaround. Nesting the result encodes the distinction in types instead |
-| A `#[near_flow::guarded]` attribute (on the record, or on a newtype) | `Guard<T>` already separates the plain type from the armed one; newtypes give multiple compensations and aliases give names. Not worth a macro that rewrites user types |
+| Balance primitives in the crate (a Debit/Ledger type, or pending-balance escrow records) | Outside the mandate of a control-flow crate; contracts write their own balance logic in ordinary flow code |
+| `Baton<T>`: a must-use message wrapper, enforced by a compile-time `Drop` trick | Message passing is already implicit across `.await`. The trick gives late, misplaced errors and requires `panic = "abort"` |
+| `Compensate` + `Guard<T>`: compensation declared on a type, run automatically by outcome (kept on `Ok`, undone on `Err` or panic) | Behaviour that doesn't appear in the function's control flow. Worse, "undo on panic" is wrong after a successful call: if the transfer succeeded and a later step panicked, the finalizer would refund tokens that already left. A `#[guarded]` attribute variant inherits the same problems |
+| A per-call `.on_revert(\|this\| ...)` handler, run in its own receipt | Correct, but puts compensation in a closure instead of normal control flow and costs an extra receipt. A `let ... else` directly on the `.await` gives the same guarantee |
+| Compensation in both the `Err` branch and a separate panic handler | Writes the same undo twice |
+| A flat `CallError` enum plus a lint for `Undecodable` arms | A proc macro can't see what needs undoing, so the lint fires in flows with nothing to compensate; on stable it can only warn via a `#[deprecated]` workaround. Nesting the result encodes the distinction in types instead |
+| `impl !Drop` or `#[must_use]` alone for must-use enforcement | Negative impls are nightly-only and don't prevent dropping; `#[must_use]` only catches immediate discards |
 
 ### Open questions
 
 - [ ] Confirm whether near-sdk's `#[callback_result]` returns `Err` or panics on a decode failure, to document the behavioural difference.
-- [ ] How should `flow::signal` authorize the resuming caller: a guard-like capability, or a plain access check in user code?
+- [ ] How should `flow::signal` authorize the resuming caller: a capability passed to the resumer, or a plain access check in user code?
 - [ ] Should the reload-`self` lint be on by default, and how noisy is it on real contracts?
+- [ ] Should the macro flag code placed between an `.await` and the branch that handles its result?
 
 ### Decided
 
 - **Finalizer after every step, scheduling the next step.** The extra hop per step is accepted; most flows make three or fewer cross-contract calls.
-- **Implicit message passing plus typed compensation.** Captured locals carry messages between steps. `Compensate` + `Guard<T>` encode "undo on failure" in types, with defaults by outcome: kept on `Ok`, compensated on `Err` or panic. Named `Compensate` (the saga term) rather than `Abort`, because it runs on `Err` as well as on panics.
+- **Implicit message passing; compensation is ordinary code.** Captured locals carry messages between steps. Undo work goes in a `let ... else` or `match` directly on the `.await`; near-flow has no compensation primitive.
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
-- **Nested call results.** `Result<Result<T, Unreadable>, Reverted>`, collapsing to `Result<(), Reverted>` for `Call<()>`. `?` propagates only reverts, so no `Undecodable` lint is needed.
-- **No `#[guarded]` attribute.** `Guard<T>` plus plain newtypes and type aliases is the API.
+- **Nested call results.** `Result<Result<T, Unreadable>, Reverted>`, collapsing to `Result<(), Reverted>` for `Call<()>`. The pattern you match on says whether the callee committed.
 
 ### Rollout
 
-1. **v0.1:** typed `Call<R>`, `#[flows]` with `.await` in straight-line code and `if`/`match`, finalizer, `Reverted` / `Unreadable` call results, `Compensate` and `Guard<T>`, `Locks`, `FlowTester`.
+1. **v0.1:** typed `Call<R>`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`.
 2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, schema hashes for upgrades.
 3. **v0.3:** bounded loops, `flow::signal`, `#[flow(stored)]`, events.
 4. Port one production contract flow (for example a withdraw path) and compare gas, latency and line count with the current callback version.
