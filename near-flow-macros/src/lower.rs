@@ -63,6 +63,8 @@ pub struct Segment {
     pub kind: SegmentKind,
     pub inputs: Vec<usize>,
     pub body: TokenStream,
+    /// For a segment after an `.await`: where that `.await` is.
+    pub location: Option<String>,
 }
 
 pub struct Lowered {
@@ -279,7 +281,10 @@ impl<'a> Lowerer<'a> {
         match k {
             Cont::Tail => match value {
                 Some(v) => self.rw.tail_return(v),
-                None => quote!(return ::near_flow::__private::returning(())),
+                None => {
+                    let exit = self.rw.exit_index("end", Span::call_site());
+                    quote!(return ::near_flow::__private::returning((), #exit))
+                }
             },
             Cont::Join { label, bind, inputs } => {
                 let value = match value {
@@ -319,7 +324,7 @@ impl<'a> Lowerer<'a> {
                         step: #label,
                         schema: [0u8; 8],
                         vars: #stash,
-                        caps: ::std::vec::Vec::new(),
+                        ..::core::default::Default::default()
                     };
                     continue '__flow_loop;
                 });
@@ -344,6 +349,7 @@ impl<'a> Lowerer<'a> {
         let next = self.alloc_segment();
 
         let operand_span = operand.span();
+        let await_location = crate::analysis::location(operand_span);
         let operand = self.rw.rewrite_expr(operand);
         let w = await_witness(aw);
         let stash = self.stash(&captured);
@@ -352,10 +358,10 @@ impl<'a> Lowerer<'a> {
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #w.bind(&__flow_call);
-            let (__flow_calls, __flow_caps) = ::near_flow::__private::await_calls(__flow_call, #cap);
+            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
             return ::near_flow::__private::Exit::Await {
                 calls: __flow_calls,
-                next: #meta.continuation(#next, #stash, __flow_caps),
+                next: #meta.continuation(#next, #stash, __flow_meta),
             };
         };
 
@@ -370,8 +376,12 @@ impl<'a> Lowerer<'a> {
         let ph_id = self.declare(&Binding { ident: ph, mutable: false, ty: None }, &mut next_scope);
         body.extend(self.binds(&[ph_id]));
         body.extend(self.lower_block(remaining, &mut next_scope, k, live_out));
-        self.segments[next as usize] =
-            Some(Segment { kind: SegmentKind::AfterAwait, inputs: captured, body });
+        self.segments[next as usize] = Some(Segment {
+            kind: SegmentKind::AfterAwait,
+            inputs: captured,
+            body,
+            location: Some(await_location),
+        });
         pre
     }
 
@@ -405,7 +415,7 @@ impl<'a> Lowerer<'a> {
         let mut body = self.restore(&inputs);
         let mut next_scope = Scope { vars: inputs.clone() };
         body.extend(self.lower_block(rest, &mut next_scope, k, live_out));
-        self.segments[n as usize] = Some(Segment { kind: SegmentKind::Join, inputs, body });
+        self.segments[n as usize] = Some(Segment { kind: SegmentKind::Join, inputs, body, location: None });
         code
     }
 
@@ -578,7 +588,8 @@ fn run_pass<'a>(
     };
     code.extend(l.binds(&ids));
     code.extend(l.lower_block(body.stmts.clone(), &mut scope, &Cont::Tail, &BTreeSet::new()));
-    l.segments[entry as usize] = Some(Segment { kind: SegmentKind::Entry, inputs: Vec::new(), body: code });
+    l.segments[entry as usize] =
+        Some(Segment { kind: SegmentKind::Entry, inputs: Vec::new(), body: code, location: None });
     let segments = std::mem::take(&mut l.segments).into_iter().map(|s| s.expect("segment")).collect();
     (l, segments)
 }

@@ -81,6 +81,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let TraitItem::Fn(m) = item else { continue };
         let cap = take_max_result_len(&mut m.attrs)?;
         let method = m.sig.ident.clone();
+        let method_str = method.to_string();
         let docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
         let cfgs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("cfg")).cloned().collect();
         if !m.sig.generics.params.is_empty() {
@@ -121,6 +122,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                         .with_unused_gas_weight(__flow_config.gas_weight)
                         .#method(#(#arg_names),*)
                 })
+                .__label(self.account_id.clone(), #method_str)
                 #cap
             }
         });

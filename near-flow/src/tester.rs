@@ -12,7 +12,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::mock::MockAction;
 use near_sdk::{AccountId, Promise, PromiseOrValue};
 
-use crate::__private::{Continuation, FlowHandle, Outcome, RawResult, StepResult};
+use crate::__private::{Continuation, FlowHandle, FlowMeta, Outcome, RawResult, StepResult};
 use crate::call::Pending;
 use crate::{Reverted, Unreadable};
 
@@ -42,6 +42,51 @@ struct Started {
     handle: Box<dyn Any>,
     flow: &'static str,
     state: RunState,
+    /// The trace line for step 0.
+    line: String,
+}
+
+fn shorten(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    if s.chars().count() > 120 {
+        format!("{}...", s.chars().take(117).collect::<String>())
+    } else {
+        s.into_owned()
+    }
+}
+
+fn describe_calls(calls: &[CallInfo]) -> String {
+    let calls: Vec<String> =
+        calls.iter().map(|c| format!("{} {}({})", c.receiver_id, c.method, shorten(&c.args))).collect();
+    format!("awaiting {}", calls.join(", "))
+}
+
+/// The trace text for how a step ended.
+fn describe_end(meta: &FlowMeta, state: &RunState, exit: u16) -> String {
+    match state {
+        RunState::Pending { calls, .. } | RunState::Finished(RunOutcome::Pending { calls }) => {
+            describe_calls(calls)
+        }
+        RunState::Finished(RunOutcome::Done(v)) => {
+            format!("ok: {}, returned {}", meta.exit(exit), shorten(v))
+        }
+        RunState::Finished(RunOutcome::Failed(m)) => format!("failed: {}: {m}", meta.exit(exit)),
+        RunState::Finished(RunOutcome::Forwarded(c)) => {
+            format!("forwarded: {}, to {} {}({})", meta.exit(exit), c.receiver_id, c.method, shorten(&c.args))
+        }
+    }
+}
+
+fn describe_results(results: &[RawResult]) -> String {
+    let parts: Vec<String> = results
+        .iter()
+        .map(|r| match r {
+            RawResult::Successful(b) => format!("committed {}", shorten(b)),
+            RawResult::Failed => "reverted".to_owned(),
+            RawResult::TooLong(n) => format!("too long ({n} bytes)"),
+        })
+        .collect();
+    parts.join("; ")
 }
 
 thread_local! {
@@ -111,26 +156,33 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
     handle: FlowHandle<C>,
     outcome: Outcome<T>,
 ) -> PromiseOrValue<T> {
-    let (state, ret) = match outcome {
-        Outcome::Done(v) => {
+    let (state, ret, exit) = match outcome {
+        Outcome::Done(v, exit) => {
             let bytes = serde_json::to_vec(&v).expect("serialize result");
-            (RunState::Finished(RunOutcome::Done(bytes)), Some(v))
+            (RunState::Finished(RunOutcome::Done(bytes)), Some(v), exit)
         }
-        Outcome::Fail(m) => (RunState::Finished(RunOutcome::Failed(m)), None),
+        Outcome::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), None, exit),
         Outcome::Await { calls, next } => {
             let calls = capture_all(calls);
             let results = vec![None; calls.len()];
-            (RunState::Pending { calls, next, results }, None)
+            (RunState::Pending { calls, next, results }, None, 0)
         }
-        Outcome::Forward(p) => (RunState::Finished(RunOutcome::Forwarded(capture(p.build()))), None),
+        Outcome::Forward(p, exit) => {
+            (RunState::Finished(RunOutcome::Forwarded(capture(p.build()))), None, exit)
+        }
     };
+    let mut line = format!("started at {}, {}", handle.meta.entry, describe_end(handle.meta, &state, exit));
+    if matches!(state, RunState::Finished(RunOutcome::Failed(_))) {
+        line.push_str(" (step 0: the transaction reverts)");
+    }
     let failed = matches!(state, RunState::Finished(RunOutcome::Failed(_)));
     let message = match &state {
         RunState::Finished(RunOutcome::Failed(m)) => m.clone(),
         _ => String::new(),
     };
-    RECORDING
-        .with(|r| r.borrow_mut().push(Started { handle: Box::new(handle), flow: handle.meta.name, state }));
+    RECORDING.with(|r| {
+        r.borrow_mut().push(Started { handle: Box::new(handle), flow: handle.meta.name, state, line })
+    });
     if failed {
         // `Err` in step 0 reverts the transaction.
         near_sdk::env::panic_str(&message);
@@ -175,6 +227,7 @@ struct Inner<C> {
     runs: Vec<Run<C>>,
     panic_next_step: bool,
     steps_run: usize,
+    trace: Vec<String>,
 }
 
 /// Drives flows of contract `C` off-chain.
@@ -225,6 +278,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 runs: Vec::new(),
                 panic_next_step: false,
                 steps_run: 0,
+                trace: Vec::new(),
             })),
         }
     }
@@ -265,6 +319,8 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 .downcast::<FlowHandle<C>>()
                 .expect("near-flow: a flow of another contract type was started inside the tester");
             inner.runs.push(Run { flow: s.flow, handle, state: s.state });
+            let id = inner.runs.len() - 1;
+            inner.trace.push(format!("{} #{id}: {}", s.flow, s.line));
             runs.push(FlowRun { inner: Rc::clone(&self.inner), id: inner.runs.len() - 1 });
         }
         (out, runs)
@@ -331,6 +387,20 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     }
 
     /// Total number of resume steps run so far.
+    /// The full off-chain trace so far: one line per step of every run, with
+    /// call arguments, results and return values (which the on-chain `trace`
+    /// feature deliberately leaves out).
+    pub fn trace(&self) -> Vec<String> {
+        self.inner.borrow().trace.clone()
+    }
+
+    /// Prints [`FlowTester::trace`] to stderr (shown for failing tests).
+    pub fn print_trace(&self) {
+        for line in self.trace() {
+            eprintln!("{line}");
+        }
+    }
+
     pub fn steps_run(&self) -> usize {
         self.inner.borrow().steps_run
     }
@@ -341,16 +411,16 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     }
 }
 
-fn state_from_result(result: StepResult) -> RunState {
+fn state_from_result(result: StepResult) -> (RunState, u16) {
     match result {
         StepResult::Await { calls, next } => {
             let calls = capture_all(calls);
             let results = vec![None; calls.len()];
-            RunState::Pending { calls, next, results }
+            (RunState::Pending { calls, next, results }, 0)
         }
-        StepResult::Forward(p) => RunState::Finished(RunOutcome::Forwarded(capture(p.build()))),
-        StepResult::Done(v) => RunState::Finished(RunOutcome::Done(v)),
-        StepResult::Fail(m) => RunState::Finished(RunOutcome::Failed(m)),
+        StepResult::Forward(p, exit) => (RunState::Finished(RunOutcome::Forwarded(capture(p.build()))), exit),
+        StepResult::Done(v, exit) => (RunState::Finished(RunOutcome::Done(v)), exit),
+        StepResult::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), exit),
     }
 }
 
@@ -396,6 +466,11 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
     let handle = run.handle;
     let flow = run.flow;
     let step = next.step;
+    let mut line = format!(
+        "{flow} #{id}: step {step} at {}, {}",
+        handle.meta.steps.get(step as usize).copied().unwrap_or(""),
+        describe_results(&results)
+    );
 
     let simulated_panic = std::mem::take(&mut inner.panic_next_step);
     let failure = if simulated_panic {
@@ -407,7 +482,9 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
             catch_unwind(AssertUnwindSafe(|| (handle.resume)(&mut inner.contract, next.clone(), results)));
         match res {
             Ok(result) => {
-                inner.runs[id].state = state_from_result(result);
+                let (state, exit) = state_from_result(result);
+                line.push_str(&format!(" -> {}", describe_end(handle.meta, &state, exit)));
+                inner.runs[id].state = state;
                 None
             }
             Err(p) => {
@@ -418,6 +495,10 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
         }
     };
 
+    if let Some(reason) = &failure {
+        line.push_str(&format!(" -> panicked: {reason}; locks released"));
+    }
+    inner.trace.push(line);
     if let Some(reason) = failure {
         // As the finalizer does on chain: release the flow's locks.
         crate::locks::release_flow(next.flow);

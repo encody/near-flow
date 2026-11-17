@@ -187,6 +187,7 @@ pub struct Prebuilt;
 pub struct Call<R, F = Json, S = Configurable> {
     source: Source,
     max_result_len: Option<usize>,
+    label: Option<(near_sdk::AccountId, &'static str)>,
     _marker: Markers<R, F, S>,
 }
 
@@ -198,8 +199,16 @@ impl<R, F> Call<R, F, Configurable> {
         Call {
             source: Source::Lazy { build: Box::new(build), config: CallConfig::default() },
             max_result_len: None,
+            label: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Used by `#[near_flow::ext]`: the callee and method, for traces.
+    #[doc(hidden)]
+    pub fn __label(mut self, account_id: near_sdk::AccountId, method: &'static str) -> Self {
+        self.label = Some((account_id, method));
+        self
     }
 
     fn config(&mut self) -> &mut CallConfig {
@@ -232,7 +241,7 @@ impl<R, F> Call<R, F, Configurable> {
 
 impl<R, F, S> Call<R, F, S> {
     fn from_promise(p: Promise) -> Self {
-        Call { source: Source::Built(p), max_result_len: None, _marker: PhantomData }
+        Call { source: Source::Built(p), max_result_len: None, label: None, _marker: PhantomData }
     }
 
     /// Caps the result length read for this call (default: the contract's
@@ -247,7 +256,12 @@ impl<R, F, S> Call<R, F, S> {
     /// Skips decoding: resolves to the raw bytes. Only
     /// [`Unreadable::TooLong`] can occur.
     pub fn raw(self) -> Call<Vec<u8>, Raw, S> {
-        Call { source: self.source, max_result_len: self.max_result_len, _marker: PhantomData }
+        Call {
+            source: self.source,
+            max_result_len: self.max_result_len,
+            label: self.label,
+            _marker: PhantomData,
+        }
     }
 
     /// Tail call: `return call.forward()` ends the flow and the caller
@@ -264,7 +278,7 @@ impl<R, F, S> Call<R, F, S> {
     }
 
     fn into_pending_one(self) -> Pending {
-        Pending { source: self.source, max_result_len: self.max_result_len }
+        Pending { source: self.source, max_result_len: self.max_result_len, label: self.label }
     }
 }
 
@@ -321,9 +335,18 @@ pub struct Forwarded<R> {
 pub struct Pending {
     source: Source,
     pub(crate) max_result_len: Option<usize>,
+    label: Option<(near_sdk::AccountId, &'static str)>,
 }
 
 impl Pending {
+    /// `callee method`, for traces.
+    pub(crate) fn label(&self) -> String {
+        match &self.label {
+            Some((account, method)) => format!("{account} {method}"),
+            None => "promise".to_owned(),
+        }
+    }
+
     pub(crate) fn build(self) -> Promise {
         self.source.build()
     }

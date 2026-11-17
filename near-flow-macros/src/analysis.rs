@@ -411,11 +411,45 @@ pub fn cond_bindings(cond: &Expr) -> Vec<Binding> {
 pub struct Rewriter {
     /// The flow's success type, for type-checking `.forward()`.
     pub ok_ty: TokenStream,
+    /// The flow's exit locations (kind, `file:line`), shared by every copy of
+    /// the rewriter. An exit's index in this table travels in `FlowOutcome`
+    /// so traces can name the line a flow ended on.
+    pub exits: Exits,
+}
+
+pub type Exits = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
+
+/// `file:line` of a span, for trace lines.
+pub fn location(span: Span) -> String {
+    format!("{}:{}", span.file(), span.start().line)
 }
 
 impl Rewriter {
-    pub fn exit_return(&self, value: TokenStream, span: Span) -> TokenStream {
-        quote_spanned!(span=> return ::near_flow::__private::returning(#value))
+    pub fn new(ok_ty: TokenStream) -> Self {
+        Rewriter { ok_ty, exits: Exits::default() }
+    }
+
+    fn copy(&self) -> Self {
+        Rewriter { ok_ty: self.ok_ty.clone(), exits: self.exits.clone() }
+    }
+
+    /// Index of an exit in the table (deduplicated, so both lowering passes
+    /// agree).
+    pub fn exit_index(&self, kind: &str, span: Span) -> u16 {
+        let entry = (kind.to_owned(), location(span));
+        let mut exits = self.exits.borrow_mut();
+        let i = exits.iter().position(|e| *e == entry).unwrap_or_else(|| {
+            exits.push(entry);
+            exits.len() - 1
+        });
+        u16::try_from(i).expect("near-flow: too many exits")
+    }
+}
+
+impl Rewriter {
+    pub fn exit_return(&self, value: TokenStream, span: Span, kind: &str) -> TokenStream {
+        let exit = self.exit_index(kind, span);
+        quote_spanned!(span=> return ::near_flow::__private::returning(#value, #exit))
     }
 
     /// `return <expr>` in the step function for the flow's final value.
@@ -424,7 +458,7 @@ impl Rewriter {
             return fwd;
         }
         self.rw_expr(&mut value);
-        self.exit_return(value.to_token_stream(), value.span())
+        self.exit_return(value.to_token_stream(), value.span(), "tail")
     }
 
     fn forward_target(&self, value: &Expr) -> Option<TokenStream> {
@@ -438,9 +472,11 @@ impl Rewriter {
         }
         let ok_ty = &self.ok_ty;
         let span = value.span();
+        let exit = self.exit_index("forward", span);
         Some(quote_spanned! {span=>
             return ::near_flow::__private::forwarding(
-                ::near_flow::__private::forward_pending::<#ok_ty>(#value)
+                ::near_flow::__private::forward_pending::<#ok_ty>(#value),
+                #exit,
             )
         })
     }
@@ -489,18 +525,20 @@ impl VisitMut for Rewriter {
                     }
                     None => quote!(()),
                 };
-                *e = Expr::Verbatim(self.exit_return(value, span));
+                *e = Expr::Verbatim(self.exit_return(value, span, "return"));
             }
             Expr::Try(t) => {
                 self.visit_expr_mut(&mut t.expr);
                 let inner = &t.expr;
                 let span = t.question_token.span;
+                let exit = self.exit_index("?", span);
                 *e = Expr::Verbatim(quote_spanned! {span=>
                     match ::near_flow::__private::FlowTry::branch(#inner) {
                         ::core::ops::ControlFlow::Continue(__flow_v) => __flow_v,
                         ::core::ops::ControlFlow::Break(__flow_r) => {
                             return ::near_flow::__private::returning(
                                 ::near_flow::__private::FlowFromResidual::from_residual(__flow_r),
+                                #exit,
                             )
                         }
                     }
@@ -520,7 +558,7 @@ impl VisitMut for Rewriter {
 
 impl Rewriter {
     fn rw_expr(&self, e: &mut Expr) {
-        let mut r = Rewriter { ok_ty: self.ok_ty.clone() };
+        let mut r = self.copy();
         VisitMut::visit_expr_mut(&mut r, e);
     }
 
@@ -530,7 +568,7 @@ impl Rewriter {
     }
 
     pub fn rewrite_stmt(&self, mut s: Stmt) -> Stmt {
-        let mut r = Rewriter { ok_ty: self.ok_ty.clone() };
+        let mut r = self.copy();
         VisitMut::visit_stmt_mut(&mut r, &mut s);
         s
     }

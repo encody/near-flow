@@ -102,8 +102,7 @@ mod exports {
     #[no_mangle]
     pub extern "C" fn __flow_reject() {
         require_private("__flow_reject");
-        let input = env::input().unwrap_or_default();
-        env::panic_str(&String::from_utf8_lossy(&input));
+        crate::__private::reject_now();
     }
 
     /// The single, contract-wide `__flow_wrap` method: follows a forwarded

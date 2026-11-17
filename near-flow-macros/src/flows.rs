@@ -197,7 +197,7 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
     let finalize_method = format_ident!("__flow_{}_finalize", name);
 
     let meta_path = quote!(Self::#meta_const);
-    let rw = Rewriter { ok_ty: ok_ty.to_token_stream() };
+    let rw = Rewriter::new(ok_ty.to_token_stream());
     let lowered = lower(&params, &f.block, &rw, &meta_path, cap)?;
     let needed = ENTRY_TGAS + lowered.awaits as u64 * (RESUME_TGAS + FINALIZE_TGAS);
     if needed > MAX_PREPAID_TGAS {
@@ -212,6 +212,11 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
     }
 
     let name_str = name.to_string();
+    let entry_location = crate::analysis::location(f.sig.ident.span());
+    let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
+    let exits = rw.exits.borrow().clone();
+    let exit_kinds = exits.iter().map(|(k, _)| k.clone());
+    let exit_locations = exits.iter().map(|(_, l)| l.clone());
     let schemas = lowered.layouts.iter().map(|l| {
         let h = fnv64(&format!("near-flow/{name_str}/{l}"));
         quote!([#(#h),*])
@@ -253,6 +258,9 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
             resume_method: #resume_str,
             finalize_method: #finalize_str,
             schemas: &[#(#schemas),*],
+            entry: #entry_location,
+            steps: &[#(#step_locations),*],
+            exits: &[#((#exit_kinds, #exit_locations)),*],
         };
 
         #cfgs
@@ -263,7 +271,7 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Exit<#ret> {
-            ::near_flow::__private::begin_step(__flow_cont.flow);
+            ::near_flow::__private::begin_step(&__flow_cont);
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #join_consts
             let mut __flow_cont = __flow_cont;
@@ -321,7 +329,11 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
         #vis fn #name(&mut self, #(#entry_params),*) -> ::near_flow::__private::near_sdk::PromiseOrValue<#ok_ty> {
             let __flow_outcome = self.#drive_fn(
                 ::core::option::Option::Some((#(#param_idents,)*)),
-                ::near_flow::__private::Continuation::default(),
+                ::near_flow::__private::Continuation {
+                    // Logged before any user code runs (with the `trace` feature).
+                    trace: ::near_flow::__private::trace_start(&Self::#meta_const),
+                    ..::core::default::Default::default()
+                },
                 ::std::vec::Vec::new(),
             );
             ::near_flow::__private::entry(Self::#handle_fn(), __flow_outcome)
@@ -337,6 +349,7 @@ fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplIte
             #[serializer(borsh)] cont: ::near_flow::__private::Continuation,
         ) {
             let results = ::near_flow::__private::read_results(&cont.caps);
+            ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
             let result = self.#resume_core(cont, results);
             ::near_flow::__private::finish_resume(&Self::#meta_const, result)
         }

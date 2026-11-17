@@ -10,6 +10,10 @@ rust-version.workspace = true
 [features]
 # `FlowTester`, for off-chain tests. Enable it in `[dev-dependencies]`.
 tester = ["near-sdk/unit-testing"]
+# Debug tracing: one log line per generated receipt. Off by default; enable
+# it only from a contract crate (`trace = ["near-flow/trace"]`), never from a
+# library.
+trace = []
 
 [dependencies]
 near-flow-macros.workspace = true

@@ -14,22 +14,33 @@ use near_workspaces::{Account, Contract, Worker};
 use serde_json::{json, Value};
 
 /// Builds the contracts for the NEAR VM once per test binary.
+///
+/// The probe is built with near-flow's `trace` feature (as a testnet
+/// deployment would be), in its own cargo invocation: Cargo unifies features
+/// across one build, so building it together with the exchange would turn
+/// tracing on for the exchange too.
 fn wasm(package: &str) -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     let dir = BUILT.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let target = root.join("target/sandbox-wasm");
-        let status = Command::new(env!("CARGO"))
-            .current_dir(&root)
-            .env("RUSTFLAGS", "--cfg near -C link-arg=-s -C target-cpu=mvp")
-            .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
-            .args(["-p", "near-flow-example-exchange", "-p", "near-flow-example-mock-ft"])
-            .args(["-p", "near-flow-example-probe"])
-            .arg("--target-dir")
-            .arg(&target)
-            .status()
-            .expect("cargo build");
-        assert!(status.success(), "building the contracts failed");
+        let build = |packages: &[&str], features: Option<&str>| {
+            let mut cmd = Command::new(env!("CARGO"));
+            cmd.current_dir(&root)
+                .env("RUSTFLAGS", "--cfg near -C link-arg=-s -C target-cpu=mvp")
+                .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+                .arg("--target-dir")
+                .arg(&target);
+            for p in packages {
+                cmd.args(["-p", p]);
+            }
+            if let Some(f) = features {
+                cmd.args(["--features", f]);
+            }
+            assert!(cmd.status().expect("cargo build").success(), "building {packages:?} failed");
+        };
+        build(&["near-flow-example-exchange", "near-flow-example-mock-ft"], None);
+        build(&["near-flow-example-probe"], Some("near-flow-example-probe/trace"));
         target.join("wasm32-unknown-unknown/release")
     });
     std::fs::read(dir.join(format!("{}.wasm", package.replace('-', "_")))).expect("wasm")
@@ -267,5 +278,97 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     assert!(failure_text(&res).contains("forwarded call reverted"), "{}", failure_text(&res));
     let s: (String, String, u64) = probe.view("state").await?.json()?;
     assert_eq!(s.2, 2);
+    Ok(())
+}
+
+fn logs(res: &ExecutionFinalResult) -> Vec<String> {
+    res.logs().into_iter().map(str::to_owned).filter(|l| l.starts_with("near-flow: ")).collect()
+}
+
+#[tokio::test]
+async fn debug_tracing_on_chain() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    ft.call("mint")
+        .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
+        .transact()
+        .await?
+        .into_result()?;
+    let user = worker.dev_create_account().await?;
+    let run = |end: &'static str| {
+        user.call(probe.id(), "reserve_and_check")
+            .args_json(json!({ "token": ft.id(), "amount": "1", "end": end }))
+            .max_gas()
+            .transact()
+    };
+
+    // `Ok`: entry, resume, outermost finalizer, each with a source location.
+    let res = run("ok").await?;
+    assert!(res.is_success(), "{res:#?}");
+    let lines = logs(&res);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
+    assert!(lines.iter().all(|l| l.contains(&id)), "every line carries the flow id: {lines:#?}");
+    assert!(
+        lines[0].contains("reserve_and_check") && lines[0].contains("started at examples/probe/src/lib.rs:"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].ends_with("Tgas"), "{}", lines[0]);
+    assert!(lines[1].contains("step 1 at examples/probe/src/lib.rs:"), "{}", lines[1]);
+    assert!(lines[1].contains(&format!("{} ft_balance_of committed", ft.id())), "{}", lines[1]);
+    assert!(lines[2].contains("ok: tail at examples/probe/src/lib.rs:"), "{}", lines[2]);
+
+    // `Err` in a later step: the outermost finalizer names the exit, then
+    // `__flow_reject` logs the failure.
+    let lines = logs(&run("err").await?);
+    assert!(lines.iter().any(|l| l.contains("failed: tail at examples/probe/src/lib.rs:")), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("rejecting: probe: asked to fail")), "{lines:#?}");
+
+    // A panic: the outermost finalizer reports it.
+    let lines = logs(&run("panic").await?);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("failed: flow `reserve_and_check` failed: step 1 panicked, locks released")),
+        "{lines:#?}"
+    );
+
+    // A nested finalizer that only passes the outcome up logs nothing:
+    // three awaits, so entry + 3 resumes + the outermost finalizer.
+    let res = user
+        .call(probe.id(), "three_reads")
+        .args_json(json!({ "token": ft.id() }))
+        .max_gas()
+        .transact()
+        .await?;
+    assert_eq!(logs(&res).len(), 5, "{:#?}", logs(&res));
+
+    // `.forward()` after an `.await`: `__flow_wrap` logs the forwarded call.
+    let res = user
+        .call(probe.id(), "read_then_forward")
+        .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
+        .max_gas()
+        .transact()
+        .await?;
+    let lines = logs(&res);
+    assert!(lines.iter().any(|l| l.ends_with("forwarded call committed")), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("ok: forward at examples/probe/src/lib.rs:")), "{lines:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
+    let env = setup().await?;
+    let res = env.call("withdraw", json!({ "token": env.ft.id(), "amount": "1" })).await?;
+    assert!(res.is_success(), "{res:#?}");
+    assert!(logs(&res).is_empty(), "{:#?}", logs(&res));
+    // And the strings are compiled out of the exchange's wasm.
+    let exchange_wasm = wasm("near-flow-example-exchange");
+    assert!(!exchange_wasm.windows(b"started at".len()).any(|w| w == b"started at"));
+    assert!(wasm("near-flow-example-probe").windows(b"started at".len()).any(|w| w == b"started at"));
     Ok(())
 }

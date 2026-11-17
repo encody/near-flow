@@ -85,9 +85,23 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `__flow_reject`.
 - **Locks.** `self.locks.acquire(&k)?` records the current flow as the holder. Locks are
   released when the flow ends (`Ok`, `Err` or a panic); `release(&k)` frees one early.
+- **Debug tracing.** With near-flow's `trace` feature, every generated receipt writes one
+  log line, before any user code runs, naming the source location (entry, the `.await` a
+  step resumed from, the exit a flow ended on), the callee and whether it committed, and
+  the prepaid gas. Every line carries the flow's id, so an explorer search finds all of
+  its receipts. Values are never logged. Enable it only from the contract crate:
+
+  ```toml
+  [features]
+  trace = ["near-flow/trace"]
+  ```
+
+  Without the feature the tracing code and strings are compiled out. Features unify
+  across one `cargo build`, so build a traced contract on its own.
 - **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
   off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
-  calls are read back from near-sdk's mocked receipts.
+  calls are read back from near-sdk's mocked receipts. `t.trace()` / `t.print_trace()`
+  give a full off-chain trace, with call arguments, results and return values.
 
 ## Rules and limitations (v0.1)
 
@@ -114,9 +128,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   types, but not inferred types.
 - `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but
   not raw storage writes made through near-sdk collections.
-- `Continuation` carries a `flow` id and per-call result caps in addition to the ADR's
-  fields. The flow id is allocated from a storage counter the first time a flow acquires a
-  lock (0 otherwise).
+- `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id
+  and call labels, in addition to the ADR's fields. The flow id is allocated from a storage
+  counter the first time a flow acquires a lock (0 otherwise). The trace id is the entry
+  receipt's random seed.
 
 ## Building and testing
 
