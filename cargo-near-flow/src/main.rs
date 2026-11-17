@@ -5,59 +5,43 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use clap::{Parser, Subcommand};
 use near_flow_profile::{Lockfile, Observation, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV};
 use serde::Deserialize;
 
-const USAGE: &str = "\
-Usage: cargo near-flow profile [--check] [--margin <percent>] [<cargo test arguments>...]
-
-Runs `cargo test` with gas profiling on, then writes the worst gas observed for
-each flow step, plus a margin (default 20%), to flow-gas.lock beside each
-profiled contract crate's Cargo.toml.
-
-  --check             Don't write: fail if any observation exceeds its locked
-                      bound or has none (for CI)
-  --margin <percent>  Margin added to the worst observation
-
-Sandbox tests must build their contracts with `--features near-flow/profile`
-when `near_flow_profile::profiling()` is true, and pass each transaction result
-to `near_flow_profile::record`.";
-
-struct Args {
-    check: bool,
-    margin: u64,
-    test_args: Vec<String>,
+#[derive(Parser)]
+#[command(name = "cargo", bin_name = "cargo")]
+enum Cargo {
+    #[command(subcommand)]
+    NearFlow(NearFlow),
 }
 
-/// `None` for `--help`.
-fn parse_args() -> Result<Option<Args>, String> {
-    let mut args = std::env::args().skip(1).peekable();
-    // Invoked by cargo as `cargo-near-flow near-flow profile ..`.
-    if args.peek().map(String::as_str) == Some("near-flow") {
-        args.next();
-    }
-    match args.next().as_deref() {
-        Some("profile") => {}
-        Some("-h" | "--help") => return Ok(None),
-        None => return Err(USAGE.to_owned()),
-        Some(other) => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
-    }
-    let mut parsed = Args { check: false, margin: DEFAULT_MARGIN_PERCENT, test_args: Vec::new() };
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--check" => parsed.check = true,
-            "--margin" => {
-                let value = args.next().ok_or("`--margin` needs a value")?;
-                parsed.margin = value.parse().map_err(|_| format!("invalid margin `{value}`"))?;
-            }
-            "-h" | "--help" => return Ok(None),
-            _ => {
-                parsed.test_args.push(arg);
-                parsed.test_args.extend(args.by_ref());
-            }
-        }
-    }
-    Ok(Some(parsed))
+/// Gas profiling for near-flow contracts.
+#[derive(Subcommand)]
+#[command(version)]
+enum NearFlow {
+    /// Runs `cargo test` with gas profiling on, then writes the worst gas
+    /// observed for each flow step, plus a margin, to flow-gas.lock beside each
+    /// profiled contract crate's Cargo.toml.
+    ///
+    /// Sandbox tests must build their contracts with
+    /// `--features near-flow/profile` when `near_flow_profile::profiling()` is
+    /// true, and pass each transaction result to `near_flow_profile::record`.
+    Profile(Args),
+}
+
+#[derive(clap::Args)]
+struct Args {
+    /// Don't write: fail if any observation exceeds its locked bound or has
+    /// none (for CI).
+    #[arg(long)]
+    check: bool,
+    /// Percentage added to the worst observation.
+    #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_MARGIN_PERCENT)]
+    margin: u64,
+    /// Arguments for `cargo test`, after `--`.
+    #[arg(last = true, value_name = "CARGO_TEST_ARGS")]
+    test_args: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -166,14 +150,8 @@ fn run(args: Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let result = parse_args().and_then(|args| match args {
-        Some(args) => run(args),
-        None => {
-            println!("{USAGE}");
-            Ok(())
-        }
-    });
-    match result {
+    let Cargo::NearFlow(NearFlow::Profile(args)) = Cargo::parse();
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("cargo near-flow: {message}");

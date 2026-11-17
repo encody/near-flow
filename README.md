@@ -108,10 +108,11 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   contract's `Cargo.toml`, and from the defaults in `near_flow::config` for steps it doesn't
   cover. With a lockfile present, a flow with uncovered steps gets a compile warning.
 
-  `cargo near-flow profile [--check] [--margin <percent>] [<cargo test arguments>]` runs
+  `cargo near-flow profile [--check] [--margin <percent>] [-- <cargo test arguments>]` runs
   `cargo test` with profiling on and writes each profiled crate's lockfile: the worst gas
   observed per receipt, plus a margin (20% by default). `--check` writes nothing and fails
-  if a measurement exceeds its bound, for CI. The sandbox tests must cooperate: build the
+  if a measurement exceeds its bound, for CI. In this repository:
+  `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox tests must cooperate: build the
   contracts with `--features near-flow/profile` when `near_flow_profile::profiling()` is
   true, and pass every transaction result to `near_flow_profile::record` (see
   `examples/sandbox-tests`). The `profile` feature implies `trace`, so the bounds hold for
