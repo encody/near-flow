@@ -1,0 +1,27 @@
+[package]
+name = "near-flow"
+description = "async/await cross-contract calls for NEAR, on top of near-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# `FlowTester`, for off-chain tests. Enable it in `[dev-dependencies]`.
+tester = ["near-sdk/unit-testing"]
+# Debug tracing: one log line per generated receipt. Off by default; enable
+# it only from a contract crate (`trace = ["near-flow/trace"]`), never from a
+# library.
+trace = []
+
+[dependencies]
+near-flow-macros.workspace = true
+near-sdk.workspace = true
+borsh = { version = "1.5", features = ["derive", "unstable__schema"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["unit-testing"] }
+near-flow = { path = ".", features = ["tester"] }

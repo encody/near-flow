@@ -1,0 +1,19 @@
+[package]
+name = "near-flow-example-probe"
+description = "Probe contract for near-flow failure semantics in sandbox tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Debug tracing, as the ADR recommends exposing it: the contract crate (and
+# only the contract crate) forwards a `trace` feature to near-flow.
+trace = ["near-flow/trace"]
+
+[dependencies]
+near-sdk = { workspace = true, features = ["wee_alloc"] }
+near-flow.workspace = true

@@ -1,0 +1,470 @@
+//! `#[near_flow::flows]`: code generation for one impl block.
+
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote, quote_spanned, ToTokens};
+use syn::spanned::Spanned;
+use syn::{FnArg, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
+
+use crate::analysis::{check_forbidden, Rewriter};
+use crate::lower::{lower, Param};
+
+/// `#[flows]` or `#[flows(max_result_len = N)]`.
+fn parse_args(attr: TokenStream) -> syn::Result<TokenStream> {
+    if attr.is_empty() {
+        return Ok(quote!(::core::option::Option::None));
+    }
+    let nv: syn::MetaNameValue = syn::parse2(attr)?;
+    if !nv.path.is_ident("max_result_len") {
+        return Err(syn::Error::new(nv.path.span(), "near-flow: expected `max_result_len = <bytes>`"));
+    }
+    let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+    let n: usize = lit.base10_parse()?;
+    Ok(quote!(::core::option::Option::Some(#n)))
+}
+
+// Mirrors near-flow's `config`: entry step, then per `.await` a resume
+// reservation plus a finalizer that stays pending until the flow ends.
+const ENTRY_TGAS: u64 = 10;
+const RESUME_TGAS: u64 = 10;
+const FINALIZE_TGAS: u64 = 8;
+const MAX_PREPAID_TGAS: u64 = 300;
+
+pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let cap = parse_args(attr)?;
+    let mut item: ItemImpl = syn::parse2(item)?;
+    if item.trait_.is_some() {
+        return Err(syn::Error::new(
+            item.span(),
+            "near-flow: `#[flows]` goes on an inherent `impl` block, above `#[near]`",
+        ));
+    }
+    let has_near = item
+        .attrs
+        .iter()
+        .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "near" || s.ident == "near_bindgen"));
+    if !has_near {
+        return Err(syn::Error::new(
+            item.span(),
+            "near-flow: `#[near_flow::flows]` must be placed directly above `#[near]` on the impl block",
+        ));
+    }
+
+    let mut helpers = TokenStream::new();
+    let mut new_items = Vec::new();
+    let mut errors = Vec::new();
+    for it in std::mem::take(&mut item.items) {
+        match it {
+            ImplItem::Fn(f) if f.sig.asyncness.is_some() => match expand_flow(f, &cap) {
+                Ok((public, helper)) => {
+                    new_items.extend(public);
+                    helpers.extend(helper);
+                }
+                Err(e) => errors.push(e),
+            },
+            other => new_items.push(other),
+        }
+    }
+    crate::analysis::combine(errors)?;
+    item.items = new_items;
+
+    let (impl_generics, _, where_clause) = item.generics.split_for_impl();
+    let self_ty = &item.self_ty;
+    Ok(quote! {
+        #item
+
+        #[doc(hidden)]
+        #[allow(clippy::all, clippy::pedantic, non_snake_case)]
+        impl #impl_generics #self_ty #where_clause {
+            #helpers
+        }
+    })
+}
+
+struct FlowSig {
+    params: Vec<Param>,
+    /// Parameters as written for the entry method (minus `mut`).
+    entry_params: Vec<TokenStream>,
+    ret: Type,
+    ok_ty: Type,
+    err_ty: Option<Type>,
+}
+
+fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
+    let sig = &f.sig;
+    if !matches!(f.vis, syn::Visibility::Public(_)) {
+        return Err(syn::Error::new(sig.ident.span(), "near-flow: a flow must be `pub`"));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new(sig.generics.span(), "near-flow: flows cannot be generic"));
+    }
+    let mut params = Vec::new();
+    let mut entry_params = Vec::new();
+    let mut inputs = sig.inputs.iter();
+    match inputs.next() {
+        Some(FnArg::Receiver(r)) if r.reference.is_some() && r.mutability.is_some() => {}
+        _ => {
+            return Err(syn::Error::new(
+                sig.inputs.span(),
+                "near-flow: a flow takes `&mut self` (it changes state at every step)",
+            ))
+        }
+    }
+    for arg in inputs {
+        let FnArg::Typed(pt) = arg else { unreachable!() };
+        let Pat::Ident(pi) = &*pt.pat else {
+            return Err(syn::Error::new(
+                pt.pat.span(),
+                "near-flow: flow parameters must be plain identifiers",
+            ));
+        };
+        if pi.by_ref.is_some() || pi.subpat.is_some() {
+            return Err(syn::Error::new(
+                pt.pat.span(),
+                "near-flow: flow parameters must be plain identifiers",
+            ));
+        }
+        if matches!(&*pt.ty, Type::Reference(_)) {
+            return Err(syn::Error::new(pt.ty.span(), "near-flow: flow parameters must be owned"));
+        }
+        params.push(Param {
+            ident: pi.ident.clone(),
+            mutable: pi.mutability.is_some(),
+            ty: (*pt.ty).clone(),
+        });
+        let attrs = &pt.attrs;
+        let ident = &pi.ident;
+        let ty = &pt.ty;
+        entry_params.push(quote!(#(#attrs)* #ident: #ty));
+    }
+    let ret: Type = match &sig.output {
+        ReturnType::Default => syn::parse_quote!(()),
+        ReturnType::Type(_, t) => (**t).clone(),
+    };
+    let (ok_ty, err_ty) = match result_parts(&ret) {
+        Some((ok, err)) => (ok, Some(err)),
+        None => (ret.clone(), None),
+    };
+    Ok(FlowSig { params, entry_params, ret, ok_ty, err_ty })
+}
+
+/// `Result<T, E>` (by last path segment) → `(T, E)`.
+fn result_parts(ty: &Type) -> Option<(Type, Type)> {
+    let Type::Path(p) = ty else { return None };
+    let last = p.path.segments.last()?;
+    if last.ident != "Result" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return None };
+    let mut types = args.args.iter().filter_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t.clone()),
+        _ => None,
+    });
+    let ok = types.next()?;
+    let err = types.next()?;
+    Some((ok, err))
+}
+
+fn fnv64(s: &str) -> [u8; 8] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h.to_le_bytes()
+}
+
+fn expand_flow(mut f: ImplItemFn, cap: &TokenStream) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
+    let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
+    for a in &f.attrs {
+        if a.path().is_ident("flow") {
+            return Err(syn::Error::new(
+                a.span(),
+                "near-flow: `#[flow(..)]` options (`max_iterations`, `stored`, `legacy`) are not \
+                 available in v0.1",
+            ));
+        }
+        if a.path().is_ident("result_serializer") {
+            return Err(syn::Error::new(
+                a.span(),
+                "near-flow: a flow's result is always JSON; `#[result_serializer]` is not supported",
+            ));
+        }
+    }
+    check_forbidden(&f.block)?;
+
+    let name = f.sig.ident.clone();
+    let upper = name.to_string().to_uppercase();
+    let meta_const = format_ident!("__FLOW_{}_META", upper);
+    let step_fn = format_ident!("__flow_{}_step", name);
+    let drive_fn = format_ident!("__flow_{}_drive", name);
+    let resume_core = format_ident!("__flow_{}_resume_core", name);
+    let handle_fn = format_ident!("__flow_{}_handle", name);
+    let resume_method = format_ident!("__flow_{}_resume", name);
+    let finalize_method = format_ident!("__flow_{}_finalize", name);
+
+    let meta_path = quote!(Self::#meta_const);
+    let rw = Rewriter::new(ok_ty.to_token_stream());
+    let lowered = lower(&params, &f.block, &rw, &meta_path, cap)?;
+    let needed = ENTRY_TGAS + lowered.awaits as u64 * (RESUME_TGAS + FINALIZE_TGAS);
+    if needed > MAX_PREPAID_TGAS {
+        return Err(syn::Error::new(
+            f.sig.ident.span(),
+            format!(
+                "near-flow: this flow's reserved gas ({needed} Tgas for {} `.await`s, counted conservatively) \
+                 exceeds the 300 Tgas cap; split it into smaller flows",
+                lowered.awaits
+            ),
+        ));
+    }
+
+    let name_str = name.to_string();
+    let entry_location = crate::analysis::location(f.sig.ident.span());
+    let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
+    let exits = rw.exits.borrow().clone();
+    let exit_kinds = exits.iter().map(|(k, _)| k.clone());
+    let exit_locations = exits.iter().map(|(_, l)| l.clone());
+    let schemas = lowered.layouts.iter().map(|l| {
+        let h = fnv64(&format!("near-flow/{name_str}/{l}"));
+        quote!([#(#h),*])
+    });
+    let resume_str = resume_method.to_string();
+    let finalize_str = finalize_method.to_string();
+
+    let param_tys: Vec<&Type> = params.iter().map(|p| &p.ty).collect();
+    let param_idents: Vec<_> = params.iter().map(|p| &p.ident).collect();
+    let witnesses = &lowered.witnesses;
+    let join_consts = &lowered.join_consts;
+    let arms = lowered.segments.iter().enumerate().map(|(n, s)| {
+        let n = n as u16;
+        let body = &s.body;
+        quote!(#n => { #body })
+    });
+    let convert = match &err_ty {
+        Some(_) => quote! {
+            |__flow_r| match __flow_r {
+                ::core::result::Result::Ok(v) => ::core::result::Result::Ok(v),
+                ::core::result::Result::Err(e) => {
+                    #[allow(unused_imports)]
+                    use ::near_flow::__private::{ViaDebug as _, ViaDisplay as _};
+                    ::core::result::Result::Err((&&::near_flow::__private::ErrorMessage(&e)).flow_message())
+                }
+            }
+        },
+        None => quote!(|__flow_r| ::core::result::Result::Ok(__flow_r)),
+    };
+
+    let return_check = match &err_ty {
+        Some(_) => TokenStream::new(),
+        None => {
+            let check_fn = format_ident!("__flow_{}_return_check", name);
+            quote_spanned! {ret.span()=>
+                #[allow(dead_code)]
+                fn #check_fn() {
+                    #[allow(unused_imports)]
+                    use ::near_flow::__private::ProbeInfallible as _;
+                    let _: ::near_flow::__private::InfallibleReturn =
+                        ::near_flow::__private::ReturnProbe::<#ret>(::core::marker::PhantomData).kind();
+                }
+            }
+        }
+    };
+
+    let span = f.sig.ident.span();
+    // `#[cfg(..)]` on a flow applies to everything generated for it.
+    let cfgs: Vec<&syn::Attribute> = f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+    let cfgs = quote!(#(#cfgs)*);
+    let helper = quote_spanned! {span=>
+        #cfgs
+        const #meta_const: ::near_flow::__private::FlowMeta = ::near_flow::__private::FlowMeta {
+            name: #name_str,
+            resume_method: #resume_str,
+            finalize_method: #finalize_str,
+            schemas: &[#(#schemas),*],
+            entry: #entry_location,
+            steps: &[#(#step_locations),*],
+            exits: &[#((#exit_kinds, #exit_locations)),*],
+        };
+
+        #cfgs
+        #return_check
+
+        #cfgs
+        #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, clippy::all)]
+        fn #step_fn(
+            &mut self,
+            mut __flow_params: ::core::option::Option<(#(#param_tys,)*)>,
+            __flow_cont: ::near_flow::__private::Continuation,
+            __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
+        ) -> ::near_flow::__private::Exit<#ret> {
+            ::near_flow::__private::begin_step(&__flow_cont);
+            #(let #witnesses = ::near_flow::__private::Witness::new();)*
+            #join_consts
+            let mut __flow_cont = __flow_cont;
+            let mut __flow_results = __flow_results.into_iter();
+            '__flow_loop: loop {
+                let ::near_flow::__private::Continuation {
+                    step: __flow_step, schema: __flow_schema, vars: __flow_vars, ..
+                } = ::core::mem::take(&mut __flow_cont);
+                let mut __flow_vars = __flow_vars.into_iter();
+                match __flow_step {
+                    #(#arms)*
+                    _ => ::near_flow::__private::near_sdk::env::panic_str("near-flow: unknown step"),
+                }
+            }
+        }
+
+        #cfgs
+        fn #drive_fn(
+            &mut self,
+            __flow_params: ::core::option::Option<(#(#param_tys,)*)>,
+            __flow_cont: ::near_flow::__private::Continuation,
+            __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
+        ) -> ::near_flow::__private::Outcome<#ok_ty> {
+            let __flow_outer = ::near_flow::__private::outer_flow();
+            let __flow_outcome =
+                self.#step_fn(__flow_params, __flow_cont, __flow_results).into_outcome(#convert);
+            // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
+            ::near_flow::__private::end_step(&__flow_outcome, __flow_outer);
+            __flow_outcome
+        }
+
+        #cfgs
+        fn #resume_core(
+            &mut self,
+            __flow_cont: ::near_flow::__private::Continuation,
+            __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
+        ) -> ::near_flow::__private::StepResult {
+            self.#drive_fn(::core::option::Option::None, __flow_cont, __flow_results).into_step_result()
+        }
+
+        #cfgs
+        fn #handle_fn() -> ::near_flow::__private::FlowHandle<Self> {
+            ::near_flow::__private::FlowHandle {
+                meta: &Self::#meta_const,
+                resume: Self::#resume_core,
+            }
+        }
+    };
+
+    // The public entry method keeps the flow's attributes (docs, `#[payable]`).
+    f.attrs.retain(|a| !a.path().is_ident("flow"));
+    let attrs = &f.attrs;
+    let vis = &f.vis;
+    let entry: ImplItem = syn::parse_quote_spanned! {span=>
+        #(#attrs)*
+        #vis fn #name(&mut self, #(#entry_params),*) -> ::near_flow::__private::near_sdk::PromiseOrValue<#ok_ty> {
+            let __flow_outcome = self.#drive_fn(
+                ::core::option::Option::Some((#(#param_idents,)*)),
+                ::near_flow::__private::Continuation {
+                    // Logged before any user code runs (with the `trace` feature).
+                    trace: ::near_flow::__private::trace_start(&Self::#meta_const),
+                    ..::core::default::Default::default()
+                },
+                ::std::vec::Vec::new(),
+            );
+            ::near_flow::__private::entry(Self::#handle_fn(), __flow_outcome)
+        }
+    };
+    let resume_doc = format!(" Resumes flow `{name}` after an awaited call. Generated by near-flow.");
+    let resume: ImplItem = syn::parse_quote_spanned! {span=>
+        #cfgs
+        #[doc = #resume_doc]
+        #[private]
+        pub fn #resume_method(
+            &mut self,
+            #[serializer(borsh)] cont: ::near_flow::__private::Continuation,
+        ) {
+            let results = ::near_flow::__private::read_results(&cont.caps);
+            ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
+            let result = self.#resume_core(cont, results);
+            ::near_flow::__private::finish_resume(&Self::#meta_const, result)
+        }
+    };
+    let finalize_doc = format!(
+        " Follows one resume step of flow `{name}`: catches a panic and passes the outcome up. Generated by near-flow."
+    );
+    let finalize: ImplItem = syn::parse_quote_spanned! {span=>
+        #cfgs
+        #[doc = #finalize_doc]
+        #[private]
+        pub fn #finalize_method(#[serializer(borsh)] args: ::near_flow::__private::FinalizeArgs) {
+            ::near_flow::__private::finalize(&Self::#meta_const, args)
+        }
+    };
+    Ok((vec![entry, resume, finalize], helper))
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::quote;
+
+    fn expand_err(body: proc_macro2::TokenStream) -> String {
+        let item = quote! {
+            #[near]
+            impl C {
+                pub async fn f(&mut self, a: u64) -> Result<u64, String> { #body }
+            }
+        };
+        match super::expand(proc_macro2::TokenStream::new(), item) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn accepts_supported_positions() {
+        for body in [
+            quote! { let Ok(()) = X::at(&t).go().await else { return Err("x".into()); }; Ok(a) },
+            quote! { match X::at(&t).get().await { Ok(Ok(v)) => Ok(v), _ => Err("x".into()) } },
+            quote! { let v = X::at(&t).get().await.map_err(|_| "r".to_string())?.unwrap_or(0); Ok(v) },
+            quote! { let v = add(a, X::at(&t).get().await); Ok(v) },
+            quote! { let v = if a > 1 { X::at(&t).get().await.ok() } else { None }; Ok(a) },
+        ] {
+            assert_eq!(expand_err(body.clone()), "", "{body}");
+        }
+    }
+
+    #[test]
+    fn rejects_work_before_the_await_in_its_statement() {
+        let err = expand_err(quote! { let v = foo(a(), X::at(&t).get().await); Ok(v) });
+        assert!(err.contains("only the call builder may be evaluated before an `.await`"), "{err}");
+        let err = expand_err(quote! { let v = self.x + X::at(&t).get().await; Ok(v) });
+        assert!(err.contains("only the call builder"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unsupported_positions() {
+        let err = expand_err(quote! { loop { X::at(&t).go().await; } });
+        assert!(err.contains("loops containing `.await`"), "{err}");
+        let err = expand_err(quote! { let f = || X::at(&t).go().await; Ok(a) });
+        assert!(err.contains("inside a closure"), "{err}");
+        let err = expand_err(quote! { if a > 1 && X::at(&t).ok().await { } Ok(a) });
+        assert!(err.contains("right of `&&`"), "{err}");
+        let err = expand_err(
+            quote! { let Some(x) = o else { X::at(&t).go().await; return Err("e".into()); }; Ok(a) },
+        );
+        assert!(err.contains("not in a supported position"), "{err}");
+    }
+
+    #[test]
+    fn rejects_result_serializer() {
+        let item = quote! {
+            #[near]
+            impl C {
+                #[result_serializer(borsh)]
+                pub async fn f(&mut self) -> u64 { 1 }
+            }
+        };
+        let err = super::expand(proc_macro2::TokenStream::new(), item).unwrap_err().to_string();
+        assert!(err.contains("`#[result_serializer]` is not supported"), "{err}");
+    }
+
+    #[test]
+    fn requires_near_and_owned_params() {
+        let item = quote! { impl C { pub async fn f(&mut self) {} } };
+        assert!(super::expand(proc_macro2::TokenStream::new(), item).is_err());
+        let item = quote! { #[near] impl C { pub async fn f(&mut self, a: &u64) {} } };
+        let err = super::expand(proc_macro2::TokenStream::new(), item).unwrap_err().to_string();
+        assert!(err.contains("owned"), "{err}");
+    }
+}

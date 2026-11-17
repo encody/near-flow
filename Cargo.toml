@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "near-flow",
+    "near-flow-macros",
+    "examples/exchange",
+    "examples/mock-ft",
+    "examples/probe",
+    "examples/sandbox-tests",
+]
+# The sandbox tests download a NEAR sandbox node; run them explicitly with
+# `cargo test -p near-flow-sandbox-tests` (see README).
+default-members = [
+    "near-flow",
+    "near-flow-macros",
+    "examples/exchange",
+    "examples/mock-ft",
+    "examples/probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/encody/near-flow"
+rust-version = "1.80"
+
+[workspace.dependencies]
+near-sdk = { version = "5.30", default-features = false }
+near-flow = { path = "near-flow", version = "0.1.0" }
+near-flow-macros = { path = "near-flow-macros", version = "0.1.0" }
+
+[profile.release]
+codegen-units = 1
+opt-level = "z"
+lto = true
+debug = false
+panic = "abort"
+overflow-checks = true

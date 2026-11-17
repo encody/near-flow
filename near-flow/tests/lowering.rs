@@ -1,0 +1,612 @@
+//! Flow bodies of various shapes, driven off-chain with `FlowTester`.
+
+use near_flow::prelude::*;
+use near_flow::Unreadable;
+use near_flow::{FlowTester, RunOutcome};
+use near_sdk::serde_json::json;
+use near_sdk::test_utils::VMContextBuilder;
+use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
+
+#[near_flow::ext(ext_svc)]
+pub trait Svc {
+    fn get(&self, key: String) -> u64;
+    fn put(&mut self, key: String, value: u64);
+    fn name(&self) -> String;
+}
+
+#[near(contract_state)]
+#[derive(PanicOnDefault)]
+pub struct Lab {
+    log: Vec<String>,
+    held: u64,
+    refunded: u64,
+    locks: Locks<String>,
+}
+
+fn val(r: CallResult<u64>) -> u64 {
+    r.ok().and_then(|r| r.ok()).unwrap_or(0)
+}
+
+fn add(a: u64, r: CallResult<u64>) -> u64 {
+    a + val(r)
+}
+
+#[near_flow::flows(max_result_len = 64)]
+#[near]
+impl Lab {
+    #[init]
+    pub fn new() -> Self {
+        Self { log: Vec::new(), held: 0, refunded: 0, locks: Locks::new(b"l".to_vec()) }
+    }
+
+    /// Awaits inside `match` arms (one arm awaits twice), the arms rejoin with
+    /// a binding, and code after the join awaits again using locals from
+    /// before the `match`.
+    pub async fn classify(&mut self, svc: AccountId, key: String, mode: u8) -> Result<String, String> {
+        let prefix = format!("{key}:");
+        let value = match mode {
+            0 => ext_svc::ext_awaitable(svc.clone())
+                .get(key.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0),
+            1 => {
+                let a = val(ext_svc::ext_awaitable(svc.clone()).get(key.clone()).await);
+                let b = val(ext_svc::ext_awaitable(svc.clone()).get(format!("{key}2")).await);
+                a + b
+            }
+            _ => 7,
+        };
+        self.log.push(format!("{prefix}{value}"));
+        let name =
+            ext_svc::ext_awaitable(svc.clone()).name().await.ok().and_then(|r| r.ok()).unwrap_or_default();
+        Ok(format!("{name}/{prefix}{value}"))
+    }
+
+    /// A local evaluated before the `.await` in the same statement is
+    /// fine: it has the same value either side.
+    pub async fn sum_two(&mut self, svc: AccountId) -> u64 {
+        let a = val(ext_svc::ext_awaitable(svc.clone()).get("a".into()).await);
+        let total = add(a, ext_svc::ext_awaitable(svc.clone()).get("b".into()).await);
+        total
+    }
+
+    /// An `else if` chain where some branches await, an early `return` after
+    /// an await, and a unit result.
+    pub async fn ladder(&mut self, svc: AccountId, n: u64) {
+        if n == 0 {
+            self.log.push("zero".into());
+        } else if n == 1 {
+            ext_svc::ext_awaitable(svc.clone()).put("one".into(), 1).await.ok();
+            self.log.push("one".into());
+        } else {
+            let r = ext_svc::ext_awaitable(svc.clone()).put("many".into(), n).await;
+            if r.is_err() {
+                self.log.push("failed".into());
+                return;
+            }
+            self.log.push(format!("many {n}"));
+        }
+        self.log.push("end".into());
+    }
+
+    /// `?` on `Option` and a mutable local carried across awaits.
+    pub async fn maybe(&mut self, svc: AccountId) -> Option<u64> {
+        let mut acc = 1u64;
+        let v = ext_svc::ext_awaitable(svc.clone()).get("x".into()).await.ok()?.ok()?;
+        acc += v;
+        let w = ext_svc::ext_awaitable(svc.clone()).get("y".into()).await.ok()?.ok()?;
+        acc *= w;
+        Some(acc)
+    }
+
+    /// Holds `n` across two awaits; the step after either may panic.
+    pub async fn hold(&mut self, svc: AccountId, n: u64, panic_at: u8) -> Result<u64, String> {
+        self.held += n;
+        let _ = ext_svc::ext_awaitable(svc.clone()).get("1".into()).await;
+        self.log.push("after 1".into());
+        if panic_at == 1 {
+            panic!("boom at 1");
+        }
+        let r = ext_svc::ext_awaitable(svc.clone()).get("2".into()).await;
+        self.log.push("after 2".into());
+        if panic_at == 2 {
+            panic!("boom at 2");
+        }
+        Ok(n + val(r))
+    }
+
+    /// Compensation as ordinary code: `let ... else` on a `Call<()>`, then a
+    /// `match` with all three outcomes of a value call.
+    pub async fn reserve(&mut self, svc: AccountId, n: u64) -> Result<u64, String> {
+        self.held += n;
+        let Ok(_) = ext_svc::ext_awaitable(svc.clone()).put("k".into(), n).await else {
+            self.held -= n;
+            self.refunded += n;
+            return Err("put reverted".into());
+        };
+        match ext_svc::ext_awaitable(svc.clone()).get("k".into()).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_unreadable)) => Err("unreadable; reservation kept".into()),
+            Err(Reverted) => {
+                self.held -= n;
+                self.refunded += n;
+                Err("get reverted".into())
+            }
+        }
+    }
+
+    /// `Err` in step 0 reverts the step.
+    pub async fn fail_early(&mut self, n: u64) -> Result<(), String> {
+        self.held += n;
+        Err("early".into())
+    }
+
+    /// Takes a lock across an `.await`; ends according to `end`.
+    pub async fn locked(&mut self, svc: AccountId, key: String, end: u8) -> Result<(), String> {
+        self.locks.acquire(&key).map_err(|e| e.to_string())?;
+        let _ = ext_svc::ext_awaitable(svc.clone()).get(key.clone()).await;
+        match end {
+            0 => Ok(()),
+            1 => Err("asked to fail".into()),
+            2 => panic!("asked to panic"),
+            _ => {
+                self.locks.release(&key);
+                let _ = ext_svc::ext_awaitable(svc.clone()).get(key).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// `.raw()` skips decoding.
+    pub async fn raw_len(&mut self, svc: AccountId) -> Result<u64, String> {
+        let Ok(bytes) = ext_svc::ext_awaitable(svc).name().raw().await else {
+            return Err("reverted".into());
+        };
+        Ok(bytes.map_err(|e| e.to_string())?.len() as u64)
+    }
+
+    /// An inline-built promise with a Borsh result, and a per-call cap.
+    pub async fn borsh_snapshot(&mut self, svc: AccountId, cap: u64) -> Result<u64, String> {
+        let Ok(Ok(v)) = near_sdk::Promise::new(svc)
+            .function_call(
+                "snapshot".to_string(),
+                vec![],
+                near_sdk::NearToken::from_yoctonear(0),
+                near_sdk::Gas::from_tgas(5),
+            )
+            .returns_borsh::<u64>()
+            .max_result_len(cap as usize)
+            .await
+        else {
+            return Err("unavailable".into());
+        };
+        Ok(v)
+    }
+
+    pub fn is_locked(&self, key: String) -> bool {
+        self.locks.is_locked(&key)
+    }
+
+    /// Fire and forget; no await at all.
+    pub async fn fire(&mut self, svc: AccountId) -> u8 {
+        ext_svc::ext_awaitable(svc.clone()).put("x".into(), 1).detach();
+        3
+    }
+
+    /// A block statement that awaits, then the tail awaits.
+    pub async fn block_then_tail(&mut self, svc: AccountId) -> Result<u64, String> {
+        {
+            let k = String::from("k");
+            let _ = ext_svc::ext_awaitable(svc.clone()).put(k, 5).await.map_err(|e| e.to_string())?;
+        }
+        ext_svc::ext_awaitable(svc.clone())
+            .get("k".into())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// One branch awaits, the other returns early.
+    pub async fn await_or_return(&mut self, svc: AccountId, go: bool) -> Result<u64, String> {
+        let v = if go {
+            ext_svc::ext_awaitable(svc).get("k".into()).await.map_err(|e| e.to_string())?.unwrap_or(0)
+        } else {
+            return Err("not going".into());
+        };
+        Ok(v + 1)
+    }
+
+    pub async fn no_await(&mut self) -> u64 {
+        1
+    }
+
+    /// Calls another flow's entry method while holding a lock.
+    pub async fn nested(&mut self, svc: AccountId) -> Result<(), String> {
+        self.locks.acquire(&"n".to_string()).map_err(|e| e.to_string())?;
+        let _ = self.no_await();
+        let _ = ext_svc::ext_awaitable(svc).get("n".into()).await;
+        Ok(())
+    }
+
+    /// Takes its first lock after an `.await`, then panics.
+    pub async fn lock_then_panic(&mut self, svc: AccountId) {
+        let _ = ext_svc::ext_awaitable(svc).get("p".into()).await;
+        let _ = self.locks.acquire(&"p".to_string());
+        panic!("after acquiring");
+    }
+
+    pub fn acquire_outside_flow(&mut self) {
+        let _ = self.locks.acquire(&"o".to_string());
+    }
+
+    pub fn log(&self) -> Vec<String> {
+        self.log.clone()
+    }
+}
+
+fn svc() -> AccountId {
+    "svc.near".parse().unwrap()
+}
+
+fn tester() -> FlowTester<Lab> {
+    testing_env!(VMContextBuilder::new()
+        .current_account_id("lab.near".parse().unwrap())
+        .predecessor_account_id("user.near".parse().unwrap())
+        .build());
+    FlowTester::new(Lab::new())
+}
+
+#[test]
+fn match_arms_await_and_rejoin() {
+    let mut t = tester();
+
+    // mode 0: one await in the arm, then the post-join await.
+    let run = t.start(|c| c.classify(svc(), "k".into(), 0));
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "k" }));
+    run.resolve(0, Ok(json!(4)));
+    t.settle();
+    assert_eq!(run.pending_calls()[0].method, "name");
+    run.resolve(0, Ok(json!("svc")));
+    t.settle();
+    assert_eq!(run.result::<String>().unwrap(), "svc/k:4");
+
+    // mode 1: two awaits in the arm.
+    let run = t.start(|c| c.classify(svc(), "k".into(), 1));
+    run.resolve(0, Ok(json!(4)));
+    t.settle();
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "k2" }));
+    run.resolve(0, Ok(json!(5)));
+    t.settle();
+    run.resolve(0, Ok(json!("s")));
+    t.settle();
+    assert_eq!(run.result::<String>().unwrap(), "s/k:9");
+
+    // mode 2: the arm does not await; the join runs in the same receipt.
+    let run = t.start(|c| c.classify(svc(), "k".into(), 2));
+    assert_eq!(run.pending_calls()[0].method, "name");
+    run.revert(0);
+    t.settle();
+    assert_eq!(run.result::<String>().unwrap(), "/k:7");
+
+    // `?` on a failed call inside an arm ends the flow.
+    let run = t.start(|c| c.classify(svc(), "k".into(), 0));
+    run.revert(0);
+    t.settle();
+    assert_eq!(run.error().unwrap(), "the called receipt reverted");
+
+    assert_eq!(t.contract().log(), vec!["k:4", "k:9", "k:7"]);
+}
+
+#[test]
+fn two_awaits_in_one_statement() {
+    let mut t = tester();
+    let run = t.start(|c| c.sum_two(svc()));
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "a" }));
+    run.resolve(0, Ok(json!(2)));
+    t.settle();
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "b" }));
+    run.resolve(0, Ok(json!(40)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(42));
+}
+
+#[test]
+fn else_if_chain_and_early_return() {
+    let mut t = tester();
+    let run = t.start(|c| c.ladder(svc(), 0));
+    assert!(run.is_done());
+
+    let run = t.start(|c| c.ladder(svc(), 1));
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_done());
+
+    let run = t.start(|c| c.ladder(svc(), 5));
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "many", "value": 5 }));
+    run.succeed(0);
+    t.settle();
+
+    let run = t.start(|c| c.ladder(svc(), 6));
+    run.revert(0);
+    t.settle();
+    assert_eq!(run.result::<()>(), Some(()));
+
+    assert_eq!(t.contract().log(), vec!["zero", "end", "one", "end", "many 5", "end", "failed"]);
+}
+
+#[test]
+fn option_flow() {
+    let mut t = tester();
+    let run = t.start(|c| c.maybe(svc()));
+    run.resolve(0, Ok(json!(2)));
+    t.settle();
+    run.resolve(0, Ok(json!(5)));
+    t.settle();
+    assert_eq!(run.result::<Option<u64>>(), Some(Some(15)));
+
+    let run = t.start(|c| c.maybe(svc()));
+    run.revert(0);
+    t.settle();
+    assert_eq!(run.result::<Option<u64>>(), Some(None));
+}
+
+#[test]
+fn real_panics_revert_only_the_panicking_step() {
+    let mut t = tester();
+
+    let run = t.start(|c| c.hold(svc(), 10, 1));
+    run.resolve(0, Ok(json!(1)));
+    t.settle();
+    let err = run.error().unwrap();
+    assert!(err.contains("step 1 panicked: boom at 1"), "{err}");
+    // Step 0's write committed; the panicking step's write reverted.
+    assert_eq!(t.contract().held, 10);
+    assert!(t.contract().log().is_empty());
+
+    let run = t.start(|c| c.hold(svc(), 20, 2));
+    run.resolve(0, Ok(json!(1)));
+    t.settle();
+    run.resolve(0, Ok(json!(1)));
+    t.settle();
+    assert!(run.error().unwrap().contains("boom at 2"));
+    assert_eq!(t.contract().log(), vec!["after 1"]);
+
+    let run = t.start(|c| c.hold(svc(), 1, 0));
+    run.succeed(0);
+    t.settle();
+    run.resolve(0, Ok(json!(41)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(42));
+}
+
+fn reserve_with(
+    first: Option<bool>,
+    second: Option<Result<near_sdk::serde_json::Value, ()>>,
+) -> (Option<String>, u64, u64) {
+    let mut t = tester();
+    let run = t.start(|c| c.reserve(svc(), 5));
+    match first {
+        Some(true) => run.succeed(0),
+        _ => run.revert(0),
+    }
+    t.settle();
+    match second {
+        Some(Ok(v)) => {
+            run.resolve(0, Ok(v));
+            t.settle();
+        }
+        Some(Err(())) => {
+            run.revert(0);
+            t.settle();
+        }
+        None => {}
+    }
+    let c = t.contract();
+    (run.error(), c.held, c.refunded)
+}
+
+#[test]
+fn compensation_is_ordinary_code() {
+    assert_eq!(reserve_with(Some(false), None), (Some("put reverted".into()), 0, 5));
+    assert_eq!(reserve_with(Some(true), Some(Ok(json!(7)))), (None, 5, 0));
+    assert_eq!(
+        reserve_with(Some(true), Some(Ok(json!("garbage")))),
+        (Some("unreadable; reservation kept".into()), 5, 0)
+    );
+    assert_eq!(reserve_with(Some(true), Some(Err(()))), (Some("get reverted".into()), 0, 5));
+}
+
+#[test]
+fn err_in_step_zero_reverts_the_step() {
+    let mut t = tester();
+    let run = t.start(|c| c.fail_early(9));
+    assert_eq!(run.error().unwrap(), "early");
+    assert_eq!(t.contract().held, 0);
+}
+
+#[test]
+fn locks_are_released_on_every_exit() {
+    for end in [0u8, 1, 2] {
+        let mut t = tester();
+        let run = t.start(|c| c.locked(svc(), "k".into(), end));
+        assert!(t.contract().is_locked("k".into()));
+        let (_, busy) = t.interleave(|c| c.locked(svc(), "k".into(), 0));
+        assert_eq!(busy[0].error().unwrap(), "locked since 0");
+        run.succeed(0);
+        t.settle();
+        assert_eq!(run.is_done(), end == 0, "end {end}");
+        assert!(!t.contract().is_locked("k".into()), "end {end}");
+    }
+
+    // Released early, before the flow's next `.await`.
+    let mut t = tester();
+    let run = t.start(|c| c.locked(svc(), "k".into(), 3));
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_pending());
+    assert!(!t.contract().is_locked("k".into()));
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_done());
+}
+
+#[test]
+fn detached_calls_are_recorded() {
+    let mut t = tester();
+    let run = t.start(|c| c.fire(svc()));
+    assert_eq!(run.result::<u8>(), Some(3));
+    let detached = t.take_detached();
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].method, "put");
+}
+
+#[test]
+fn block_statement_then_awaiting_tail() {
+    let mut t = tester();
+    let run = t.start(|c| c.block_then_tail(svc()));
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "k", "value": 5 }));
+    run.succeed(0);
+    t.settle();
+    run.resolve(0, Ok(json!(5)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(5));
+    assert!(matches!(run.outcome(), RunOutcome::Done(_)));
+}
+
+#[test]
+fn undecodable_and_too_long_results() {
+    let mut t = tester();
+    let run = t.start(|c| c.block_then_tail(svc()));
+    run.succeed(0);
+    t.settle();
+    run.resolve_unreadable(0, Unreadable::TooLong(1 << 20));
+    t.settle();
+    assert_eq!(run.error().unwrap(), "the call committed but its result was too long (1048576 bytes)");
+
+    // A `Call<()>` ignores its result bytes.
+    let run = t.start(|c| c.block_then_tail(svc()));
+    run.resolve(0, Ok(json!("not unit")));
+    t.settle();
+    run.resolve(0, Ok(json!("not a number")));
+    t.settle();
+    assert!(run.error().unwrap().contains("could not be decoded"));
+}
+
+#[test]
+fn raw_results_skip_decoding() {
+    let mut t = tester();
+    let run = t.start(|c| c.raw_len(svc()));
+    run.resolve_raw(0, near_flow::RawResult::Successful(vec![0xff; 10]));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(10));
+}
+
+#[test]
+fn contract_result_cap_applies() {
+    // `#[flows(max_result_len = 64)]` on this impl block.
+    let mut t = tester();
+    let run = t.start(|c| c.raw_len(svc()));
+    run.resolve_raw(0, near_flow::RawResult::Successful(vec![0; 65]));
+    t.settle();
+    assert_eq!(run.error().unwrap(), "the call committed but its result was too long (65 bytes)");
+}
+
+#[test]
+fn borsh_results_and_per_call_caps() {
+    let mut t = tester();
+    let run = t.start(|c| c.borsh_snapshot(svc(), 8));
+    assert_eq!(run.pending_calls()[0].method, "snapshot");
+    run.resolve_raw(0, near_flow::RawResult::Successful(near_sdk::borsh::to_vec(&42u64).unwrap()));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(42));
+
+    // The per-call cap (4) wins over the contract's (64).
+    let run = t.start(|c| c.borsh_snapshot(svc(), 4));
+    run.resolve_raw(0, near_flow::RawResult::Successful(near_sdk::borsh::to_vec(&42u64).unwrap()));
+    t.settle();
+    assert_eq!(run.error().unwrap(), "unavailable");
+}
+
+#[test]
+fn unit_results_decode_strictly() {
+    let mut t = tester();
+    // `put` returns nothing: empty and `null` decode to `()`.
+    let run = t.start(|c| c.reserve(svc(), 1));
+    run.resolve(0, Ok(near_sdk::serde_json::Value::Null));
+    t.settle();
+    assert!(run.is_pending(), "`null` is a committed `()`");
+}
+
+#[test]
+fn tester_trace_shows_locations_and_values() {
+    let mut t = tester();
+    let run = t.start(|c| c.reserve(svc(), 5));
+    run.succeed(0);
+    t.settle();
+    run.resolve(0, Ok(json!(7)));
+    t.settle();
+    let trace = t.trace();
+    assert_eq!(trace.len(), 3, "{trace:#?}");
+    assert!(trace[0].starts_with("reserve #0: started at near-flow/tests/lowering.rs:"), "{}", trace[0]);
+    assert!(trace[0].contains("awaiting svc.near put({\"key\":\"k\",\"value\":5})"), "{}", trace[0]);
+    assert!(
+        trace[1].contains("step 1 at near-flow/tests/lowering.rs:") && trace[1].contains("committed"),
+        "{}",
+        trace[1]
+    );
+    assert!(trace[2].contains("committed 7 -> ok: tail at near-flow/tests/lowering.rs:"), "{}", trace[2]);
+    assert!(trace[2].ends_with("returned 7"), "{}", trace[2]);
+}
+
+#[test]
+fn branch_that_returns_early_joins_with_one_that_awaits() {
+    let mut t = tester();
+    let run = t.start(|c| c.await_or_return(svc(), true));
+    run.resolve(0, Ok(json!(41)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(42));
+
+    let run = t.start(|c| c.await_or_return(svc(), false));
+    assert_eq!(run.error().unwrap(), "not going");
+}
+
+#[test]
+fn nested_flow_entry_keeps_the_outer_flows_locks() {
+    let mut t = tester();
+    let (_, runs) = t.interleave(|c| c.nested(svc()));
+    let run = runs.into_iter().find(|r| r.is_pending()).unwrap();
+    run.succeed(0);
+    t.settle();
+    assert!(run.is_done());
+    assert!(!t.contract().is_locked("n".into()));
+}
+
+#[test]
+#[should_panic(expected = "`Locks::acquire` called outside flow code")]
+fn acquire_outside_flow_code_panics() {
+    tester().contract_mut().acquire_outside_flow();
+}
+
+#[test]
+fn panicking_step_releases_locks_it_took() {
+    let mut t = tester();
+    let run = t.start(|c| c.lock_then_panic(svc()));
+    run.succeed(0);
+    t.settle();
+    assert!(run.error().unwrap().contains("after acquiring"));
+    assert!(!t.contract().is_locked("p".into()));
+}
+
+#[test]
+fn reverted_transaction_starts_no_flows() {
+    let mut t = tester();
+    let (out, runs) = t.interleave(|c| {
+        let _ = c.locked(svc(), "r".into(), 0);
+        let _ = c.fail_early(1);
+    });
+    assert!(out.is_none());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].error().unwrap(), "early");
+    assert!(!t.contract().is_locked("r".into()));
+}

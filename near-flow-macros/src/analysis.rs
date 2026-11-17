@@ -1,0 +1,575 @@
+//! Syntactic analyses over flow bodies.
+
+use std::collections::BTreeSet;
+
+use proc_macro2::{Ident, Span, TokenStream, TokenTree};
+use quote::{quote, quote_spanned, ToTokens};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::visit_mut::{self, VisitMut};
+use syn::{Expr, Pat, Stmt, Token};
+
+// ---------------------------------------------------------------------------
+// Finding `.await`
+// ---------------------------------------------------------------------------
+
+pub struct AwaitFinder {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for AwaitFinder {
+    fn visit_expr_await(&mut self, _: &'ast syn::ExprAwait) {
+        self.found = true;
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+
+/// Whether `node` contains an `.await` that belongs to the flow (not one in a
+/// nested closure, async block or item).
+pub fn contains_await<T: AwaitVisitable>(node: &T) -> bool {
+    let mut f = AwaitFinder { found: false };
+    node.visit_with(&mut f);
+    f.found
+}
+
+pub trait AwaitVisitable {
+    fn visit_with(&self, f: &mut AwaitFinder);
+}
+impl AwaitVisitable for Expr {
+    fn visit_with(&self, f: &mut AwaitFinder) {
+        f.visit_expr(self)
+    }
+}
+impl AwaitVisitable for Stmt {
+    fn visit_with(&self, f: &mut AwaitFinder) {
+        f.visit_stmt(self)
+    }
+}
+impl AwaitVisitable for syn::Block {
+    fn visit_with(&self, f: &mut AwaitFinder) {
+        f.visit_block(self)
+    }
+}
+
+/// Reports `.await`s in positions that v0.1 cannot lower, with a targeted
+/// message.
+struct ForbiddenAwaits {
+    errors: Vec<syn::Error>,
+}
+
+impl ForbiddenAwaits {
+    fn check_inside(&mut self, node_has_await: bool, span: Span, msg: &str) {
+        if node_has_await {
+            self.errors.push(syn::Error::new(span, msg));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ForbiddenAwaits {
+    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+        self.check_inside(
+            contains_await(&*c.body) || matches!(&*c.body, Expr::Async(_)),
+            c.span(),
+            "near-flow: `.await` inside a closure is not supported in a flow",
+        );
+    }
+    fn visit_expr_async(&mut self, a: &'ast syn::ExprAsync) {
+        self.errors.push(syn::Error::new(
+            a.span(),
+            "near-flow: async blocks are not supported in a flow; `.await` calls directly",
+        ));
+    }
+    fn visit_expr_while(&mut self, w: &'ast syn::ExprWhile) {
+        self.check_inside(contains_await(&*w.cond) || contains_await(&w.body), w.span(), LOOP_MSG);
+    }
+    fn visit_expr_loop(&mut self, l: &'ast syn::ExprLoop) {
+        self.check_inside(contains_await(&l.body), l.span(), LOOP_MSG);
+    }
+    fn visit_expr_for_loop(&mut self, l: &'ast syn::ExprForLoop) {
+        self.check_inside(contains_await(&l.body), l.span(), LOOP_MSG);
+        self.visit_expr(&l.expr);
+    }
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if let Some((_, guard)) = &arm.guard {
+            self.check_inside(
+                contains_await(&**guard),
+                guard.span(),
+                "near-flow: `.await` in a match guard is not supported; await before the `match`",
+            );
+        }
+        visit::visit_arm(self, arm);
+    }
+    fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
+        if matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+            self.check_inside(
+                contains_await(&*b.right),
+                b.right.span(),
+                "near-flow: `.await` on the right of `&&`/`||` is conditional and not supported; \
+                 bind it with `let` first",
+            );
+        }
+        visit::visit_expr_binary(self, b);
+    }
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+
+const LOOP_MSG: &str = "near-flow: loops containing `.await` are not supported yet \
+                        (planned: `#[flow(max_iterations = N)]`, ADR rollout v0.3)";
+
+pub fn check_forbidden(block: &syn::Block) -> Result<(), syn::Error> {
+    let mut v = ForbiddenAwaits { errors: Vec::new() };
+    v.visit_block(block);
+    combine(v.errors)
+}
+
+pub fn combine(errors: Vec<syn::Error>) -> Result<(), syn::Error> {
+    let mut it = errors.into_iter();
+    match it.next() {
+        None => Ok(()),
+        Some(mut first) => {
+            for e in it {
+                first.combine(e);
+            }
+            Err(first)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hoisting the first unconditional `.await` out of a statement
+// ---------------------------------------------------------------------------
+
+/// Finds the first `.await` that is evaluated unconditionally by `stmt`,
+/// replaces it with `placeholder` and returns the awaited operand.
+///
+/// v1 rule: the only thing evaluated before an `.await` in its statement is
+/// the call builder itself (plus side-effect-free operands such as locals and
+/// literals, whose value is the same either side of the `.await`). Anything
+/// else (`foo(a(), call.await)`) would have to run in the previous step, so it
+/// is reported in `blocked`.
+pub fn hoist_stmt(stmt: &mut Stmt, placeholder: &Ident, blocked: &mut Option<syn::Error>) -> Option<Expr> {
+    let mut h = Hoister { ph: placeholder, blocked };
+    match stmt {
+        Stmt::Local(local) => local.init.as_mut().and_then(|init| h.expr(&mut init.expr)),
+        Stmt::Expr(e, _) => h.expr(e),
+        Stmt::Item(_) | Stmt::Macro(_) => None,
+    }
+}
+
+/// Side-effect-free and independent of `self`: a local, a literal, or a
+/// reference to one.
+fn is_pure(e: &Expr) -> bool {
+    match e {
+        Expr::Path(p) => !p.path.is_ident("self"),
+        Expr::Lit(_) => true,
+        Expr::Reference(r) => is_pure(&r.expr),
+        Expr::Paren(p) => is_pure(&p.expr),
+        Expr::Group(g) => is_pure(&g.expr),
+        _ => false,
+    }
+}
+
+struct Hoister<'a> {
+    ph: &'a Ident,
+    blocked: &'a mut Option<syn::Error>,
+}
+
+impl Hoister<'_> {
+    /// Operands evaluated in order: the first one containing an `.await` is
+    /// descended into, provided everything before it is pure.
+    fn in_order<'e>(&mut self, children: impl IntoIterator<Item = &'e mut Expr>) -> Option<Expr> {
+        let mut before_is_pure = true;
+        for child in children {
+            if contains_await(&*child) {
+                if !before_is_pure {
+                    *self.blocked = Some(syn::Error::new(
+                        child.span(),
+                        "near-flow: only the call builder may be evaluated before an `.await` in its \
+                         statement; an earlier operand here would have to run in the previous step. \
+                         Bind it (or the awaited result) with `let` first",
+                    ));
+                    return None;
+                }
+                return self.expr(child);
+            }
+            before_is_pure &= is_pure(child);
+        }
+        None
+    }
+
+    fn opt<'e>(&mut self, e: Option<&'e mut Box<Expr>>) -> Option<&'e mut Expr> {
+        let _ = self;
+        e.map(|b| &mut **b)
+    }
+
+    fn expr(&mut self, e: &mut Expr) -> Option<Expr> {
+        match e {
+            Expr::Await(a) => {
+                if contains_await(&*a.base) {
+                    return self.expr(&mut a.base);
+                }
+                let base = (*a.base).clone();
+                let ph = self.ph;
+                *e = syn::parse_quote_spanned!(base.span()=> #ph);
+                Some(base)
+            }
+            // Only the condition / scrutinee is evaluated unconditionally.
+            Expr::If(i) => self.expr(&mut i.cond),
+            Expr::Match(m) => self.expr(&mut m.expr),
+            Expr::Let(l) => self.expr(&mut l.expr),
+            Expr::ForLoop(f) => self.expr(&mut f.expr),
+            Expr::Binary(b) => {
+                if matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+                    self.expr(&mut b.left)
+                } else {
+                    self.in_order([&mut *b.left, &mut *b.right])
+                }
+            }
+            Expr::Array(a) => self.in_order(a.elems.iter_mut()),
+            Expr::Tuple(t) => self.in_order(t.elems.iter_mut()),
+            Expr::Assign(a) => self.expr(&mut a.right),
+            Expr::Call(c) => self.in_order(std::iter::once(&mut *c.func).chain(c.args.iter_mut())),
+            Expr::MethodCall(m) => self.in_order(std::iter::once(&mut *m.receiver).chain(m.args.iter_mut())),
+            Expr::Cast(c) => self.expr(&mut c.expr),
+            Expr::Field(f) => self.expr(&mut f.base),
+            Expr::Group(g) => self.expr(&mut g.expr),
+            Expr::Paren(p) => self.expr(&mut p.expr),
+            Expr::Index(i) => self.in_order([&mut *i.expr, &mut *i.index]),
+            Expr::Range(r) => {
+                let start = self.opt(r.start.as_mut());
+                let end = self.opt(r.end.as_mut());
+                self.in_order(start.into_iter().chain(end))
+            }
+            Expr::Reference(r) => self.expr(&mut r.expr),
+            Expr::Repeat(r) => self.expr(&mut r.expr),
+            Expr::Return(r) => r.expr.as_mut().and_then(|e| self.expr(e)),
+            Expr::Break(b) => b.expr.as_mut().and_then(|e| self.expr(e)),
+            Expr::Struct(s) => {
+                let rest = s.rest.as_deref_mut();
+                self.in_order(s.fields.iter_mut().map(|f| &mut f.expr).chain(rest))
+            }
+            Expr::Try(t) => self.expr(&mut t.expr),
+            Expr::Unary(u) => self.expr(&mut u.expr),
+            // Blocks, loops, closures, async blocks and the like are not
+            // unconditional positions (blocks are handled as splits).
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifier uses (syntactic liveness)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct Uses {
+    pub names: BTreeSet<String>,
+}
+
+impl Uses {
+    fn add_tokens(&mut self, tokens: TokenStream) {
+        for tt in tokens {
+            match tt {
+                TokenTree::Ident(i) => {
+                    self.names.insert(i.to_string());
+                }
+                TokenTree::Group(g) => self.add_tokens(g.stream()),
+                TokenTree::Literal(l) => self.add_format_args(&l.to_string()),
+                TokenTree::Punct(_) => {}
+            }
+        }
+    }
+
+    /// Inline format arguments: `"{amount}"`, `"{user:?}"`.
+    fn add_format_args(&mut self, lit: &str) {
+        if !lit.starts_with('"') && !lit.starts_with('r') {
+            return;
+        }
+        let bytes = lit.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > start {
+                    self.names.insert(lit[start..j].to_owned());
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Uses {
+    fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+        if p.qself.is_none() && p.path.leading_colon.is_none() && p.path.segments.len() == 1 {
+            self.names.insert(p.path.segments[0].ident.to_string());
+        }
+        visit::visit_expr_path(self, p);
+    }
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.add_tokens(m.tokens.clone());
+    }
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+
+pub fn uses_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
+    let mut u = Uses::default();
+    for s in stmts {
+        u.visit_stmt(s);
+    }
+    u.names
+}
+
+// ---------------------------------------------------------------------------
+// Pattern bindings
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub ident: Ident,
+    pub mutable: bool,
+    pub ty: Option<syn::Type>,
+}
+
+/// Variables bound by a pattern. Identifiers that start with an uppercase
+/// letter are treated as constants or unit variants (as rustc's naming lints
+/// assume).
+pub fn pattern_bindings(pat: &Pat) -> Vec<Binding> {
+    let mut out = Vec::new();
+    collect_pat(pat, None, &mut out);
+    out
+}
+
+fn collect_pat(pat: &Pat, ty: Option<&syn::Type>, out: &mut Vec<Binding>) {
+    match pat {
+        Pat::Ident(p) => {
+            let name = p.ident.to_string();
+            let looks_const = name.chars().next().is_some_and(|c| c.is_uppercase());
+            if !looks_const || p.subpat.is_some() || p.mutability.is_some() || p.by_ref.is_some() {
+                out.push(Binding {
+                    ident: p.ident.clone(),
+                    mutable: p.mutability.is_some(),
+                    ty: ty.cloned(),
+                });
+            }
+            if let Some((_, sub)) = &p.subpat {
+                collect_pat(sub, None, out);
+            }
+        }
+        Pat::Type(p) => collect_pat(&p.pat, Some(&p.ty), out),
+        Pat::Tuple(p) => p.elems.iter().for_each(|e| collect_pat(e, None, out)),
+        Pat::TupleStruct(p) => p.elems.iter().for_each(|e| collect_pat(e, None, out)),
+        Pat::Struct(p) => p.fields.iter().for_each(|f| collect_pat(&f.pat, None, out)),
+        Pat::Slice(p) => p.elems.iter().for_each(|e| collect_pat(e, None, out)),
+        Pat::Reference(p) => collect_pat(&p.pat, None, out),
+        Pat::Paren(p) => collect_pat(&p.pat, ty, out),
+        Pat::Or(p) => {
+            if let Some(first) = p.cases.first() {
+                collect_pat(first, None, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Bindings introduced by `let` expressions in an `if` condition
+/// (`if let Some(x) = .. && let Ok(y) = ..`).
+pub fn cond_bindings(cond: &Expr) -> Vec<Binding> {
+    match cond {
+        Expr::Let(l) => pattern_bindings(&l.pat),
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+            let mut v = cond_bindings(&b.left);
+            v.extend(cond_bindings(&b.right));
+            v
+        }
+        Expr::Paren(p) => cond_bindings(&p.expr),
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting `return` and `?` for the generated step function
+// ---------------------------------------------------------------------------
+
+/// Rewrites user code so that `return e` and `e?` exit the generated step
+/// function with `Exit::Return(..)`, and `return call.forward()` becomes a
+/// tail call. Closures, async blocks and nested items keep their own
+/// `return`/`?`.
+pub struct Rewriter {
+    /// The flow's success type, for type-checking `.forward()`.
+    pub ok_ty: TokenStream,
+    /// The flow's exit locations (kind, `file:line`), shared by every copy of
+    /// the rewriter. An exit's index in this table travels in `FlowOutcome`
+    /// so traces can name the line a flow ended on.
+    pub exits: Exits,
+}
+
+pub type Exits = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
+
+/// `file:line` of a span, for trace lines.
+pub fn location(span: Span) -> String {
+    format!("{}:{}", span.file(), span.start().line)
+}
+
+impl Rewriter {
+    pub fn new(ok_ty: TokenStream) -> Self {
+        Rewriter { ok_ty, exits: Exits::default() }
+    }
+
+    fn copy(&self) -> Self {
+        Rewriter { ok_ty: self.ok_ty.clone(), exits: self.exits.clone() }
+    }
+
+    /// Index of an exit in the table (deduplicated, so both lowering passes
+    /// agree).
+    pub fn exit_index(&self, kind: &str, span: Span) -> u16 {
+        let entry = (kind.to_owned(), location(span));
+        let mut exits = self.exits.borrow_mut();
+        let i = exits.iter().position(|e| *e == entry).unwrap_or_else(|| {
+            exits.push(entry);
+            exits.len() - 1
+        });
+        u16::try_from(i).expect("near-flow: too many exits")
+    }
+}
+
+impl Rewriter {
+    pub fn exit_return(&self, value: TokenStream, span: Span, kind: &str) -> TokenStream {
+        let exit = self.exit_index(kind, span);
+        quote_spanned!(span=> return ::near_flow::__private::returning(#value, #exit))
+    }
+
+    /// `return <expr>` in the step function for the flow's final value.
+    pub fn tail_return(&self, mut value: Expr) -> TokenStream {
+        if let Some(fwd) = self.forward_target(&value) {
+            return fwd;
+        }
+        self.rw_expr(&mut value);
+        self.exit_return(value.to_token_stream(), value.span(), "tail")
+    }
+
+    fn forward_target(&self, value: &Expr) -> Option<TokenStream> {
+        let Expr::MethodCall(m) = value else { return None };
+        if m.method != "forward" || !m.args.is_empty() {
+            return None;
+        }
+        let mut value = value.clone();
+        if let Expr::MethodCall(m) = &mut value {
+            self.rw_expr(&mut m.receiver);
+        }
+        let ok_ty = &self.ok_ty;
+        let span = value.span();
+        let exit = self.exit_index("forward", span);
+        Some(quote_spanned! {span=>
+            return ::near_flow::__private::forwarding(
+                ::near_flow::__private::forward_pending::<#ok_ty>(#value),
+                #exit,
+            )
+        })
+    }
+
+    fn rewrite_macro(&self, mac: &mut syn::Macro) {
+        let has_target = mac.tokens.clone().into_iter().any(|tt| {
+            fn any(tt: &TokenTree) -> bool {
+                match tt {
+                    TokenTree::Punct(p) => p.as_char() == '?',
+                    TokenTree::Ident(i) => i == "return",
+                    TokenTree::Group(g) => g.stream().into_iter().any(|t| any(&t)),
+                    TokenTree::Literal(_) => false,
+                }
+            }
+            any(&tt)
+        });
+        if !has_target {
+            return;
+        }
+        let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+        if let Ok(mut args) = syn::parse::Parser::parse2(parser, mac.tokens.clone()) {
+            for a in args.iter_mut() {
+                self.rw_expr(a);
+            }
+            mac.tokens = args.to_token_stream();
+        }
+    }
+}
+
+impl VisitMut for Rewriter {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Closure(_) | Expr::Async(_) => {}
+            Expr::Return(r) => {
+                let span = r.span();
+                if let Some(v) = &r.expr {
+                    if let Some(fwd) = self.forward_target(v) {
+                        *e = Expr::Verbatim(fwd);
+                        return;
+                    }
+                }
+                let value = match r.expr.as_mut() {
+                    Some(v) => {
+                        self.visit_expr_mut(v);
+                        v.to_token_stream()
+                    }
+                    None => quote!(()),
+                };
+                *e = Expr::Verbatim(self.exit_return(value, span, "return"));
+            }
+            Expr::Try(t) => {
+                self.visit_expr_mut(&mut t.expr);
+                let inner = &t.expr;
+                let span = t.question_token.span;
+                let exit = self.exit_index("?", span);
+                *e = Expr::Verbatim(quote_spanned! {span=>
+                    match ::near_flow::__private::FlowTry::branch(#inner) {
+                        ::core::ops::ControlFlow::Continue(__flow_v) => __flow_v,
+                        ::core::ops::ControlFlow::Break(__flow_r) => {
+                            return ::near_flow::__private::returning(
+                                ::near_flow::__private::FlowFromResidual::from_residual(__flow_r),
+                                #exit,
+                            )
+                        }
+                    }
+                });
+            }
+            Expr::Macro(m) => self.rewrite_macro(&mut m.mac),
+            _ => visit_mut::visit_expr_mut(self, e),
+        }
+    }
+
+    fn visit_stmt_macro_mut(&mut self, m: &mut syn::StmtMacro) {
+        self.rewrite_macro(&mut m.mac);
+    }
+
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+}
+
+impl Rewriter {
+    fn rw_expr(&self, e: &mut Expr) {
+        let mut r = self.copy();
+        VisitMut::visit_expr_mut(&mut r, e);
+    }
+
+    pub fn rewrite_expr(&self, mut e: Expr) -> Expr {
+        self.rw_expr(&mut e);
+        e
+    }
+
+    pub fn rewrite_stmt(&self, mut s: Stmt) -> Stmt {
+        let mut r = self.copy();
+        VisitMut::visit_stmt_mut(&mut r, &mut s);
+        s
+    }
+}
