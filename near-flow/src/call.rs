@@ -158,15 +158,15 @@ enum Source {
 
 impl Source {
     fn build(self) -> Promise {
-        self.build_with_min_gas(Gas::from_gas(0))
+        self.build_with_gas(Gas::from_gas(0))
     }
 
-    /// A call configured after the method gets at least `min` static gas; a
+    /// A call configured after the method gets at least `gas` static gas; a
     /// prebuilt promise keeps the gas near-sdk's builder gave it.
-    fn build_with_min_gas(self, min: Gas) -> Promise {
+    fn build_with_gas(self, gas: Gas) -> Promise {
         match self {
             Source::Lazy { build, mut config } => {
-                config.static_gas = config.static_gas.max(min);
+                config.static_gas = config.static_gas.max(gas);
                 build(config)
             }
             Source::Built(p) => p,
@@ -197,6 +197,8 @@ pub struct Call<R, F = Json, S = Configurable> {
     source: Source,
     max_result_len: Option<usize>,
     label: Option<(near_sdk::AccountId, &'static str)>,
+    hint: Option<Gas>,
+    exact: Option<Gas>,
     _marker: Markers<R, F, S>,
 }
 
@@ -209,6 +211,8 @@ impl<R, F> Call<R, F, Configurable> {
             source: Source::Lazy { build: Box::new(build), config: CallConfig::default() },
             max_result_len: None,
             label: None,
+            hint: None,
+            exact: None,
             _marker: PhantomData,
         }
     }
@@ -250,7 +254,14 @@ impl<R, F> Call<R, F, Configurable> {
 
 impl<R, F, S> Call<R, F, S> {
     fn from_promise(p: Promise) -> Self {
-        Call { source: Source::Built(p), max_result_len: None, label: None, _marker: PhantomData }
+        Call {
+            source: Source::Built(p),
+            max_result_len: None,
+            label: None,
+            hint: None,
+            exact: None,
+            _marker: PhantomData,
+        }
     }
 
     /// Caps the result length read for this call (default: the contract's
@@ -262,6 +273,27 @@ impl<R, F, S> Call<R, F, S> {
         self
     }
 
+    /// The least gas this call needs, for when profiling can't see its worst
+    /// case (a user-supplied callee, a large result). A floor: the reserved
+    /// gas is the larger of the hint and the profiled bound. `#[flows]`
+    /// counts it in the flow's budget when written in the awaited, forwarded
+    /// or detached expression itself, and then it must be a constant.
+    pub fn gas_hint(mut self, gas: Gas) -> Self {
+        self.hint = Some(gas);
+        self
+    }
+
+    /// Reserves exactly `gas` for this call, ignoring `flow-gas.lock` and any
+    /// gas hint: for when the profiled bound is wrong, or with
+    /// `#[flows(gas = "manual")]`. A call built with near-sdk's builder
+    /// (`.returns::<R>()` and friends) keeps its static gas; the override sets
+    /// the share of unused gas reserved for it. Counted in the flow's budget
+    /// under the same conditions as [`Call::gas_hint`].
+    pub fn gas_override(mut self, gas: Gas) -> Self {
+        self.exact = Some(gas);
+        self
+    }
+
     /// Skips decoding: resolves to the raw bytes. Only
     /// [`Unreadable::TooLong`] can occur.
     pub fn raw(self) -> Call<Vec<u8>, Raw, S> {
@@ -269,6 +301,8 @@ impl<R, F, S> Call<R, F, S> {
             source: self.source,
             max_result_len: self.max_result_len,
             label: self.label,
+            hint: self.hint,
+            exact: self.exact,
             _marker: PhantomData,
         }
     }
@@ -283,11 +317,17 @@ impl<R, F, S> Call<R, F, S> {
     /// Fire and forget: scheduled from the current receipt, and nothing
     /// waits for it.
     pub fn detach(self) {
-        crate::__private::detach(self.source.build());
+        crate::__private::detach(self.into_pending_one());
     }
 
     fn into_pending_one(self) -> Pending {
-        Pending { source: self.source, max_result_len: self.max_result_len, label: self.label }
+        Pending {
+            source: self.source,
+            max_result_len: self.max_result_len,
+            label: self.label,
+            hint: self.hint,
+            exact: self.exact,
+        }
     }
 }
 
@@ -345,6 +385,8 @@ pub struct Pending {
     source: Source,
     pub(crate) max_result_len: Option<usize>,
     label: Option<(near_sdk::AccountId, &'static str)>,
+    pub(crate) hint: Option<Gas>,
+    exact: Option<Gas>,
 }
 
 impl Pending {
@@ -356,12 +398,16 @@ impl Pending {
         }
     }
 
-    pub(crate) fn build(self) -> Promise {
-        self.source.build()
+    /// Built with at least `min` static gas, or the call's gas hint if larger,
+    /// or exactly its gas override (unless near-sdk's builder already built
+    /// it).
+    pub(crate) fn build_with_min_gas(self, min: Gas) -> Promise {
+        let gas = self.exact.unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))));
+        self.source.build_with_gas(gas)
     }
 
-    pub(crate) fn build_with_min_gas(self, min: Gas) -> Promise {
-        self.source.build_with_min_gas(min)
+    pub(crate) fn prebuilt(&self) -> bool {
+        matches!(self.source, Source::Built(_))
     }
 }
 

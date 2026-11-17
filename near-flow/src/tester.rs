@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::mock::MockAction;
-use near_sdk::{AccountId, Promise, PromiseOrValue};
+use near_sdk::{AccountId, Gas, Promise, PromiseOrValue};
 
 use crate::__private::{Continuation, FlowHandle, FlowMeta, Outcome, RawResult, StepResult};
 use crate::call::Pending;
@@ -148,8 +148,14 @@ fn capture(p: Promise) -> CallInfo {
     info
 }
 
-fn capture_all(calls: Vec<Pending>) -> Vec<CallInfo> {
-    calls.into_iter().map(|p| capture(p.build())).collect()
+/// As `schedule_step` builds them on chain: with the gas reserved for them.
+fn capture_all(meta: &FlowMeta, next_step: u16, calls: Vec<Pending>) -> Vec<CallInfo> {
+    let reserved = meta.gas.get(next_step as usize).map(|g| g.calls).unwrap_or_default();
+    calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| capture(p.build_with_min_gas(Gas::from_gas(reserved.get(i).copied().unwrap_or(0)))))
+        .collect()
 }
 
 pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
@@ -163,12 +169,19 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
         }
         Outcome::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), None, exit),
         Outcome::Await { calls, next } => {
-            let calls = capture_all(calls);
+            let calls = capture_all(handle.meta, next.step, calls);
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, None, 0)
         }
         Outcome::Forward(p, exit) => {
-            (RunState::Finished(RunOutcome::Forwarded(capture(p.build()))), None, exit)
+            let forward = handle.meta.gas.first().map_or(0, |g| g.forward);
+            (
+                RunState::Finished(RunOutcome::Forwarded(capture(
+                    p.build_with_min_gas(Gas::from_gas(forward)),
+                ))),
+                None,
+                exit,
+            )
         }
     };
     let mut line = format!("started at {}, {}", handle.meta.entry, describe_end(handle.meta, &state, exit));
@@ -421,14 +434,22 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     }
 }
 
-fn state_from_result(result: StepResult) -> (RunState, u16) {
+fn state_from_result(meta: &FlowMeta, step: u16, result: StepResult) -> (RunState, u16) {
     match result {
         StepResult::Await { calls, next } => {
-            let calls = capture_all(calls);
+            let calls = capture_all(meta, next.step, calls);
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, 0)
         }
-        StepResult::Forward(p, exit) => (RunState::Finished(RunOutcome::Forwarded(capture(p.build()))), exit),
+        StepResult::Forward(p, exit) => {
+            let forward = meta.gas.get(step as usize).map_or(0, |g| g.forward);
+            (
+                RunState::Finished(RunOutcome::Forwarded(capture(
+                    p.build_with_min_gas(Gas::from_gas(forward)),
+                ))),
+                exit,
+            )
+        }
         StepResult::Done(v, exit) => (RunState::Finished(RunOutcome::Done(v)), exit),
         StepResult::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), exit),
     }
@@ -493,7 +514,7 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
             catch_unwind(AssertUnwindSafe(|| (handle.resume)(&mut inner.contract, next.clone(), results)));
         match res {
             Ok(result) => {
-                let (state, exit) = state_from_result(result);
+                let (state, exit) = state_from_result(handle.meta, step, result);
                 line.push_str(&format!(" -> {}", describe_end(handle.meta, &state, exit)));
                 inner.runs[id].state = state;
                 None

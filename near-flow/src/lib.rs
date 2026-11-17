@@ -77,6 +77,32 @@ macro_rules! join {
     };
 }
 
+/// The least gas the current step's own receipt needs, for work profiling
+/// can't see the worst case of (a loop over stored data, say). A floor: the
+/// reserved gas is the larger of the profiled bound and the step's hints,
+/// summed. The value must be a constant.
+///
+/// ```ignore
+/// near_flow::gas_hint!(Gas::from_tgas(MAX_ITEMS * 2));
+/// ```
+#[macro_export]
+macro_rules! gas_hint {
+    ($gas:expr $(,)?) => {
+        const _: $crate::__private::near_sdk::Gas = $gas;
+    };
+}
+
+/// Reserves exactly this much gas for the current step's own receipt,
+/// ignoring `flow-gas.lock` and any [`gas_hint!`]: for when the profiled bound
+/// is wrong, or with `#[flows(gas = "manual")]`. Several overrides in one
+/// step add up. The value must be a constant.
+#[macro_export]
+macro_rules! gas_override {
+    ($gas:expr $(,)?) => {
+        const _: $crate::__private::near_sdk::Gas = $gas;
+    };
+}
+
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{

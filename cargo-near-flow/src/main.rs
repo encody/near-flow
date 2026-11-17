@@ -33,7 +33,7 @@ enum NearFlow {
 #[derive(clap::Args)]
 struct Args {
     /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none (for CI).
+    /// none, or uses more than its gas hint (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
@@ -121,10 +121,15 @@ fn run(args: Args) -> Result<(), String> {
         };
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
         let existing = load(&path)?;
+        let weak = near_flow_profile::weak_hints(&observations);
         if args.check {
             let lock = existing.unwrap_or_else(Lockfile::new);
             violations.extend(lock.violations(&observations).into_iter().map(|v| format!("{package}: {v}")));
+            violations.extend(weak.into_iter().map(|w| format!("{package}: {w}")));
             continue;
+        }
+        for w in weak {
+            eprintln!("warning: {package}: {w}");
         }
         let created = existing.is_none();
         let mut lock = existing.unwrap_or_else(Lockfile::new);
@@ -143,7 +148,8 @@ fn run(args: Args) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{} measurement(s) exceed {FILE_NAME}; rerun without `--check` to update it:\n  {}",
+        "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise gas hints below their \
+         measured usage:\n  {}",
         violations.len(),
         violations.join("\n  ")
     ))

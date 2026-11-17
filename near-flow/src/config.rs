@@ -19,9 +19,10 @@ pub const ENTRY_GAS: Gas = Gas::from_tgas(10);
 /// results up to their cap, the step's code and scheduling the next call.
 /// Its static reservation adds the most expensive path after it.
 pub const RESUME_GAS: Gas = Gas::from_tgas(10);
-/// Gas weight of each resume step. Resume steps fund every later step, so
-/// they get a larger share of unused gas than a single call.
-pub const RESUME_WEIGHT: u64 = 2;
+/// Gas weight of each resume step. None: its static gas already covers the
+/// rest of its path, so unused gas goes to the calls, including those built
+/// with near-sdk's builder, whose only gas near-flow can add is that share.
+pub const RESUME_WEIGHT: u64 = 0;
 
 /// Static gas reserved for each finalizer: reading the step's outcome and
 /// releasing locks. The outermost finalizer also gets [`REJECT_GAS`], to
@@ -33,6 +34,12 @@ pub const WRAP_GAS: Gas = Gas::from_tgas(3);
 
 /// Gas for the `__flow_reject` receipt, which only panics.
 pub const REJECT_GAS: Gas = Gas::from_tgas(3);
+
+/// The execution fee a receipt's creator prepays for each function-call
+/// receipt it creates, on top of the static gas it attaches: receipt creation
+/// (0.108 Tgas) and a function call (0.78 Tgas since protocol version 66), plus
+/// 2.2 Mgas per argument byte, covered up to about 50 KB.
+pub const RECEIPT_GAS: Gas = Gas::from_tgas(1);
 
 /// Default cap on the length of a call result. Longer results are
 /// [`crate::Unreadable::TooLong`]. Override it per contract

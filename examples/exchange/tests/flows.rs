@@ -287,6 +287,6 @@ fn awaited_calls_use_near_sdk_encoding_and_settings() {
     let run = t.start(|c| c.withdraw(token(), U128(60)));
     let call = &run.pending_calls()[0];
     assert_eq!(call.deposit, 1);
-    assert_eq!(call.static_gas, 0);
+    assert_eq!(call.static_gas, near_sdk::Gas::from_tgas(5).as_gas(), "the call's gas hint");
     assert_eq!(call.gas_weight, 1);
 }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "flow-gas.lock";
 
 /// Lockfile format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
@@ -29,13 +29,18 @@ pub const OUT_ENV: &str = "NEAR_FLOW_PROFILE";
 /// profiling. It implies `trace`, so bounds hold for traced deployments.
 pub const CONTRACT_FEATURE: &str = "near-flow/profile";
 
-/// Prefix of the tag line near-flow's `profile` feature writes in every
+/// Prefix of the tag lines near-flow's `profile` feature writes in every
 /// generated receipt.
 pub const TAG_PREFIX: &str = "near-flow-profile: ";
 
 /// Whether this process runs under `cargo near-flow profile`.
 pub fn profiling() -> bool {
     std::env::var_os(OUT_ENV).is_some()
+}
+
+/// A step's layout hash as the lockfile and tag lines spell it.
+pub fn layout_hex(layout: u64) -> String {
+    format!("{layout:016x}")
 }
 
 /// Per-step gas bounds of one contract crate, in gas units.
@@ -48,20 +53,21 @@ pub struct Lockfile {
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct FlowGas {
-    /// The entry receipt (step 0).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<u64>,
-    /// Keyed by step number.
+    /// Keyed by step number; step 0 is the entry receipt.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub steps: BTreeMap<String, StepGas>,
 }
 
-/// Bounds for the receipts around one resume step.
+/// Bounds for one step's receipt and the receipts around it.
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct StepGas {
-    /// The resume receipt.
+    /// Hash of the step's code when it was measured. The macro ignores the
+    /// bounds when it no longer matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume: Option<u64>,
+    pub layout: Option<String>,
+    /// The step's own receipt: the entry for step 0, else its resume receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<u64>,
     /// The finalizer after the resume receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalize: Option<u64>,
@@ -69,9 +75,19 @@ pub struct StepGas {
     /// receipt and every receipt it causes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<u64>,
-    /// A call this step forwards to, with every receipt it causes.
+    /// Indices into `calls` of calls built with near-sdk's builder
+    /// (`.returns::<R>()` and friends), whose static gas near-flow can't set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prebuilt: Vec<usize>,
+    /// Calls this step's receipt detaches, in order, with every receipt each
+    /// one causes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<u64>,
+    /// A call this step's receipt forwards to, with every receipt it causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_prebuilt: bool,
 }
 
 #[derive(Debug)]
@@ -98,7 +114,7 @@ impl Lockfile {
         let lock: Lockfile = toml::from_str(text).map_err(|e| ParseError(e.to_string()))?;
         if lock.version != VERSION {
             return Err(ParseError(format!(
-                "unsupported {FILE_NAME} version {} (expected {VERSION})",
+                "unsupported {FILE_NAME} version {} (expected {VERSION}); regenerate it with `cargo near-flow profile`",
                 lock.version
             )));
         }
@@ -116,27 +132,42 @@ impl Lockfile {
 
     /// Replaces the bounds of every measured item with the worst
     /// observation plus `margin_percent`. Items not observed keep their
-    /// bounds.
+    /// bounds, unless their step's layout changed: then the step's old bounds
+    /// are dropped.
     pub fn apply(&mut self, observations: &[Observation], margin_percent: u64) {
-        for (key, gas) in worst(observations) {
-            let bound = with_margin(gas, margin_percent);
-            let flow = self.flows.entry(key.flow.clone()).or_default();
-            if key.measured == Measured::Entry {
-                flow.entry = Some(bound);
-                continue;
+        for o in observations {
+            let Some(layout) = &o.layout else { continue };
+            let step =
+                self.flows.entry(o.flow.clone()).or_default().steps.entry(o.step.to_string()).or_default();
+            if step.layout.as_ref() != Some(layout) {
+                *step = StepGas { layout: Some(layout.clone()), ..Default::default() };
             }
-            let step = flow.steps.entry(key.step.to_string()).or_default();
+        }
+        for (key, worst) in worst(observations) {
+            let bound = with_margin(worst.gas, margin_percent);
+            let step = self
+                .flows
+                .entry(key.flow.clone())
+                .or_default()
+                .steps
+                .entry(key.step.to_string())
+                .or_default();
             match key.measured {
-                Measured::Entry => {}
-                Measured::Resume => step.resume = Some(bound),
+                Measured::Receipt => step.receipt = Some(bound),
                 Measured::Finalize => step.finalize = Some(bound),
-                Measured::Forward => step.forward = Some(bound),
-                Measured::Call { index } => {
-                    if step.calls.len() <= index {
-                        step.calls.resize(index + 1, 0);
-                    }
-                    step.calls[index] = bound;
+                Measured::Forward => {
+                    step.forward = Some(bound);
+                    step.forward_prebuilt = worst.prebuilt;
                 }
+                Measured::Call { index } => {
+                    set_index(&mut step.calls, index, bound);
+                    step.prebuilt.retain(|&i| i != index);
+                    if worst.prebuilt {
+                        step.prebuilt.push(index);
+                        step.prebuilt.sort_unstable();
+                    }
+                }
+                Measured::Detached { index } => set_index(&mut step.detached, index, bound),
             }
         }
     }
@@ -144,15 +175,16 @@ impl Lockfile {
     /// Observations above their locked bound, or with no bound at all.
     pub fn violations(&self, observations: &[Observation]) -> Vec<String> {
         let mut out = Vec::new();
-        for (key, gas) in worst(observations) {
+        for (key, worst) in worst(observations) {
             let step = self.step(&key.flow, key.step);
             let bound = match key.measured {
-                Measured::Entry => self.flows.get(&key.flow).and_then(|f| f.entry),
-                Measured::Resume => step.and_then(|s| s.resume),
+                Measured::Receipt => step.and_then(|s| s.receipt),
                 Measured::Finalize => step.and_then(|s| s.finalize),
                 Measured::Forward => step.and_then(|s| s.forward),
                 Measured::Call { index } => step.and_then(|s| s.calls.get(index).copied()),
+                Measured::Detached { index } => step.and_then(|s| s.detached.get(index).copied()),
             };
+            let gas = worst.gas;
             match bound {
                 Some(b) if gas <= b => {}
                 Some(b) => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
@@ -161,6 +193,30 @@ impl Lockfile {
         }
         out
     }
+}
+
+/// Gas hints below the gas actually used: they have no effect, and suggest
+/// the hint is wrong.
+pub fn weak_hints(observations: &[Observation]) -> Vec<String> {
+    worst(observations)
+        .into_iter()
+        .filter_map(|(key, worst)| {
+            let hint = worst.hint?;
+            (hint < worst.gas).then(|| {
+                format!(
+                    "{key}: gas hint of {hint} is below the {} gas it used, so it has no effect",
+                    worst.gas
+                )
+            })
+        })
+        .collect()
+}
+
+fn set_index(v: &mut Vec<u64>, index: usize, value: u64) {
+    if v.len() <= index {
+        v.resize(index + 1, 0);
+    }
+    v[index] = value;
 }
 
 fn with_margin(gas: u64, margin_percent: u64) -> u64 {
@@ -177,22 +233,32 @@ struct Key {
 
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (flow, step) = (&self.flow, self.step);
         match self.measured {
-            Measured::Entry => write!(f, "flow `{}` entry", self.flow),
-            Measured::Resume => write!(f, "flow `{}` step {} resume", self.flow, self.step),
-            Measured::Finalize => write!(f, "flow `{}` step {} finalizer", self.flow, self.step),
-            Measured::Forward => write!(f, "flow `{}` step {} forwarded call", self.flow, self.step),
-            Measured::Call { index } => write!(f, "flow `{}` step {} call {index}", self.flow, self.step),
+            Measured::Receipt if step == 0 => write!(f, "flow `{flow}` entry"),
+            Measured::Receipt => write!(f, "flow `{flow}` step {step} resume"),
+            Measured::Finalize => write!(f, "flow `{flow}` step {step} finalizer"),
+            Measured::Forward => write!(f, "flow `{flow}` step {step} forwarded call"),
+            Measured::Call { index } => write!(f, "flow `{flow}` step {step} call {index}"),
+            Measured::Detached { index } => write!(f, "flow `{flow}` step {step} detached call {index}"),
         }
     }
 }
 
-fn worst(observations: &[Observation]) -> BTreeMap<Key, u64> {
-    let mut out: BTreeMap<Key, u64> = BTreeMap::new();
+struct Worst {
+    gas: u64,
+    hint: Option<u64>,
+    prebuilt: bool,
+}
+
+fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
+    let mut out: BTreeMap<Key, Worst> = BTreeMap::new();
     for o in observations {
         let key = Key { flow: o.flow.clone(), step: o.step, measured: o.measured };
-        let slot = out.entry(key).or_default();
-        *slot = (*slot).max(o.gas);
+        let w = out.entry(key).or_insert(Worst { gas: 0, hint: None, prebuilt: false });
+        w.gas = w.gas.max(o.gas);
+        w.hint = w.hint.max(o.hint);
+        w.prebuilt |= o.prebuilt;
     }
     out
 }
@@ -207,39 +273,55 @@ pub struct Observation {
     pub step: u16,
     pub measured: Measured,
     pub gas: u64,
+    /// The step's layout hash (on [`Measured::Receipt`] only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// The gas hint that applied to this item, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<u64>,
+    /// A call built with near-sdk's builder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prebuilt: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Measured {
-    Entry,
-    Resume,
+    Receipt,
     Finalize,
     Call { index: usize },
+    Detached { index: usize },
     Forward,
 }
 
-/// What a generated receipt's tag line says it is.
+/// One tag line: `near-flow-profile: <package> <flow> <kind> <step>
+/// [<key>=<value>]...`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
     pub package: String,
     pub flow: String,
     pub kind: TagKind,
     pub step: u16,
-    /// For a resume receipt: how many awaited results it reads.
-    pub calls: usize,
+    fields: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagKind {
+    /// The entry receipt began: `layout`, `hint`.
     Entry,
+    /// A resume receipt began: `layout`, `hint`.
     Resume,
     Finalize,
+    /// What a step's receipt created, in order: `detached` calls, then either
+    /// `calls` awaited calls (resuming into step `next`) or a `forward`ed
+    /// call. Also `prebuilt` (indices into the calls), `forward_prebuilt`,
+    /// and per-item hints `call_hints`, `detached_hints`, `forward_hint`
+    /// (0: no hint).
+    Schedule,
     Wrap,
 }
 
 impl Tag {
-    /// Parses `near-flow-profile: <package> <flow> <kind> <step> <calls>`.
     pub fn parse(line: &str) -> Option<Tag> {
         let mut parts = line.strip_prefix(TAG_PREFIX)?.split(' ');
         let package = parts.next()?.to_owned();
@@ -248,13 +330,31 @@ impl Tag {
             "entry" => TagKind::Entry,
             "resume" => TagKind::Resume,
             "finalize" => TagKind::Finalize,
+            "schedule" => TagKind::Schedule,
             "wrap" => TagKind::Wrap,
             _ => return None,
         };
         let step = parts.next()?.parse().ok()?;
-        let calls = parts.next()?.parse().ok()?;
-        Some(Tag { package, flow, kind, step, calls })
+        let fields =
+            parts.filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        Some(Tag { package, flow, kind, step, fields })
     }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).map(String::as_str)
+    }
+
+    fn number(&self, key: &str) -> u64 {
+        self.get(key).and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
+    fn numbers(&self, key: &str) -> Vec<u64> {
+        self.get(key).map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default()
+    }
+}
+
+fn hint(value: u64) -> Option<u64> {
+    (value != 0).then_some(value)
 }
 
 /// One receipt's execution outcome, as far as profiling needs it.
@@ -270,7 +370,6 @@ pub struct Receipt {
 /// Measures every generated receipt among one transaction's receipts.
 pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
     let by_id: HashMap<[u8; 32], &Receipt> = receipts.iter().map(|r| (r.id, r)).collect();
-    let tag_of = |r: &Receipt| r.logs.iter().find_map(|l| Tag::parse(l));
     let subtree = |id: &[u8; 32]| -> u64 {
         let mut total = 0u64;
         let mut stack = vec![*id];
@@ -285,37 +384,57 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
 
     let mut out = Vec::new();
     for r in receipts {
-        let Some(tag) = tag_of(r) else { continue };
-        let observation = |step: u16, measured: Measured, gas: u64| Observation {
-            package: tag.package.clone(),
-            flow: tag.flow.clone(),
-            step,
-            measured,
-            gas,
-        };
-        match tag.kind {
-            TagKind::Entry => out.push(observation(0, Measured::Entry, r.gas_burnt)),
-            TagKind::Resume => out.push(observation(tag.step, Measured::Resume, r.gas_burnt)),
-            TagKind::Finalize => out.push(observation(tag.step, Measured::Finalize, r.gas_burnt)),
-            TagKind::Wrap => continue,
-        }
-        if tag.kind == TagKind::Finalize {
-            continue;
-        }
-        // A step schedules its awaited calls, then their resume receipt; a
-        // forwarded call, then `__flow_wrap`.
-        for (i, child) in r.children.iter().enumerate() {
-            let Some(child_tag) = by_id.get(child).and_then(|c| tag_of(c)) else { continue };
-            match child_tag.kind {
-                TagKind::Resume if child_tag.flow == tag.flow && i >= child_tag.calls => {
-                    for (index, call) in r.children[i - child_tag.calls..i].iter().enumerate() {
-                        out.push(observation(child_tag.step, Measured::Call { index }, subtree(call)));
+        for tag in r.logs.iter().filter_map(|l| Tag::parse(l)) {
+            let observation = |step: u16, measured: Measured, gas: u64| Observation {
+                package: tag.package.clone(),
+                flow: tag.flow.clone(),
+                step,
+                measured,
+                gas,
+                layout: None,
+                hint: None,
+                prebuilt: false,
+            };
+            match tag.kind {
+                TagKind::Entry | TagKind::Resume => out.push(Observation {
+                    layout: tag.get("layout").map(str::to_owned),
+                    hint: hint(tag.number("hint")),
+                    ..observation(tag.step, Measured::Receipt, r.gas_burnt)
+                }),
+                TagKind::Finalize => out.push(observation(tag.step, Measured::Finalize, r.gas_burnt)),
+                TagKind::Wrap => {}
+                TagKind::Schedule => {
+                    let mut children = r.children.iter();
+                    let detached_hints = tag.numbers("detached_hints");
+                    for index in 0..tag.number("detached") as usize {
+                        let Some(child) = children.next() else { break };
+                        out.push(Observation {
+                            hint: hint(detached_hints.get(index).copied().unwrap_or(0)),
+                            ..observation(tag.step, Measured::Detached { index }, subtree(child))
+                        });
+                    }
+                    if tag.number("forward") == 1 {
+                        if let Some(child) = children.next() {
+                            out.push(Observation {
+                                hint: hint(tag.number("forward_hint")),
+                                prebuilt: tag.number("forward_prebuilt") == 1,
+                                ..observation(tag.step, Measured::Forward, subtree(child))
+                            });
+                        }
+                        continue;
+                    }
+                    let next = tag.number("next") as u16;
+                    let prebuilt = tag.numbers("prebuilt");
+                    let call_hints = tag.numbers("call_hints");
+                    for index in 0..tag.number("calls") as usize {
+                        let Some(child) = children.next() else { break };
+                        out.push(Observation {
+                            hint: hint(call_hints.get(index).copied().unwrap_or(0)),
+                            prebuilt: prebuilt.contains(&(index as u64)),
+                            ..observation(next, Measured::Call { index }, subtree(child))
+                        });
                     }
                 }
-                TagKind::Wrap if i >= 1 => {
-                    out.push(observation(tag.step, Measured::Forward, subtree(&r.children[i - 1])));
-                }
-                _ => {}
             }
         }
     }
@@ -370,45 +489,82 @@ pub fn read(path: &std::path::Path) -> std::io::Result<Vec<Observation>> {
 mod tests {
     use super::*;
 
-    fn receipt(id: u8, log: Option<&str>, children: &[u8], gas: u64) -> Receipt {
+    fn receipt(id: u8, logs: &[&str], children: &[u8], gas: u64) -> Receipt {
         Receipt {
             id: [id; 32],
-            logs: log.map(|l| vec![l.to_owned()]).unwrap_or_default(),
+            logs: logs.iter().map(|l| (*l).to_owned()).collect(),
             children: children.iter().map(|&c| [c; 32]).collect(),
             gas_burnt: gas,
         }
     }
 
     fn obs(flow: &str, step: u16, measured: Measured, gas: u64) -> Observation {
-        Observation { package: "pkg".into(), flow: flow.into(), step, measured, gas }
+        Observation {
+            package: "pkg".into(),
+            flow: flow.into(),
+            step,
+            measured,
+            gas,
+            layout: None,
+            hint: None,
+            prebuilt: false,
+        }
     }
 
     #[test]
-    fn observes_steps_calls_and_forwards() {
+    fn observes_steps_calls_detached_and_forwards() {
         // entry(1) -> [detached(2), call a(3) -> callee child(4), call b(5), resume(6), finalize(7)]
         // resume(6) -> [forwarded(8), wrap(9)]
         let receipts = vec![
-            receipt(1, Some("near-flow-profile: pkg f entry 0 0"), &[2, 3, 5, 6, 7], 10),
-            receipt(2, None, &[], 1000),
-            receipt(3, None, &[4], 20),
-            receipt(4, None, &[], 5),
-            receipt(5, None, &[], 30),
-            receipt(6, Some("near-flow-profile: pkg f resume 1 2"), &[8, 9], 40),
-            receipt(7, Some("near-flow-profile: pkg f finalize 1 0"), &[], 50),
-            receipt(8, None, &[], 60),
-            receipt(9, Some("near-flow-profile: - - wrap 0 0"), &[], 3),
+            receipt(
+                1,
+                &[
+                    "near-flow-profile: pkg f entry 0 layout=00000000000000aa hint=7",
+                    "near-flow-profile: pkg f schedule 0 next=1 calls=2 prebuilt=1 detached=1 forward=0 call_hints=0,9 detached_hints=0",
+                ],
+                &[2, 3, 5, 6, 7],
+                10,
+            ),
+            receipt(2, &[], &[], 1000),
+            receipt(3, &[], &[4], 20),
+            receipt(4, &[], &[], 5),
+            receipt(5, &[], &[], 30),
+            receipt(
+                6,
+                &[
+                    "near-flow-profile: pkg f resume 1 layout=00000000000000bb",
+                    "near-flow-profile: pkg f schedule 1 detached=0 forward=1 forward_prebuilt=1 forward_hint=70",
+                ],
+                &[8, 9],
+                40,
+            ),
+            receipt(7, &["near-flow-profile: pkg f finalize 1"], &[], 50),
+            receipt(8, &[], &[], 60),
+            receipt(9, &["near-flow-profile: - - wrap 0"], &[], 3),
         ];
         let mut got = observe(&receipts);
         got.sort_by_key(|o| (o.step, o.measured));
+        let mut entry = obs("f", 0, Measured::Receipt, 10);
+        entry.layout = Some("00000000000000aa".into());
+        entry.hint = Some(7);
+        let mut resume = obs("f", 1, Measured::Receipt, 40);
+        resume.layout = Some("00000000000000bb".into());
+        let mut call_b = obs("f", 1, Measured::Call { index: 1 }, 30);
+        call_b.hint = Some(9);
+        call_b.prebuilt = true;
+        let mut forward = obs("f", 1, Measured::Forward, 60);
+        forward.hint = Some(70);
+        forward.prebuilt = true;
         assert_eq!(
             got,
             vec![
-                obs("f", 0, Measured::Entry, 10),
-                obs("f", 1, Measured::Resume, 40),
+                entry,
+                obs("f", 0, Measured::Detached { index: 0 }, 1000),
+                resume,
                 obs("f", 1, Measured::Finalize, 50),
                 obs("f", 1, Measured::Call { index: 0 }, 25),
-                obs("f", 1, Measured::Call { index: 1 }, 30),
-                obs("f", 1, Measured::Forward, 60),
+                call_b,
+                forward,
             ]
         );
     }
@@ -416,36 +572,60 @@ mod tests {
     #[test]
     fn apply_takes_the_worst_plus_margin_and_round_trips() {
         let mut lock = Lockfile::new();
+        let mut receipt = obs("f", 1, Measured::Receipt, 7);
+        receipt.layout = Some("01".into());
+        let mut call = obs("f", 1, Measured::Call { index: 1 }, 10);
+        call.prebuilt = true;
         lock.apply(
             &[
-                obs("f", 0, Measured::Entry, 100),
-                obs("f", 0, Measured::Entry, 200),
-                obs("f", 1, Measured::Call { index: 1 }, 10),
-                obs("f", 1, Measured::Resume, 7),
+                obs("f", 0, Measured::Receipt, 100),
+                obs("f", 0, Measured::Receipt, 200),
+                call,
+                receipt.clone(),
             ],
             20,
         );
-        assert_eq!(lock.flows["f"].entry, Some(240));
+        assert_eq!(lock.step("f", 0).unwrap().receipt, Some(240));
         let step = lock.step("f", 1).unwrap();
         assert_eq!(step.calls, vec![0, 12]);
-        assert_eq!(step.resume, Some(9));
+        assert_eq!(step.prebuilt, vec![1]);
+        assert_eq!(step.receipt, Some(9));
+        assert_eq!(step.layout.as_deref(), Some("01"));
         assert_eq!(Lockfile::parse(&lock.render()).unwrap(), lock);
+
+        // A new layout drops the step's old bounds.
+        receipt.layout = Some("02".into());
+        lock.apply(&[receipt], 0);
+        let step = lock.step("f", 1).unwrap();
+        assert!(step.calls.is_empty());
+        assert_eq!((step.layout.as_deref(), step.receipt), (Some("02"), Some(7)));
     }
 
     #[test]
     fn violations_report_overruns_and_missing_bounds() {
         let mut lock = Lockfile::new();
-        lock.apply(&[obs("f", 1, Measured::Resume, 100)], 0);
-        let v = lock.violations(&[obs("f", 1, Measured::Resume, 101), obs("f", 1, Measured::Finalize, 1)]);
+        lock.apply(&[obs("f", 1, Measured::Receipt, 100)], 0);
+        let v = lock.violations(&[obs("f", 1, Measured::Receipt, 101), obs("f", 1, Measured::Finalize, 1)]);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("over its bound of 100"), "{}", v[0]);
         assert!(v[1].contains("no bound"), "{}", v[1]);
-        assert!(lock.violations(&[obs("f", 1, Measured::Resume, 100)]).is_empty());
+        assert!(lock.violations(&[obs("f", 1, Measured::Receipt, 100)]).is_empty());
+    }
+
+    #[test]
+    fn weak_hints_are_those_below_measured_usage() {
+        let mut low = obs("f", 1, Measured::Call { index: 0 }, 50);
+        low.hint = Some(40);
+        let mut high = obs("f", 2, Measured::Receipt, 50);
+        high.hint = Some(60);
+        let weak = weak_hints(&[low, high]);
+        assert_eq!(weak.len(), 1, "{weak:?}");
+        assert!(weak[0].contains("step 1 call 0: gas hint of 40 is below the 50 gas it used"), "{}", weak[0]);
     }
 
     #[test]
     fn rejects_other_versions() {
-        assert!(Lockfile::parse("version = 2\n").is_err());
-        assert!(Lockfile::parse("version = 1\n").is_ok());
+        assert!(Lockfile::parse("version = 1\n").is_err());
+        assert!(Lockfile::parse("version = 2\n").is_ok());
     }
 }

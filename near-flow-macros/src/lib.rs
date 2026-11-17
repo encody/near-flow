@@ -4,6 +4,7 @@ mod analysis;
 mod ext;
 mod flows;
 mod gas;
+mod hints;
 mod lower;
 
 use proc_macro::TokenStream;

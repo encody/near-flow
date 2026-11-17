@@ -1,39 +1,47 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 1
+version = 2
 
-[flows.read_then_forward]
-entry = 3176297316358
+[flows.read_then_forward.steps.0]
+layout = "85e75c514980d19a"
+receipt = 3277875665092
 
 [flows.read_then_forward.steps.1]
-resume = 2692831410886
-finalize = 1907237015159
+layout = "f637737f4c9513b8"
+receipt = 2795992563152
+finalize = 1914195548589
 calls = [1662830361405]
 forward = 1662830361405
 
-[flows.reserve_and_check]
-entry = 3739283804448
+[flows.reserve_and_check.steps.0]
+layout = "fc7c87d471854592"
+receipt = 3840621278236
 
 [flows.reserve_and_check.steps.1]
-resume = 2149855034615
-finalize = 2282255462280
+layout = "8e1534f8ba54d3c9"
+receipt = 2229692648999
+finalize = 2289213995710
 calls = [1662830361405]
 
-[flows.three_reads]
-entry = 3166264521334
+[flows.three_reads.steps.0]
+layout = "a43e7472287d2777"
+receipt = 3265633924720
 
 [flows.three_reads.steps.1]
-resume = 3212350845078
-finalize = 1493604606350
+layout = "88fd6a12b6cddb2b"
+receipt = 3310669697080
+finalize = 1500565114394
 calls = [1662830361405]
 
 [flows.three_reads.steps.2]
-resume = 3209899612809
-finalize = 1435364830960
+layout = "b28aba993f4c9abd"
+receipt = 3308277703242
+finalize = 1442325339004
 calls = [1662830361405]
 
 [flows.three_reads.steps.3]
-resume = 1764969180468
-finalize = 1435364830960
+layout = "0e62f68b73a3cd7c"
+receipt = 1842577116053
+finalize = 1442325339004
 calls = [1662830361405]

@@ -100,23 +100,46 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   Without the feature the tracing code and strings are compiled out. Features unify
   across one `cargo build`, so build a traced contract on its own.
-- **Gas.** Every flow has a budget: the prepaid gas its most expensive path needs, finalizers
-  included. The entry method checks it before step 0 runs, so an underfunded transaction
-  fails at once. A flow whose budget exceeds the protocol's 1 PGas limit doesn't compile. Each resume step's
-  static gas covers the rest of its path, and each awaited call gets at least its measured
-  gas, plus NEP-264 weights for unused gas. The bounds come from `flow-gas.lock` beside the
-  contract's `Cargo.toml`, and from the defaults in `near_flow::config` for steps it doesn't
-  cover. With a lockfile present, a flow with uncovered steps gets a compile warning.
+- **Gas.** Every flow has a budget: the prepaid gas its most expensive path needs, including
+  finalizers and the execution fee of every receipt it creates. The entry method checks it
+  before step 0 runs, so an underfunded transaction fails at once, naming the budget. A flow
+  whose budget exceeds the protocol's 1 PGas limit doesn't compile. Each resume step's static
+  gas covers the rest of its path; awaited, forwarded and detached calls get their measured
+  gas as static gas. Calls built with near-sdk's builder (`.returns::<R>()` and friends) keep
+  the static gas set there, so their measured gas is reserved as a share of the receipt's
+  unused gas, which near-flow's own receipts don't take.
 
-  `cargo near-flow profile [--check] [--margin <percent>] [-- <cargo test arguments>]` runs
-  `cargo test` with profiling on and writes each profiled crate's lockfile: the worst gas
-  observed per receipt, plus a margin (20% by default). `--check` writes nothing and fails
-  if a measurement exceeds its bound, for CI. In this repository:
-  `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox tests must cooperate: build the
-  contracts with `--features near-flow/profile` when `near_flow_profile::profiling()` is
-  true, and pass every transaction result to `near_flow_profile::record` (see
-  `examples/sandbox-tests`). The `profile` feature implies `trace`, so the bounds hold for
-  traced deployments.
+  The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
+  `cargo near-flow profile [--check] [--margin <percent>] [-- <cargo test arguments>]`. It runs
+  `cargo test` with profiling on and records, per receipt, the worst gas observed plus a
+  margin (20% by default), with a hash of each step's code. Bounds whose step has changed
+  since are ignored, and the flow gets a compile warning, as it does for receipts the tests
+  never reach (they use the defaults in `near_flow::config`). `--check` writes nothing and
+  fails if a measurement exceeds its bound or a gas hint, for CI. In this repository:
+  `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
+  tests must cooperate: build the contracts with `--features near-flow/profile` when
+  `near_flow_profile::profiling()` is true, and pass every transaction result to
+  `near_flow_profile::record` (see `examples/sandbox-tests`). The `profile` feature implies
+  `trace`, so the bounds hold for traced deployments. A wasm build of a contract with no
+  lockfile fails until it is profiled or opts out (below).
+
+  Where profiling can't see the worst case, set gas at the cost site. Values must be
+  constants (`Gas::from_tgas(5)`, `MAX_ITEMS * PER_ITEM`):
+
+  | Setting | Applies to | Effect |
+  | --- | --- | --- |
+  | `.gas_hint(g)` | a call | at least `g`: the larger of `g` and the profiled bound |
+  | `.gas_override(g)` | a call | exactly `g`, whatever was profiled |
+  | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` (hints in a step add up) |
+  | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` (overrides in a step add up) |
+
+  A call's setting counts in the budget when it is written in the awaited, forwarded or
+  detached expression itself (in `join!(..)`, per argument).
+
+  `#[near_flow::flows(gas = "manual")]` opts a contract out of the lockfile: nothing is
+  profiled or required, and gas comes from overrides, hints and `near_flow::config`'s
+  defaults. Each awaited, forwarded or detached call without a hint or override gets a
+  compile warning, since it would only get leftover gas.
 - **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
   off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
   calls are read back from near-sdk's mocked receipts. `t.trace()` / `t.print_trace()`
@@ -139,10 +162,11 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - `self` is reloaded from storage after every `.await`.
 - Flows return JSON. The failure message for `Err(e)` uses `Display` if `E` implements it
   and `Debug` otherwise.
-- Gas profiling measures what the tests exercise: decoding a result at its full length
-  cap, a `.forward()` from step 0, and calls whose static gas is set with `.gas(..)` above
-  their measured bound aren't covered by the budget. Calls built on near-sdk's builder
-  (`.returns::<R>()` and friends) keep the static gas set there. After
+- Gas profiling measures what the tests exercise; use gas hints for the rest. Not covered by
+  the budget: decoding a result at its full length cap, a call's `.gas(..)` above its
+  reserved gas, a gas setting on a call that isn't written in the awaited, forwarded or
+  detached expression, and weights other than the default 1 on calls a receipt makes beside
+  one built with near-sdk's builder. Receipt fees assume arguments under about 50 KB. After
   `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
   that cargo rebuilds it whenever the lockfile changes.
 - These ADR items are not implemented yet: legacy step layouts (`#[flow(legacy)]`),

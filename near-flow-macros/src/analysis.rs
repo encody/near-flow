@@ -417,8 +417,9 @@ pub struct Rewriter {
     pub exits: Exits,
     /// The segment being lowered, set by the lowerer.
     pub segment: std::rc::Rc<std::cell::Cell<u16>>,
-    /// Segments containing a `.forward()` exit.
-    pub forwards: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<u16>>>,
+    /// Per segment containing a `.forward()` exit: each one's gas settings.
+    pub forwards:
+        std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<u16, Vec<crate::hints::CallGas>>>>,
 }
 
 pub type Exits = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
@@ -445,9 +446,6 @@ impl Rewriter {
     /// Index of an exit in the table (deduplicated, so both lowering passes
     /// agree).
     pub fn exit_index(&self, kind: &str, span: Span) -> u16 {
-        if kind == "forward" {
-            self.forwards.borrow_mut().insert(self.segment.get());
-        }
         let entry = (kind.to_owned(), location(span));
         let mut exits = self.exits.borrow_mut();
         let i = exits.iter().position(|e| *e == entry).unwrap_or_else(|| {
@@ -478,6 +476,8 @@ impl Rewriter {
         if m.method != "forward" || !m.args.is_empty() {
             return None;
         }
+        let gas = crate::hints::call_gas(&m.receiver);
+        self.forwards.borrow_mut().entry(self.segment.get()).or_default().push(gas);
         let mut value = value.clone();
         if let Expr::MethodCall(m) = &mut value {
             self.rw_expr(&mut m.receiver);

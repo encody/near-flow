@@ -25,6 +25,7 @@ use syn::{Expr, Pat, Stmt};
 use crate::analysis::{
     cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, Rewriter,
 };
+use crate::hints::{CallGas, StepSetting};
 
 pub struct Param {
     pub ident: Ident,
@@ -69,14 +70,25 @@ pub struct Segment {
 
 /// Where control can go from a segment without another receipt boundary in
 /// between, other than ending the flow.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Edges {
     /// Segments resumed after an `.await` in this segment.
     pub awaits: Vec<u16>,
     /// Join segments this segment jumps to (in the same receipt).
     pub joins: Vec<u16>,
-    /// Whether this segment may end with `.forward()`.
-    pub forwards: bool,
+    /// Each `.forward()` this segment may end with.
+    pub forwards: Vec<CallGas>,
+    /// The segment's `gas_hint!` statements.
+    pub hints: Vec<Expr>,
+    /// The segment's `gas_override!` statements.
+    pub overrides: Vec<Expr>,
+    /// The calls awaited to resume into this segment.
+    pub calls: Vec<CallGas>,
+    /// The segment's `.detach()` calls.
+    pub detached: Vec<CallGas>,
+    /// The segment's code and the `.await` it resumes from, for its layout
+    /// hash.
+    pub code: String,
 }
 
 pub struct Lowered {
@@ -99,6 +111,10 @@ struct Lowerer<'a> {
     join_labels: Vec<Option<u16>>,
     /// Per segment: awaited successors and join labels jumped to.
     edges: Vec<(Vec<u16>, Vec<usize>)>,
+    step_hints: Vec<Vec<Expr>>,
+    step_overrides: Vec<Vec<Expr>>,
+    operands: Vec<Option<Expr>>,
+    detaches: Vec<Vec<CallGas>>,
     current: u16,
     awaits: usize,
     errors: Vec<syn::Error>,
@@ -165,6 +181,10 @@ impl<'a> Lowerer<'a> {
     fn alloc_segment(&mut self) -> u16 {
         self.segments.push(None);
         self.edges.push(Default::default());
+        self.step_hints.push(Vec::new());
+        self.step_overrides.push(Vec::new());
+        self.operands.push(None);
+        self.detaches.push(Vec::new());
         u16::try_from(self.segments.len() - 1).expect("near-flow: too many steps")
     }
 
@@ -261,6 +281,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn plain_stmt(&mut self, stmt: Stmt, scope: &mut Scope) -> TokenStream {
+        let cur = self.current as usize;
+        match crate::hints::statement_gas(&stmt) {
+            Some(Ok(StepSetting::Hint(e))) => self.step_hints[cur].push(e),
+            Some(Ok(StepSetting::Exact(e))) => self.step_overrides[cur].push(e),
+            Some(Err(e)) => self.errors.push(e),
+            None => {}
+        }
+        let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
+        self.detaches[cur].extend(detached);
         let stmt = self.rw.rewrite_stmt(stmt);
         let mut out = stmt.to_token_stream();
         if let Stmt::Local(local) = &stmt {
@@ -303,6 +332,10 @@ impl<'a> Lowerer<'a> {
 
     /// Applies continuation `k` to `value` (the block's tail, or `()`).
     fn apply(&mut self, value: Option<Expr>, scope: &Scope, k: &Cont) -> TokenStream {
+        if let Some(v) = &value {
+            let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_expr(f, v));
+            self.detaches[self.current as usize].extend(detached);
+        }
         match k {
             Cont::Tail => match value {
                 Some(v) => self.rw.tail_return(v),
@@ -374,6 +407,7 @@ impl<'a> Lowerer<'a> {
         let captured = self.capture(scope, &live);
         let next = self.alloc_segment();
         self.edges[self.current as usize].0.push(next);
+        self.operands[next as usize] = Some(operand.clone());
 
         let operand_span = operand.span();
         let await_location = crate::analysis::location(operand_span);
@@ -594,6 +628,10 @@ fn run_pass<'a>(
         segments: Vec::new(),
         join_labels: Vec::new(),
         edges: Vec::new(),
+        step_hints: Vec::new(),
+        step_overrides: Vec::new(),
+        operands: Vec::new(),
+        detaches: Vec::new(),
         current: 0,
         awaits: 0,
         errors: Vec::new(),
@@ -639,6 +677,7 @@ pub fn lower(
     // the witnesses' lifetimes).
     let (pass1, _) = run_pass(params, body, rw, meta, cap, None);
     crate::analysis::combine(pass1.errors)?;
+    rw.forwards.borrow_mut().clear();
     let (l, segments) = run_pass(params, body, rw, meta, cap, Some(pass1.captured));
     crate::analysis::combine(l.errors.clone())?;
 
@@ -664,10 +703,24 @@ pub fn lower(
         .edges
         .iter()
         .enumerate()
-        .map(|(n, (awaits, labels))| Edges {
-            awaits: awaits.clone(),
-            joins: labels.iter().map(|&label| l.join_labels[label].expect("join label")).collect(),
-            forwards: forwards.contains(&(n as u16)),
+        .map(|(n, (awaits, labels))| {
+            let operand = l.operands[n].as_ref();
+            Edges {
+                awaits: awaits.clone(),
+                joins: labels.iter().map(|&label| l.join_labels[label].expect("join label")).collect(),
+                forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
+                hints: l.step_hints[n].clone(),
+                overrides: l.step_overrides[n].clone(),
+                calls: operand
+                    .map(|o| crate::hints::awaited_calls(o).iter().map(crate::hints::call_gas).collect())
+                    .unwrap_or_default(),
+                detached: l.detaches[n].clone(),
+                code: format!(
+                    "{} / {}",
+                    segments[n].body,
+                    operand.map(|o| o.to_token_stream().to_string()).unwrap_or_default()
+                ),
+            }
         })
         .collect();
     Ok(Lowered { segments, edges, witnesses, join_consts, layouts })

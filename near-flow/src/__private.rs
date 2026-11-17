@@ -214,7 +214,7 @@ pub trait ProbeInfallible {
 }
 impl<R> ProbeInfallible for ReturnProbe<R> {}
 
-/// Gas reserved for the receipts of one step, in gas units.
+/// Gas for the receipts of one step, in gas units. Step 0 is the entry.
 pub struct StepGas {
     /// Static gas of the step's resume receipt: the step itself and the most
     /// expensive path after it.
@@ -223,6 +223,14 @@ pub struct StepGas {
     pub finalize: u64,
     /// Minimum static gas of each awaited call the step resumes from.
     pub calls: &'static [u64],
+    /// Minimum static gas of each call the step's receipt detaches.
+    pub detached: &'static [u64],
+    /// Minimum static gas of a call the step's receipt forwards to.
+    pub forward: u64,
+    /// The step's layout hash, which `flow-gas.lock` records.
+    pub layout: u64,
+    /// The step's own `gas_hint!`s (0: none), for profiling.
+    pub hint: u64,
 }
 
 /// Static description of one flow.
@@ -444,6 +452,23 @@ thread_local! {
     // `None` outside flow code; `Some(0)` in a step of a flow with no id yet.
     static CURRENT_FLOW: Cell<Option<u64>> = const { Cell::new(None) };
     static CURRENT_TRACE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static CURRENT_STEP: std::cell::RefCell<Option<StepState>> = const { std::cell::RefCell::new(None) };
+    // The step that ended last: what its receipt schedules once the
+    // generated method has its outcome.
+    static ENDED_STEP: std::cell::RefCell<Option<StepState>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct StepState {
+    meta: &'static FlowMeta,
+    step: u16,
+    trace: String,
+    /// The gas hint of each call detached so far (0: none).
+    detached_hints: Vec<u64>,
+}
+
+fn ended_step() -> Option<StepState> {
+    ENDED_STEP.with(|s| s.borrow().clone())
 }
 
 fn current_trace() -> String {
@@ -487,25 +512,35 @@ pub(crate) fn current_flow_or_allocate() -> u64 {
 pub struct OuterFlow {
     flow: Option<u64>,
     trace: String,
+    step: Option<StepState>,
 }
 
 pub fn outer_flow() -> OuterFlow {
-    OuterFlow { flow: CURRENT_FLOW.with(Cell::get), trace: current_trace() }
+    OuterFlow {
+        flow: CURRENT_FLOW.with(Cell::get),
+        trace: current_trace(),
+        step: CURRENT_STEP.with(|s| s.borrow().clone()),
+    }
 }
 
 pub(crate) fn restore_flow(outer: OuterFlow) {
     CURRENT_FLOW.with(|c| c.set(outer.flow));
+    CURRENT_STEP.with(|s| *s.borrow_mut() = outer.step);
     if TRACE {
         CURRENT_TRACE.with(|t| *t.borrow_mut() = outer.trace);
     }
 }
 
 /// Called at the start of every step with its continuation.
-pub fn begin_step(cont: &Continuation) {
+pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
     CURRENT_FLOW.with(|c| c.set(Some(cont.flow)));
     if TRACE {
         CURRENT_TRACE.with(|t| t.borrow_mut().clone_from(&cont.trace));
     }
+    CURRENT_STEP.with(|s| {
+        *s.borrow_mut() =
+            Some(StepState { meta, step: cont.step, trace: cont.trace.clone(), detached_hints: Vec::new() })
+    });
 }
 
 /// Called after every step: when the flow ends (`Ok`, `Err`, forward), its
@@ -514,6 +549,8 @@ pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
     if outcome.ends_flow() {
         crate::locks::release_flow(current_flow());
     }
+    let ended = CURRENT_STEP.with(|s| s.borrow_mut().take());
+    ENDED_STEP.with(|s| *s.borrow_mut() = ended);
     restore_flow(outer);
 }
 
@@ -524,8 +561,100 @@ pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
 /// Whether near-flow was built with its `profile` feature.
 pub const PROFILE: bool = cfg!(feature = "profile");
 
-fn log_tag(package: &str, flow: &str, kind: &str, step: u16, calls: usize) {
-    env::log_str(&format!("near-flow-profile: {package} {flow} {kind} {step} {calls}"));
+fn log_tag(meta: &FlowMeta, kind: &str, step: u16, fields: &str) {
+    env::log_str(&format!("near-flow-profile: {} {} {kind} {step}{fields}", meta.package, meta.name));
+}
+
+fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
+    let gas = meta.gas.get(step as usize);
+    let layout = gas.map_or(0, |g| g.layout);
+    let hint = gas.map_or(0, |g| g.hint);
+    log_tag(meta, kind, step, &format!(" layout={layout:016x} hint={hint}"));
+}
+
+fn hint_gas(p: &Pending) -> u64 {
+    p.hint.map_or(0, |g| g.as_gas())
+}
+
+fn joined<T: ToString>(items: impl Iterator<Item = T>) -> String {
+    items.map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// What the receipt of the step that just ended creates, in creation order:
+/// its detached calls, then its awaited calls (resuming into `next`) or its
+/// forwarded call.
+fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward: Option<&Pending>) {
+    let mut fields = format!(
+        " detached={} detached_hints={}",
+        step.detached_hints.len(),
+        joined(step.detached_hints.iter())
+    );
+    if let Some(next) = next {
+        fields.push_str(&format!(
+            " next={next} calls={} prebuilt={} call_hints={}",
+            calls.len(),
+            joined(calls.iter().enumerate().filter(|(_, p)| p.prebuilt()).map(|(i, _)| i)),
+            joined(calls.iter().map(hint_gas))
+        ));
+    }
+    if let Some(p) = forward {
+        fields.push_str(&format!(
+            " forward=1 forward_prebuilt={} forward_hint={}",
+            u8::from(p.prebuilt()),
+            hint_gas(p)
+        ));
+    }
+    log_tag(step.meta, "schedule", step.step, &fields);
+}
+
+fn forward_min_gas(step: Option<&StepState>) -> near_sdk::Gas {
+    near_sdk::Gas::from_gas(step.and_then(|s| s.meta.gas.get(s.step as usize)).map_or(0, |g| g.forward))
+}
+
+/// A flow's forwarded call, built in the receipt of the step that ended last.
+fn build_forward(p: Pending) -> Promise {
+    let step = ended_step();
+    if PROFILE {
+        if let Some(s) = &step {
+            log_schedule(s, None, &[], Some(&p));
+        }
+    }
+    p.build_with_min_gas(forward_min_gas(step.as_ref()))
+}
+
+/// Logs what the step that ended last created when it neither awaits nor
+/// forwards.
+fn log_ended_step() {
+    if PROFILE {
+        if let Some(s) = ended_step() {
+            log_schedule(&s, None, &[], None);
+        }
+    }
+}
+
+/// `gas_hint`'s floor: the profiled bound, raised to the hint; the hint
+/// alone, or `default`, when unprofiled.
+pub const fn gas_floor(profiled: Option<u64>, hint: Option<u64>, default: u64) -> u64 {
+    match (profiled, hint) {
+        (Some(p), Some(h)) => {
+            if p > h {
+                p
+            } else {
+                h
+            }
+        }
+        (Some(p), None) => p,
+        (None, Some(h)) => h,
+        (None, None) => default,
+    }
+}
+
+pub const fn gas_max(a: u64, b: u64) -> u64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 /// Fails the transaction before step 0 runs if it can't fund the flow's most
@@ -534,9 +663,10 @@ pub fn check_budget(meta: &FlowMeta) {
     let prepaid = env::prepaid_gas();
     if prepaid.as_gas() < meta.budget {
         env::panic_str(&format!(
-            "near-flow: flow `{}` needs at least {} of prepaid gas, got {}",
+            "near-flow: flow `{}` needs at least {} of prepaid gas ({} gas), got {}",
             meta.name,
             tgas(near_sdk::Gas::from_gas(meta.budget)),
+            meta.budget,
             tgas(prepaid)
         ));
     }
@@ -577,7 +707,7 @@ fn prefix(meta: &FlowMeta, trace: &str) -> String {
 /// so an explorer search for it finds every receipt of the flow.
 pub fn trace_start(meta: &FlowMeta) -> String {
     if PROFILE {
-        log_tag(meta.package, meta.name, "entry", 0, 0);
+        log_step_tag(meta, "entry", 0);
     }
     if !TRACE {
         return String::new();
@@ -591,7 +721,7 @@ pub fn trace_start(meta: &FlowMeta) -> String {
 /// A resume receipt's trace line, written before the step's code runs.
 pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult]) {
     if PROFILE {
-        log_tag(meta.package, meta.name, "resume", cont.step, results.len());
+        log_step_tag(meta, "resume", cont.step);
     }
     if !TRACE {
         return;
@@ -642,6 +772,11 @@ fn own_call(method: &str, args: Vec<u8>, gas: near_sdk::Gas, weight: u64) -> Pro
 /// `calls` (joined), then resume with `next`, then a finalizer for it.
 /// Returns the finalizer, which the caller returns with `promise_return`.
 fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outermost: bool) -> Promise {
+    if PROFILE {
+        if let Some(s) = ended_step() {
+            log_schedule(&s, Some(next.step), &calls, None);
+        }
+    }
     let gas = meta.gas.get(next.step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
     let mut calls = calls
         .into_iter()
@@ -654,7 +789,9 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
     let resume_args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
     let resume =
         own_call(meta.resume_method, resume_args, near_sdk::Gas::from_gas(gas.resume), config::RESUME_WEIGHT);
-    let finalize_gas = gas.finalize + if outermost { config::REJECT_GAS.as_gas() } else { 0 };
+    // The outermost finalizer may create `__flow_reject`.
+    let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
+    let finalize_gas = gas.finalize + if outermost { reject } else { 0 };
     let finalize = own_call(
         meta.finalize_method,
         borsh::to_vec(&finalize_args).unwrap(),
@@ -681,7 +818,10 @@ pub fn entry<C: 'static, T: serde::Serialize>(
     }
 
     match outcome {
-        Outcome::Done(v, _) => PromiseOrValue::Value(v),
+        Outcome::Done(v, _) => {
+            log_ended_step();
+            PromiseOrValue::Value(v)
+        }
         // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
         // does: nothing external has happened yet.
         Outcome::Fail(msg, _) => env::panic_str(&msg),
@@ -690,7 +830,7 @@ pub fn entry<C: 'static, T: serde::Serialize>(
         }
         // No finalizer above step 0: the caller receives the callee's result
         // directly. (The flow's locks were released when step 0 ended.)
-        Outcome::Forward(p, _) => PromiseOrValue::Promise(p.build()),
+        Outcome::Forward(p, _) => PromiseOrValue::Promise(build_forward(p)),
     }
 }
 
@@ -730,12 +870,19 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
     match result {
         StepResult::Await { calls, next } => schedule_step(meta, calls, next, false).as_return().detach(),
         StepResult::Forward(p, exit) => {
-            let trace_prefix = if TRACE { prefix(meta, &current_trace()) } else { String::new() };
+            let trace = ended_step().map(|s| s.trace).unwrap_or_default();
+            let trace_prefix = if TRACE { prefix(meta, &trace) } else { String::new() };
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
-            p.build().then(own_call("__flow_wrap", args, config::WRAP_GAS, 0)).as_return().detach()
+            build_forward(p).then(own_call("__flow_wrap", args, config::WRAP_GAS, 0)).as_return().detach()
         }
-        StepResult::Done(value, exit) => return_outcome(&FlowOutcome::Done { value, exit }),
-        StepResult::Fail(msg, exit) => return_outcome(&FlowOutcome::Failed { error: msg.into_bytes(), exit }),
+        StepResult::Done(value, exit) => {
+            log_ended_step();
+            return_outcome(&FlowOutcome::Done { value, exit })
+        }
+        StepResult::Fail(msg, exit) => {
+            log_ended_step();
+            return_outcome(&FlowOutcome::Failed { error: msg.into_bytes(), exit })
+        }
     }
 }
 
@@ -744,7 +891,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
 /// outermost, reports it to the caller.
 pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
     if PROFILE {
-        log_tag(meta.package, meta.name, "finalize", args.step, 0);
+        log_tag(meta, "finalize", args.step, "");
     }
     let outcome = match env::promise_result_checked(0, usize::MAX) {
         Ok(bytes) => FlowOutcome::try_from_slice(&bytes).ok(),
@@ -796,7 +943,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
 /// into a `FlowOutcome`.
 pub fn wrap() {
     if PROFILE {
-        log_tag("-", "-", "wrap", 0, 0);
+        env::log_str("near-flow-profile: - - wrap 0");
     }
     let args = env::input().and_then(|b| WrapArgs::try_from_slice(&b).ok());
     let (exit, trace_prefix) = args.map(|a| (a.exit, a.trace_prefix)).unwrap_or((0, String::new()));
@@ -821,8 +968,18 @@ pub fn reject_now() -> ! {
     env::panic_str(&message)
 }
 
-/// Schedules a detached call (recorded by the tester).
-pub fn detach(p: Promise) {
+/// Schedules a detached call (recorded by the tester). In flow code it gets
+/// at least the gas profiled for its position in the step.
+pub(crate) fn detach(p: Pending) {
+    let hint = hint_gas(&p);
+    let min = CURRENT_STEP.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s.as_mut()?;
+        let index = s.detached_hints.len();
+        s.detached_hints.push(hint);
+        s.meta.gas.get(s.step as usize).and_then(|g| g.detached.get(index).copied())
+    });
+    let p = p.build_with_min_gas(near_sdk::Gas::from_gas(min.unwrap_or(0)));
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {
         return crate::tester::record_detached(p);
