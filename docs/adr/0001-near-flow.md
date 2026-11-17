@@ -76,11 +76,37 @@ impl Exchange {
 | --- | --- | --- |
 | `call.await` | Run the call, resume with `Result<Result<T, Unreadable>, Reverted>` | `call.then(resume).then(finalize)` |
 | `join!(a, b, ...).await` | Run in parallel, resume with a tuple of per-call results | `promise_and`, then `.then(resume).then(finalize)` |
+| `join_all::<N>(calls).await` | Run up to `N` calls (any `IntoIterator` of calls of one type) in parallel, resume with a `Vec` of per-call results | As `join!` |
 | `return call.forward()` | Tail call; the caller receives the callee's result. The flow's locks are released before the call runs | `call.then(__flow_wrap)`, scheduled by the step and returned via `promise_return` |
 | `call.detach()` | Fire and forget, no resume | Plain promise, no `then` |
 | `flow::signal::<T>(name).await` | Wait for data from a later transaction or a relayer | `promise_yield_create` / `promise_yield_resume` |
 
 There is no `select!` or race primitive: NEAR runs a callback only after every joined receipt has resolved.
+
+### Loops
+
+A loop containing `.await` must state how many iterations it may run, and what happens if it would run more:
+
+```rust
+#[max_iterations(10, on_overrun = fail)]
+for order in orders {
+    let Ok(_) = ext_ft::ext_awaitable(order.token).ft_transfer(order.to, order.amount, None).deposit(ONE_YOCTO).await
+    else {
+        // compensate for this order, as for any call
+    };
+}
+```
+
+- **The bound is on the loop**, so a flow can have several loops, nested or not. `#[flows]` removes the attribute before the compiler sees it. A loop containing `.await` without one doesn't compile.
+- **`on_overrun` is required**, so every loop states its policy where it is read. It applies when iteration `N + 1` would start, after iterations `1..=N` have committed:
+  - `fail`: the step commits, then the flow fails ("loop at src/lib.rs:42 exceeded max_iterations(10)"), as when a later step returns `Err`. It works for any return type.
+  - `break`: the loop exits as if by `break`, and the code after it runs. Recovery specific to the contract (compensation, a custom `Err`) is ordinary code there.
+- **Why stop deliberately.** The budget covers `N` iterations. Without a check, iteration `N + 1` would succeed or run out of gas depending on how much gas the caller attached, and running out of gas reverts the whole step, including iteration `N`'s work after its `.await`. Stopping by control flow at the head of the loop keeps the bound exact and lets iteration `N` commit.
+- **`for` loops** iterate over `expr.into_iter().take(N + 1)`, collected into a `Vec` when the loop starts, so its items must be Borsh like anything else that crosses an `.await`. If there was an item `N + 1`, the loop runs the first `N` and then applies `on_overrun`, so all loops behave the same way. A flow that must not start on too many items checks the length itself before the loop, while nothing has happened yet: `if orders.len() > 10 { return Err(..) }`. `while`, `while let` and `loop` need nothing extra: their state is ordinary locals. `break` and `continue`, including `break value`, become jumps to the loop's exit or head, as branches jump to a join.
+- **Nested loops** are supported; their bounds multiply.
+- **Cost.** Each iteration's `.await`s leave finalizers pending until the flow ends, and each takes about three blocks. A loop of N calls costs about N times a single call in gas and latency, so the 1 PGas cap allows about 100 iterations of one call with measured bounds. Independent calls belong in `join_all`, not a loop.
+
+**`join_all::<N>(calls)`** runs up to `N` calls in parallel: one resume step and one finalizer for all of them, about three blocks in total. Unlike a loop, every call is decided before any result arrives, results come back together, and compensation for any mix of committed and reverted calls happens in that one step; other transactions can't run between the calls. `N` is at most 128, the protocol's limit on the receipts a callback can wait for (`max_number_input_data_dependencies`). More than `N` calls fails the flow at that `.await`, before any call is scheduled.
 
 ### Rules the macro enforces
 
@@ -88,7 +114,7 @@ There is no `select!` or race primitive: NEAR runs a callback only after every j
 - Borrows cannot cross an `.await`. This falls out of the transform: a borrow cannot be serialized.
 - `self` is reloaded from storage after every `.await`. Anything read before it may have changed.
 - **Where `.await` may appear.** In v1, the only thing evaluated before an `.await` in its statement is the call builder itself. Postfix operations on the result (`.map_err(..)`, `?`) and the `let ... else` / `match` around it are fine: they become the start of the next step. `foo(a(), call.await)` is rejected, because `a()` would have to run in the previous step.
-- v1 allows `.await` in statement position, `let` and `let ... else` bindings, `match` scrutinees, `if`/`match` arms and the tail. Loops containing `.await` need `#[flow(max_iterations = N)]` (v2).
+- v1 allows `.await` in statement position, `let` and `let ... else` bindings, `match` scrutinees, `if`/`match` arms and the tail. Loops containing `.await` need a bound (v0.3; see Loops).
 - A flow that returns before its first `.await` completes in the same receipt and returns a plain value, compatible with `PromiseOrValue`.
 
 ### What `Err` means in each step
@@ -402,7 +428,7 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 **Depth.** Every finalizer stays pending until the flow ends, and each holds its reserved gas, so the prepaid gas a flow needs grows linearly with its number of sequential awaits. In the simulation, with 5 Tgas per call and a 1 Tgas resume bound, a flow needs about 3.5 + 16·N Tgas, which allows N = 62 under the protocol's 1 PGas `max_total_prepaid_gas` (raised from 300 Tgas, which allowed N = 18, in protocol version 83); only about 9 Tgas per step is actually burnt. Lockfile-measured finalizer bounds raise that ceiling. The macro rejects at compile time any flow whose most expensive path exceeds that limit, rather than leaving every call to it to fail the upfront check.
 
-**Loops.** A loop containing `.await` has no computable budget without a bound, so it requires `#[flow(max_iterations = N)]` or it won't compile.
+**Loops.** A loop containing `.await` has no computable budget without a bound, so it requires `#[max_iterations(N, ..)]` or it won't compile, and the budget covers `N` iterations. A step's reservation must then depend on how many iterations remain: a fixed reservation assuming `N` at every step would reserve the remaining iterations again at each one, growing quadratically. Each loop carries an iteration counter in the continuation, and a step inside a loop reserves the rest of its iteration, plus the remaining iterations times one iteration's cost, plus what follows the loop; nested loops apply this per enclosing loop, an outer iteration's cost including `N` inner iterations. The macro emits the constant parts; the runtime multiplies.
 
 **Lockfile location.** One `flow-gas.lock` per contract crate, beside its `Cargo.toml`, not one per workspace:
 
@@ -541,6 +567,13 @@ A per-impl `#[near_flow::flows(trace = false)]` can be added later without break
 | Hashing captured locals and the step number (the original design) | Adding or removing an `.await` renumbers later steps; an old continuation could then resume a different step that captures the same locals |
 | An in-flight counter for drains | One finalizer that never runs leaves it above zero forever, blocking every later drain; per-flow records with block heights age out |
 | Queueing requests during a drain behind a yield | The resumed callback is a receipt from the contract to itself, so flow code would see the contract rather than the caller as predecessor; it would run the new code with arguments encoded for the old method; a deposit needs refunding on timeout |
+| `#[flow(max_iterations = N)]` on the flow (the original design) | Ambiguous as soon as a flow has two loops, or one inside another |
+| `for .. { } else { }` for too many items | Not valid Rust: syn can't parse it, rustfmt refuses the file and rust-analyzer reports errors. It also mixes a gas bound with control flow and has no analog for `while` and `loop` |
+| An up-front `reject` policy for `for` loops | Makes `for` behave unlike other loops, and `on_overrun` would no longer mean "upon overrun"; a length check before the loop is one line of ordinary code |
+| Panicking when a loop overruns | Reverts the whole step, including iteration `N`'s work after its `.await` (state updated after a transfer that really happened) |
+| Arbitrary handler code in the attribute | Puts control flow inside a gas setting; `break` hands control back to ordinary code instead |
+| A default overrun policy | Hides whether a loop fails or stops silently, which readers need to see |
+| Fixed reservations in loops, assuming all `N` iterations remain | Each step reserves the remaining iterations again, so the budget grows quadratically |
 
 ### Open questions
 
@@ -561,6 +594,7 @@ A per-impl `#[near_flow::flows(trace = false)]` can be added later without break
 - **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
 - **Result length cap.** A static 16 KiB default, overridable per contract, per interface method and per call.
 - **Debug tracing.** One log line per generated receipt, written before user code, behind an opt-in `trace` feature that only the contract crate enables; gas is profiled with it on.
+- **Bounded loops.** `#[max_iterations(N, on_overrun = fail | break)]` on each loop containing `.await`, with no default policy; the policy applies when iteration `N + 1` would start, for every kind of loop. Reservations inside loops depend on the remaining iterations. Nested loops are supported. `join_all::<N>(calls)` (`N` ≤ 128) runs independent calls in parallel.
 - **Upgrades drain flows; no legacy steps, migrations or deployment tracking.** A continuation resumes only the code that created it. Upgrading means starting a drain, waiting until no flow has made progress within a staleness threshold (500 blocks by default, configurable per contract), deploying and stopping the drain; new flows are rejected meanwhile. A flow stuck past the threshold indicates a bug; it can be abandoned, which releases its locks and stops it for good. near-flow provides only these primitives and doesn't record deployments.
 - **Nested call results, one shape for every type.** `Result<Result<T, Unreadable>, Reverted>`, including `T = ()`, which decodes strictly (empty or `null`). The outer layer says whether the callee committed; compensation decisions match only that layer.
 
@@ -568,5 +602,5 @@ A per-impl `#[near_flow::flows(trace = false)]` can be added later without break
 
 1. **v0.1:** `#[near_flow::ext]` with `ext_awaitable`, `.returns` / `.returns_borsh` / `.returns_raw` / `.raw()`, the result length cap and its overrides, `Call<R>` wrapping `Promise`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, debug tracing, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`.
 2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, strict schema hashes and upgrade drains.
-3. **v0.3:** bounded loops, `flow::signal`, `#[flow(stored)]`, events.
+3. **v0.3:** bounded loops and `join_all`, `flow::signal`, `#[flow(stored)]`, events.
 4. Port one production contract flow (for example a withdraw path) and compare gas, latency and line count with the current callback version.
