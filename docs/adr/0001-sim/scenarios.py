@@ -218,7 +218,7 @@ def common_checks(rt):
         problems.append(f"locks left held: {rt.state['exchange']['locks']}")
     over = [r for r in rt.receipts.values() if r.gas > MAX_PREPAID]
     if over:
-        problems.append("a receipt was attached more than 300 Tgas")
+        problems.append("a receipt was attached more than the prepaid gas cap")
     oog_fin = [r for r in rt.receipts.values() if "finalize" in r.method and r.result[0] == "failed"]
     if oog_fin:
         problems.append(f"a finalizer failed: {oog_fin[0].result[1]}")
@@ -399,5 +399,5 @@ if __name__ == "__main__":
             print(f"  N={n:<3} needs {need / TGAS:6.1f} Tgas prepaid; {stats(rt, rid)}; "
                   f"result {final(rt, rid)}; max forwarding hops {rt.max_fwd_hops}")
     n, (rt, rid, need) = last
-    print(f"  N={n:<3} needs {need / TGAS:6.1f} Tgas prepaid (largest N under the 300 Tgas cap); "
+    print(f"  N={n:<3} needs {need / TGAS:6.1f} Tgas prepaid (largest N under the 1 PGas cap); "
           f"{stats(rt, rid)}; result {final(rt, rid)}; problems {common_checks(rt)}")
