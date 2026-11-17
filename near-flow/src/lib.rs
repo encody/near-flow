@@ -48,8 +48,8 @@ mod locks;
 mod tester;
 
 pub use call::{
-    Awaitable, Borsh, Call, CallConfig, CallResult, Configurable, DecodeWith, Forwarded, Join, Json,
-    Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
+    join_all, Awaitable, Borsh, Call, CallConfig, CallResult, Configurable, DecodeWith, Forwarded, Join,
+    JoinAll, Json, Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
 };
 pub use locks::{Locked, Locks};
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
@@ -107,7 +107,8 @@ macro_rules! gas_override {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, Call, CallResult, Join, Locked, Locks, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
+        ext, flows, join, join_all, Call, CallResult, Join, JoinAll, Locked, Locks, PromiseExt, Reverted,
+        Unreadable, ONE_YOCTO,
     };
 }
 

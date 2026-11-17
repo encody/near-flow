@@ -421,10 +421,20 @@ pub trait Awaitable {
     /// Reads this awaitable's results, in the same order.
     #[doc(hidden)]
     fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output;
+    /// How many calls it schedules; 0 when that varies ([`JoinAll`]), which
+    /// rules it out inside [`Join`] and [`JoinAll`].
+    #[doc(hidden)]
+    const CALLS: usize;
+    /// The bound it would exceed, if it can't be awaited.
+    #[doc(hidden)]
+    fn overrun(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl<R: DecodeWith<F>, F, S> Awaitable for Call<R, F, S> {
     type Output = CallResult<R>;
+    const CALLS: usize = 1;
 
     fn into_pending(self, out: &mut Vec<Pending>) {
         out.push(self.into_pending_one());
@@ -450,9 +460,11 @@ macro_rules! impl_join {
     ($($name:ident)+) => {
         impl<$($name: Awaitable),+> Awaitable for Join<($($name,)+)> {
             type Output = ($($name::Output,)+);
+            const CALLS: usize = 0 $(+ $name::CALLS)+;
 
             #[allow(non_snake_case)]
             fn into_pending(self, out: &mut Vec<Pending>) {
+                $(const { assert!($name::CALLS > 0, "near-flow: `join_all` can't be nested in `join!`") };)+
                 let ($($name,)+) = self.0;
                 $($name.into_pending(out);)+
             }
@@ -472,3 +484,45 @@ impl_join!(A B C D E);
 impl_join!(A B C D E G);
 impl_join!(A B C D E G H);
 impl_join!(A B C D E G H I);
+
+/// Up to `N` awaitables of one type run in parallel; built by [`join_all`].
+#[must_use = "a join does nothing unless it is `.await`ed"]
+pub struct JoinAll<A, const N: usize> {
+    calls: Vec<A>,
+    overrun: bool,
+}
+
+/// Awaits up to `N` calls in parallel: `join_all::<N>(calls).await` resumes
+/// with a `Vec` of their results, in order, after one receipt boundary. More
+/// than `N` calls fails the flow at the `.await`, before any is scheduled.
+/// `N` is at most 128, the receipts a callback can wait for.
+pub fn join_all<const N: usize, A: Awaitable>(calls: impl IntoIterator<Item = A>) -> JoinAll<A, N> {
+    const { assert!(N <= 128, "near-flow: `join_all` can wait for at most 128 calls") };
+    let mut calls: Vec<A> = calls.into_iter().take(N + 1).collect();
+    let overrun = calls.len() > N;
+    calls.truncate(N);
+    JoinAll { calls, overrun }
+}
+
+impl<A: Awaitable, const N: usize> Awaitable for JoinAll<A, N> {
+    type Output = Vec<A::Output>;
+    const CALLS: usize = 0;
+
+    fn into_pending(self, out: &mut Vec<Pending>) {
+        const { assert!(A::CALLS > 0, "near-flow: `join_all` can't be nested in `join_all`") };
+        for a in self.calls {
+            a.into_pending(out);
+        }
+    }
+
+    fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output {
+        let results: Vec<RawResult> = results.collect();
+        let count = results.len() / A::CALLS;
+        let mut results = results.into_iter();
+        (0..count).map(|_| A::resume(&mut results)).collect()
+    }
+
+    fn overrun(&self) -> Option<usize> {
+        self.overrun.then_some(N)
+    }
+}

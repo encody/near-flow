@@ -4,53 +4,53 @@
 version = 2
 
 [flows.audit.steps.0]
-layout = "2bc2e0e4e830eb20"
-receipt = 4884238204594
+layout = "f94f05ea1dcf1cf0"
+receipt = 4885315615018
 
 [flows.audit.steps.1]
 layout = "af2d270104486f54"
-receipt = 2720919684390
-finalize = 1550473125390
+receipt = 2721186059501
+finalize = 1551448262274
 calls = [1676224861677, 1653543408164]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 2388987104638
+receipt = 2384707449106
 forward = 1401495274122
 
 [flows.holdings_untyped.steps.0]
-layout = "e72d39383a4ce0e9"
-receipt = 3978383150487
+layout = "76a80020c393d46a"
+receipt = 3978517946178
 
 [flows.holdings_untyped.steps.1]
 layout = "4c18eb532f199f47"
-receipt = 2340073704354
-finalize = 1558889770938
+receipt = 2340018014716
+finalize = 1559864907822
 calls = [1676224861677]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
-layout = "ebb8d1d73278e768"
-receipt = 4018163866502
+layout = "72d3da9a50a730bf"
+receipt = 3998169893027
 
 [flows.withdraw.steps.1]
 layout = "e7c7b6c6a0a68907"
-receipt = 2364205441247
-finalize = 1961354656113
+receipt = 2364471816358
+finalize = 1962329792997
 calls = [1949013705629]
 
 [flows.withdraw_checked.steps.0]
-layout = "ae0ca7040d13e79c"
-receipt = 4010292137637
+layout = "1d2eab6ae3df935e"
+receipt = 4011665740221
 
 [flows.withdraw_checked.steps.1]
-layout = "bb0ea4da43bc4ea6"
-receipt = 3692218774853
-finalize = 1558889770938
+layout = "5dc10b3e7a342a79"
+receipt = 3694580966312
+finalize = 1559864907822
 calls = [1676224861677]
 
 [flows.withdraw_checked.steps.3]
 layout = "a5046183a0d5f726"
-receipt = 2373188164799
-finalize = 1497242447765
+receipt = 2373452565296
+finalize = 1498217584649
 calls = [1827623255264]

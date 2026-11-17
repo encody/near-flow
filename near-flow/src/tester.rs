@@ -627,6 +627,15 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
         }
     }
 
+    /// The static gas reserved for the resume step, while pending: the step
+    /// and the most expensive path after it.
+    pub fn resume_gas(&self) -> Option<u64> {
+        match &self.inner.borrow().runs[self.id].state {
+            RunState::Pending { next, .. } => Some(next.reserve),
+            RunState::Finished(_) => None,
+        }
+    }
+
     pub fn is_pending(&self) -> bool {
         matches!(self.outcome(), RunOutcome::Pending { .. })
     }

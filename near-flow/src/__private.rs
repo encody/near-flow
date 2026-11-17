@@ -21,11 +21,14 @@ use crate::config;
 #[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Continuation {
     /// The flow's id, or 0 if it has none yet (one is allocated when the
-    /// flow first acquires a lock).
+    /// flow first acquires a lock or awaits).
     pub flow: u64,
     pub step: u16,
-    /// `SCHEMA_HASH` of the step's layout.
+    /// `SCHEMA_HASH`: the flow's code and this step's number.
     pub schema: [u8; 8],
+    /// Static gas of this step's resume receipt: the step and the most
+    /// expensive path after it, given the iterations its loops have left.
+    pub reserve: u64,
     pub vars: Vec<Vec<u8>>,
     /// Length cap for each awaited call's result, in order.
     pub caps: Vec<u32>,
@@ -84,8 +87,13 @@ pub enum RawResult {
 /// How a generated step function exits.
 pub enum Exit<R> {
     Return(R, u16),
-    Await { calls: Vec<Pending>, next: Continuation },
+    Await {
+        calls: Vec<Pending>,
+        next: Continuation,
+    },
     Forward(Pending, u16),
+    /// Commit the step, then fail the flow with this message.
+    Fail(String, u16),
 }
 
 /// A step's result with the flow's success value still typed.
@@ -114,6 +122,22 @@ pub fn forwarding<R>(call: Pending, exit: u16) -> Exit<R> {
     Exit::Forward(call, exit)
 }
 
+/// The first `n` items in reverse, so `pop` yields them in order, and
+/// whether there were more.
+pub fn bounded_items<I: IntoIterator>(items: I, n: u64) -> (Vec<I::Item>, bool) {
+    let n = usize::try_from(n).unwrap_or(usize::MAX);
+    let mut items: Vec<I::Item> = items.into_iter().take(n.saturating_add(1)).collect();
+    let over = items.len() > n;
+    items.truncate(n);
+    items.reverse();
+    (items, over)
+}
+
+/// A bounded loop or `join_all` would exceed its bound.
+pub fn overrunning<R>(message: String, exit: u16) -> Exit<R> {
+    Exit::Fail(message, exit)
+}
+
 impl<T> Outcome<T> {
     /// Whether the flow ends with this outcome (anything but an `.await`).
     pub fn ends_flow(&self) -> bool {
@@ -131,6 +155,7 @@ impl<R> Exit<R> {
             },
             Exit::Await { calls, next } => Outcome::Await { calls, next },
             Exit::Forward(p, exit) => Outcome::Forward(p, exit),
+            Exit::Fail(message, exit) => Outcome::Fail(message, exit),
         }
     }
 }
@@ -216,9 +241,6 @@ impl<R> ProbeInfallible for ReturnProbe<R> {}
 
 /// Gas for the receipts of one step, in gas units. Step 0 is the entry.
 pub struct StepGas {
-    /// Static gas of the step's resume receipt: the step itself and the most
-    /// expensive path after it.
-    pub resume: u64,
     /// Static gas of the finalizer after it (plus `REJECT_GAS` when outermost).
     pub finalize: u64,
     /// Minimum static gas of each awaited call the step resumes from.
@@ -256,14 +278,21 @@ pub struct FlowMeta {
 }
 
 impl FlowMeta {
-    /// The continuation for `step`. The flow gets an id now if it has none,
-    /// and is recorded as in flight.
-    pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>, calls: CallsMeta) -> Continuation {
+    /// The continuation for `step`, whose resume receipt gets `reserve` gas.
+    /// The flow gets an id now if it has none, and is recorded as in flight.
+    pub fn continuation(
+        &'static self,
+        step: u16,
+        vars: Vec<Vec<u8>>,
+        calls: CallsMeta,
+        reserve: u64,
+    ) -> Continuation {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
         Continuation {
             flow,
             step,
+            reserve,
             schema: self.schemas.get(step as usize).copied().unwrap_or_default(),
             vars,
             caps: calls.caps,
@@ -334,6 +363,11 @@ pub fn into_awaitable<A: Awaitable>(a: A) -> A {
     a
 }
 
+/// The bound `a` would exceed if awaited, if any.
+pub fn awaitable_overrun<A: Awaitable>(a: &A) -> Option<usize> {
+    a.overrun()
+}
+
 pub fn resume_awaitable<A: Awaitable>(
     _witness: &Witness<A>,
     results: &mut dyn Iterator<Item = RawResult>,
@@ -353,9 +387,6 @@ pub struct CallsMeta {
 pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>) -> (Vec<Pending>, CallsMeta) {
     let mut calls = Vec::new();
     a.into_pending(&mut calls);
-    if calls.is_empty() {
-        env::panic_str("near-flow: nothing to await");
-    }
     let caps = calls
         .iter()
         .map(|p| {
@@ -762,13 +793,17 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
         .into_iter()
         .enumerate()
         .map(|(i, p)| p.build_with_min_gas(near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0))));
-    let first = calls.next().unwrap_or_else(|| env::panic_str("near-flow: nothing to await"));
-    let joined = calls.fold(first, Promise::and);
+    // An empty `join_all` resumes at once.
+    let joined = calls.next().map(|first| calls.fold(first, Promise::and));
     let finalize_args =
         FinalizeArgs { flow: next.flow, step: next.step, outermost, trace: next.trace.clone() };
     let resume_args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
-    let resume =
-        own_call(meta.resume_method, resume_args, near_sdk::Gas::from_gas(gas.resume), config::RESUME_WEIGHT);
+    let resume = own_call(
+        meta.resume_method,
+        resume_args,
+        near_sdk::Gas::from_gas(next.reserve),
+        config::RESUME_WEIGHT,
+    );
     // The outermost finalizer may create `__flow_reject`.
     let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
     let finalize_gas = gas.finalize + if outermost { reject } else { 0 };
@@ -778,7 +813,10 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
         near_sdk::Gas::from_gas(finalize_gas),
         0,
     );
-    joined.then(resume).then(finalize)
+    match joined {
+        Some(joined) => joined.then(resume).then(finalize),
+        None => resume.then(finalize),
+    }
 }
 
 /// A receipt that fails with `message`, so the flow's caller sees a failure

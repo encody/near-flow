@@ -23,8 +23,9 @@ use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
 
 use crate::analysis::{
-    cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, Rewriter,
+    cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, LoopTarget, Rewriter,
 };
+use crate::gas::Count;
 use crate::hints::{CallGas, StepSetting};
 
 pub struct Param {
@@ -74,6 +75,8 @@ pub struct Edges {
     pub overrides: Vec<Expr>,
     /// The calls awaited to resume into this segment.
     pub calls: Vec<CallGas>,
+    /// When this segment resumes from `join_all::<N>(..)`: `N`.
+    pub join_all: Option<Count>,
     /// The segment's `.detach()` calls.
     pub detached: Vec<CallGas>,
     /// The segment's code and the `.await` it resumes from, for its layout
@@ -81,7 +84,44 @@ pub struct Edges {
     pub code: String,
 }
 
+/// A loop containing `.await`, split into segments.
+pub struct LoopInfo {
+    /// The segment that checks the bound and starts each iteration.
+    pub head: u16,
+    /// The segment after the loop.
+    pub exit: u16,
+    pub count: Count,
+    /// The head and every segment of the body.
+    pub body: Vec<u16>,
+}
+
+struct LoopBuild {
+    head: u16,
+    exit: u16,
+    count: Count,
+    body_end: u16,
+}
+
+enum Overrun {
+    Fail,
+    Break,
+}
+
+struct Bound {
+    count: Expr,
+    overrun: Overrun,
+    span: Span,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum LoopKind {
+    For(Pat, Expr),
+    While(Expr),
+    Loop,
+}
+
 pub struct Lowered {
+    pub loops: Vec<LoopInfo>,
     pub segments: Vec<Segment>,
     /// Per segment.
     pub edges: Vec<Edges>,
@@ -103,6 +143,11 @@ struct Lowerer<'a> {
     step_overrides: Vec<Vec<Expr>>,
     operands: Vec<Option<Expr>>,
     detaches: Vec<Vec<CallGas>>,
+    loops: Vec<LoopBuild>,
+    /// The loops enclosing the code being lowered, innermost last.
+    loop_stack: Vec<usize>,
+    /// Prefix of the flow's generated gas constants.
+    prefix: &'a str,
     current: u16,
     awaits: usize,
     errors: Vec<syn::Error>,
@@ -206,6 +251,37 @@ impl<'a> Lowerer<'a> {
         quote!(::std::vec![#(::near_flow::__private::stash(#names)),*])
     }
 
+    /// Stashes `inputs` (after binding `value` to `bind`) and jumps to join
+    /// `label`.
+    fn jump(
+        &self,
+        label: usize,
+        bind: Option<&(Pat, Vec<usize>)>,
+        inputs: &[usize],
+        value: TokenStream,
+    ) -> TokenStream {
+        let mut out = match bind {
+            Some((pat, ids)) => {
+                let binds = self.binds(ids);
+                quote!(let #pat = #value; #binds)
+            }
+            None => quote!(let _ = #value;),
+        };
+        let stash = self.stash(inputs);
+        let label = join_const(label);
+        out.extend(quote! {
+            __flow_cont = ::near_flow::__private::Continuation {
+                flow: 0,
+                step: #label,
+                schema: [0u8; 8],
+                vars: #stash,
+                ..::core::default::Default::default()
+            };
+            continue '__flow_loop;
+        });
+        out
+    }
+
     fn error(&mut self, span: Span, msg: &str) -> TokenStream {
         self.errors.push(syn::Error::new(span, msg));
         TokenStream::new()
@@ -224,6 +300,17 @@ impl<'a> Lowerer<'a> {
         let diverges = stmts.last().is_some_and(diverges);
         let mut stmts: std::collections::VecDeque<Stmt> = stmts.into();
         while let Some(stmt) = stmts.pop_front() {
+            if is_loop_stmt(&stmt) {
+                if contains_await(&stmt) {
+                    let tail = stmts.is_empty() && matches!(&stmt, Stmt::Expr(_, None));
+                    out.extend(self.loop_stmt(stmt, tail, stmts.into(), scope, k, live_out));
+                    return out;
+                }
+                if let Some(attr) = loop_attrs(&stmt).iter().find(|a| a.path().is_ident("max_iterations")) {
+                    let span = attr.span();
+                    self.error(span, "near-flow: `max_iterations` only applies to loops containing `.await`");
+                }
+            }
             if stmts.is_empty() {
                 if let Stmt::Expr(e, None) = stmt {
                     out.extend(self.lower_tail(e, scope, k, live_out));
@@ -399,18 +486,54 @@ impl<'a> Lowerer<'a> {
 
         let operand_span = operand.span();
         let await_location = crate::analysis::location(operand_span);
+        let overrun_check = match crate::hints::join_all_bound(&operand) {
+            Some(Err(e)) => {
+                self.errors.push(e);
+                TokenStream::new()
+            }
+            Some(Ok(bound)) => {
+                if matches!(Count::new(&bound), Count::Lit(n) if n > 128) {
+                    self.errors.push(syn::Error::new_spanned(
+                        &bound,
+                        "near-flow: `join_all` can wait for at most 128 calls (the receipts a callback can wait for)",
+                    ));
+                }
+                let exit = self.rw.exit_index("overrun", operand_span);
+                let at = &await_location;
+                quote! {
+                    if let ::core::option::Option::Some(__flow_bound) =
+                        ::near_flow::__private::awaitable_overrun(&__flow_call)
+                    {
+                        return ::near_flow::__private::overrunning(
+                            ::std::format!("near-flow: join_all at {} got more than {} calls", #at, __flow_bound),
+                            #exit,
+                        );
+                    }
+                }
+            }
+            None => TokenStream::new(),
+        };
         let operand = self.rw.rewrite_expr(operand);
+        let step_cost = format_ident!("{}STEP{}", self.prefix, next);
+        let loop_terms = self.loop_stack.iter().map(|&l| {
+            let cost = format_ident!("{}LOOP{}", self.prefix, l);
+            let iter = iter_var(l);
+            let count = self.loops[l].count.tokens();
+            quote!(+ Self::#cost * (#count - #iter))
+        });
+        let reserve = quote!(Self::#step_cost #(#loop_terms)*);
         let w = await_witness(aw);
         let stash = self.stash(&captured);
         let meta = self.meta;
         let cap = self.cap;
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
+            #overrun_check
             #w.bind(&__flow_call);
             let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
             return ::near_flow::__private::Exit::Await {
                 calls: __flow_calls,
-                next: #meta.continuation(#next, #stash, __flow_meta),
+                next: #meta.continuation(#next, #stash, __flow_meta, #reserve),
             };
         };
 
@@ -427,6 +550,214 @@ impl<'a> Lowerer<'a> {
         body.extend(self.binds(&[ph_id]));
         body.extend(self.in_segment(next, |l| l.lower_block(remaining, &mut next_scope, k, live_out)));
         self.segments[next as usize] = Some(Segment { body, location: Some(await_location) });
+        pre
+    }
+
+    /// A loop containing `.await`: the code before it jumps to a head segment
+    /// that checks the bound and starts each iteration; the body jumps back
+    /// to the head; the head (or `break`) jumps to an exit segment.
+    fn loop_stmt(
+        &mut self,
+        stmt: Stmt,
+        tail: bool,
+        mut rest: Vec<Stmt>,
+        scope: &mut Scope,
+        k: &Cont,
+        live_out: &BTreeSet<String>,
+    ) -> TokenStream {
+        let (mut bind, mut attrs, expr) = match stmt {
+            Stmt::Local(l) => (Some(l.pat), l.attrs, *l.init.expect("loop initializer").expr),
+            Stmt::Expr(e, _) => (None, Vec::new(), e),
+            _ => unreachable!(),
+        };
+        let span = expr.span();
+        let (label, body, kind) = match expr {
+            Expr::ForLoop(f) => {
+                attrs.extend(f.attrs);
+                (f.label, f.body, LoopKind::For(*f.pat, *f.expr))
+            }
+            Expr::While(w) => {
+                attrs.extend(w.attrs);
+                (w.label, w.body, LoopKind::While(*w.cond))
+            }
+            Expr::Loop(l) => {
+                attrs.extend(l.attrs);
+                (l.label, l.body, LoopKind::Loop)
+            }
+            _ => unreachable!(),
+        };
+        if tail && matches!(kind, LoopKind::Loop) {
+            // The flow's value is the loop's.
+            bind = Some(syn::parse_quote!(__flow_loop_value));
+            rest = vec![Stmt::Expr(syn::parse_quote!(__flow_loop_value), None)];
+        }
+        let bound = match take_bound(&mut attrs, span) {
+            Ok(b) => b,
+            Err(e) => {
+                self.errors.push(e);
+                return TokenStream::new();
+            }
+        };
+        if bind.is_some() && !matches!(kind, LoopKind::Loop) {
+            return self
+                .error(span, "near-flow: only `loop` has a value; bind it with `let` only for `loop`");
+        }
+        if bind.is_some() && matches!(bound.overrun, Overrun::Break) {
+            return self.error(
+                bound.span,
+                "near-flow: a `loop` whose value is used needs `on_overrun = fail`: \
+                 `break` on overrun would leave it without a value",
+            );
+        }
+
+        let li = self.loops.len();
+        let count = Count::new(&bound.count);
+        let count_tokens = count.tokens();
+        self.loops.push(LoopBuild { head: 0, exit: 0, count, body_end: 0 });
+        let (iter, items, over) =
+            (iter_var(li), format_ident!("__flow_items_{}", li), format_ident!("__flow_over_{}", li));
+
+        let mut rest_live = uses_in_stmts(&rest);
+        rest_live.extend(live_out.iter().cloned());
+        let mut exit_scope = scope.clone();
+        let bind = bind.map(|pat| {
+            let bs = pattern_bindings(&pat);
+            let ids = self.declare_all(&bs, &mut exit_scope);
+            (pat, ids)
+        });
+        let exit_inputs = self.capture(&exit_scope, &rest_live);
+        let exit_label = self.join_labels.len();
+        self.join_labels.push(None);
+
+        let mut loop_scope = scope.clone();
+        let mut pre = TokenStream::new();
+        let mut synthetic = vec![iter.to_string()];
+        if let LoopKind::For(_, iterable) = &kind {
+            let iterable = self.rw.rewrite_expr(iterable.clone());
+            pre.extend(quote! {
+                let (mut #items, #over) = ::near_flow::__private::bounded_items(#iterable, #count_tokens);
+            });
+            let ids = self.declare_all(
+                &[
+                    Binding { ident: items.clone(), mutable: true },
+                    Binding { ident: over.clone(), mutable: false },
+                ],
+                &mut loop_scope,
+            );
+            pre.extend(self.binds(&ids));
+            synthetic.extend([items.to_string(), over.to_string()]);
+        }
+        pre.extend(quote!(let mut #iter: u64 = 0;));
+        let ids = self.declare_all(&[Binding { ident: iter.clone(), mutable: true }], &mut loop_scope);
+        pre.extend(self.binds(&ids));
+
+        let mut head_live = uses_in_stmts(&body.stmts);
+        if let LoopKind::While(cond) = &kind {
+            head_live.extend(uses_in_stmts(&[Stmt::Expr(cond.clone(), None)]));
+        }
+        head_live.extend(rest_live.iter().cloned());
+        head_live.extend(synthetic);
+        let head_inputs = self.capture(&loop_scope, &head_live);
+        let head_label = self.join_labels.len();
+        self.join_labels.push(None);
+        let into_head = Cont::Join { label: head_label, bind: None, inputs: head_inputs.clone() };
+        pre.extend(self.apply(None, &loop_scope, &into_head));
+
+        let head = self.alloc_segment();
+        self.join_labels[head_label] = Some(head);
+        self.loops[li].head = head;
+        let input_names: Vec<String> =
+            head_inputs.iter().map(|&id| self.vars[id].ident.to_string()).collect();
+        for name in body_bindings(&body) {
+            if input_names.contains(&name) {
+                self.errors.push(syn::Error::new(
+                    span,
+                    format!(
+                        "near-flow: `{name}` is shadowed inside a loop that awaits, but the outer `{name}` \
+                         is used across iterations or after the loop; rename the inner binding"
+                    ),
+                ));
+            }
+        }
+
+        let to_exit = self.jump(exit_label, None, &exit_inputs, quote!(()));
+        let continue_code = self.jump(head_label, None, &head_inputs, quote!(()));
+        let break_code = self.jump(exit_label, bind.as_ref(), &exit_inputs, quote!(__flow_break_value));
+        let overrun = match bound.overrun {
+            Overrun::Fail => {
+                let exit = self.rw.exit_index("overrun", bound.span);
+                let message = format!(
+                    "near-flow: loop at {} exceeded max_iterations({})",
+                    crate::analysis::location(span),
+                    bound.count.to_token_stream()
+                );
+                quote!(return ::near_flow::__private::overrunning(::std::string::String::from(#message), #exit);)
+            }
+            Overrun::Break => {
+                self.edges[head as usize].1.push(exit_label);
+                to_exit.clone()
+            }
+        };
+
+        let mut body_scope = Scope { vars: head_inputs.clone() };
+        let mut code = self.restore(&head_inputs);
+        let check_count = quote!(if #iter >= #count_tokens { #overrun });
+        match &kind {
+            LoopKind::For(pat, _) => {
+                self.edges[head as usize].1.push(exit_label);
+                code.extend(quote! {
+                    let ::core::option::Option::Some(#pat) = #items.pop() else {
+                        if #over { #overrun } else { #to_exit }
+                    };
+                });
+                let ids = self.declare_all(&pattern_bindings(pat), &mut body_scope);
+                code.extend(self.binds(&ids));
+            }
+            LoopKind::While(cond) => {
+                self.edges[head as usize].1.push(exit_label);
+                match cond {
+                    Expr::Let(l) => {
+                        let pat = &l.pat;
+                        let value = self.rw.rewrite_expr((*l.expr).clone());
+                        code.extend(quote!(let #pat = #value else { #to_exit };));
+                        let ids = self.declare_all(&pattern_bindings(pat), &mut body_scope);
+                        code.extend(self.binds(&ids));
+                    }
+                    cond => {
+                        let cond = self.rw.rewrite_expr(cond.clone());
+                        code.extend(quote!(if !(#cond) { #to_exit }));
+                    }
+                }
+                code.extend(check_count);
+            }
+            LoopKind::Loop => code.extend(check_count),
+        }
+        code.extend(quote!(#iter += 1;));
+
+        self.rw.loops.borrow_mut().push(LoopTarget {
+            label: label.map(|l| l.name.ident.to_string()),
+            head_label,
+            exit_label,
+            continue_code,
+            break_code,
+        });
+        self.loop_stack.push(li);
+        let back = Cont::Join { label: head_label, bind: None, inputs: head_inputs };
+        // The next iteration needs only what the head restores.
+        let carried: BTreeSet<String> = input_names.into_iter().collect();
+        code.extend(self.in_segment(head, |l| l.lower_block(body.stmts, &mut body_scope, &back, &carried)));
+        self.loop_stack.pop();
+        self.rw.loops.borrow_mut().pop();
+        self.segments[head as usize] = Some(Segment { body: code, location: None });
+        self.loops[li].body_end = (self.segments.len() - 1) as u16;
+
+        let exit = self.alloc_segment();
+        self.join_labels[exit_label] = Some(exit);
+        self.loops[li].exit = exit;
+        let mut code = self.restore(&exit_inputs);
+        let mut exit_scope = Scope { vars: exit_inputs };
+        code.extend(self.in_segment(exit, |l| l.lower_block(rest, &mut exit_scope, k, live_out)));
+        self.segments[exit as usize] = Some(Segment { body: code, location: None });
         pre
     }
 
@@ -519,6 +850,96 @@ const UNSUPPORTED: &str = "near-flow: this `.await` is not in a supported positi
      expression, and inside the branches of a statement-level `if`/`match`/block (including \
      `let x = if .. { .. }`)";
 
+fn iter_var(l: usize) -> Ident {
+    format_ident!("__flow_iter_{}", l)
+}
+
+fn loop_expr(e: &Expr) -> bool {
+    matches!(e, Expr::ForLoop(_) | Expr::While(_) | Expr::Loop(_))
+}
+
+/// A loop statement, or `let pat = loop { .. };`.
+fn is_loop_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(e, _) => loop_expr(e),
+        Stmt::Local(l) => {
+            l.init.as_ref().is_some_and(|i| i.diverge.is_none() && matches!(&*i.expr, Expr::Loop(_)))
+        }
+        _ => false,
+    }
+}
+
+fn loop_attrs(stmt: &Stmt) -> Vec<syn::Attribute> {
+    let of = |e: &Expr| match e {
+        Expr::ForLoop(f) => f.attrs.clone(),
+        Expr::While(w) => w.attrs.clone(),
+        Expr::Loop(l) => l.attrs.clone(),
+        _ => Vec::new(),
+    };
+    match stmt {
+        Stmt::Expr(e, _) => of(e),
+        Stmt::Local(l) => {
+            [l.attrs.clone(), l.init.as_ref().map(|i| of(&i.expr)).unwrap_or_default()].concat()
+        }
+        _ => Vec::new(),
+    }
+}
+
+const BOUND_SYNTAX: &str = "near-flow: a loop containing `.await` needs a bound: \
+     `#[max_iterations(N, on_overrun = fail)]` or `#[max_iterations(N, on_overrun = break)]`";
+
+/// Removes `#[max_iterations(N, on_overrun = fail | break)]` from `attrs`.
+fn take_bound(attrs: &mut Vec<syn::Attribute>, loop_span: Span) -> syn::Result<Bound> {
+    let i = attrs
+        .iter()
+        .position(|a| a.path().is_ident("max_iterations"))
+        .ok_or_else(|| syn::Error::new(loop_span, BOUND_SYNTAX))?;
+    let attr = attrs.remove(i);
+    let span = attr.span();
+    attr.parse_args_with(|input: syn::parse::ParseStream| {
+        let count: Expr = input.parse()?;
+        if input.is_empty() {
+            return Err(syn::Error::new(
+                span,
+                "near-flow: `on_overrun` is required: `on_overrun = fail` or `on_overrun = break`",
+            ));
+        }
+        input.parse::<syn::Token![,]>()?;
+        let key: Ident = input.parse()?;
+        if key != "on_overrun" {
+            return Err(syn::Error::new(key.span(), BOUND_SYNTAX));
+        }
+        input.parse::<syn::Token![=]>()?;
+        let overrun = if input.peek(syn::Token![break]) {
+            input.parse::<syn::Token![break]>()?;
+            Overrun::Break
+        } else {
+            let policy: Ident = input.parse()?;
+            if policy != "fail" {
+                return Err(syn::Error::new(policy.span(), "near-flow: `on_overrun` is `fail` or `break`"));
+            }
+            Overrun::Fail
+        };
+        Ok(Bound { count, overrun, span })
+    })
+}
+
+/// Names bound by `let` statements in a loop body (not in closures or items).
+fn body_bindings(body: &syn::Block) -> Vec<String> {
+    struct Finder(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_local(&mut self, l: &'ast syn::Local) {
+            self.0.extend(pattern_bindings(&l.pat).into_iter().map(|b| b.ident.to_string()));
+            syn::visit::visit_local(self, l);
+        }
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut f = Finder(Vec::new());
+    syn::visit::Visit::visit_block(&mut f, body);
+    f.0
+}
+
 /// Whether a statement obviously diverges (`return`, `break`, `continue`,
 /// `panic!`-like macros, `env::panic_str`).
 fn diverges(stmt: &Stmt) -> bool {
@@ -576,6 +997,7 @@ fn run_pass<'a>(
     rw: &'a Rewriter,
     meta: &'a TokenStream,
     cap: &'a TokenStream,
+    prefix: &'a str,
     known: Option<HashSet<usize>>,
 ) -> (Lowerer<'a>, Vec<Segment>) {
     let mut l = Lowerer {
@@ -589,6 +1011,9 @@ fn run_pass<'a>(
         step_overrides: Vec::new(),
         operands: Vec::new(),
         detaches: Vec::new(),
+        loops: Vec::new(),
+        loop_stack: Vec::new(),
+        prefix,
         current: 0,
         awaits: 0,
         errors: Vec::new(),
@@ -625,14 +1050,16 @@ pub fn lower(
     rw: &Rewriter,
     meta: &TokenStream,
     cap: &TokenStream,
+    prefix: &str,
 ) -> syn::Result<Lowered> {
     // Pass 1 finds which locals are captured; pass 2 emits witness bindings
     // for exactly those (binding every local would tie unrelated borrows to
     // the witnesses' lifetimes).
-    let (pass1, _) = run_pass(params, body, rw, meta, cap, None);
+    let (pass1, _) = run_pass(params, body, rw, meta, cap, prefix, None);
     crate::analysis::combine(pass1.errors)?;
     rw.forwards.borrow_mut().clear();
-    let (l, segments) = run_pass(params, body, rw, meta, cap, Some(pass1.captured));
+    rw.jumps.borrow_mut().clear();
+    let (l, segments) = run_pass(params, body, rw, meta, cap, prefix, Some(pass1.captured));
     crate::analysis::combine(l.errors.clone())?;
 
     let mut witnesses: Vec<Ident> =
@@ -652,21 +1079,33 @@ pub fn lower(
         .collect();
 
     let forwards = rw.forwards.borrow();
+    let jumps = rw.jumps.borrow();
     let edges = l
         .edges
         .iter()
         .enumerate()
         .map(|(n, (awaits, labels))| {
             let operand = l.operands[n].as_ref();
+            let join_all =
+                operand.and_then(crate::hints::join_all_bound).and_then(Result::ok).map(|e| Count::new(&e));
+            let jumped = jumps.iter().filter(|(seg, _)| *seg as usize == n).map(|(_, label)| label);
             Edges {
                 awaits: awaits.clone(),
-                joins: labels.iter().map(|&label| l.join_labels[label].expect("join label")).collect(),
+                joins: labels
+                    .iter()
+                    .chain(jumped)
+                    .map(|&label| l.join_labels[label].expect("join label"))
+                    .collect(),
                 forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
                 hints: l.step_hints[n].clone(),
                 overrides: l.step_overrides[n].clone(),
-                calls: operand
-                    .map(|o| crate::hints::awaited_calls(o).iter().map(crate::hints::call_gas).collect())
-                    .unwrap_or_default(),
+                calls: match (operand, &join_all) {
+                    (Some(o), None) => {
+                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_gas).collect()
+                    }
+                    _ => Vec::new(),
+                },
+                join_all,
                 detached: l.detaches[n].clone(),
                 code: format!(
                     "{} / {}",
@@ -676,5 +1115,15 @@ pub fn lower(
             }
         })
         .collect();
-    Ok(Lowered { segments, edges, witnesses, join_consts })
+    let loops = l
+        .loops
+        .iter()
+        .map(|b| LoopInfo {
+            head: b.head,
+            exit: b.exit,
+            count: b.count.clone(),
+            body: (b.head..=b.body_end).collect(),
+        })
+        .collect();
+    Ok(Lowered { loops, segments, edges, witnesses, join_consts })
 }

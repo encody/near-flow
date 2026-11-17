@@ -3,45 +3,65 @@
 
 version = 2
 
+[flows.balances_at_once.steps.0]
+layout = "daa13cb200fbf7d3"
+receipt = 6049743634163
+
+[flows.balances_at_once.steps.1]
+layout = "83d4f6c2d5e7e5b8"
+receipt = 2495196153117
+finalize = 1538301177507
+calls = [1677285229610, 1677285229610, 1677285229610, 1677285229610, 1677285229610]
+
+[flows.balances_in_turn.steps.0]
+layout = "eb5991470a464988"
+receipt = 4007067895259
+
+[flows.balances_in_turn.steps.2]
+layout = "083254ada60ed629"
+receipt = 3668463115173
+finalize = 1948098495412
+calls = [1677285229610]
+
 [flows.read_then_forward.steps.0]
-layout = "2dc391f551f1f723"
-receipt = 3900506298077
+layout = "b65080e6793d889e"
+receipt = 3932578946730
 
 [flows.read_then_forward.steps.1]
 layout = "7c5e17adc1a42095"
-receipt = 3225876604701
-finalize = 1917063444465
+receipt = 3256316665403
+finalize = 1948202393868
 calls = [1677285229610]
 forward = 1677285229610
 
 [flows.reserve_and_check.steps.0]
-layout = "16d386593736c87b"
-receipt = 4267703749352
+layout = "1fa8728eb62d4bd3"
+receipt = 4299309373186
 
 [flows.reserve_and_check.steps.1]
 layout = "978abb1964e16a46"
-receipt = 2591238709020
-finalize = 2583223049258
+receipt = 2621176173834
+finalize = 2613989727323
 calls = [1662830361405]
 
 [flows.three_reads.steps.0]
-layout = "9dfd0f696d424c7a"
-receipt = 3888073093059
+layout = "ef803e5490c0c705"
+receipt = 3919746813080
 
 [flows.three_reads.steps.1]
-layout = "f1265eb4d4b570f4"
-receipt = 3568603314144
-finalize = 1503433010270
+layout = "612310e92dcff820"
+receipt = 3600665227215
+finalize = 1534199688335
 calls = [1677285229610]
 
 [flows.three_reads.steps.2]
-layout = "9b4f2920b6e62d2b"
-receipt = 3566092843443
-finalize = 1445193234880
+layout = "952ea30a759fcc70"
+receipt = 3598154756513
+finalize = 1475959912946
 calls = [1677285229610]
 
 [flows.three_reads.steps.3]
 layout = "94d7f491abd976b2"
-receipt = 2272158234234
-finalize = 1445193234880
+receipt = 2302188505925
+finalize = 1475959912946
 calls = [1677285229610]

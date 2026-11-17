@@ -424,6 +424,7 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
         .await?
         .into_result()?;
     let ft = env.ft.id();
+    let five = vec![probe.id().clone(); 5];
     let cases: Vec<(&Contract, &str, Value)> = vec![
         (&env.exchange, "withdraw", json!({ "token": ft, "amount": "10" })),
         (&env.exchange, "withdraw_checked", json!({ "token": ft, "amount": "10", "check_liquidity": true })),
@@ -431,6 +432,9 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
         (&env.exchange, "holdings_untyped", json!({ "token": ft })),
         (&probe, "three_reads", json!({ "token": ft })),
         (&probe, "read_then_forward", json!({ "token": ft, "forward_to": ft })),
+        // Loops and `join_all` are budgeted for their full bound, so use it.
+        (&probe, "balances_in_turn", json!({ "token": ft, "accounts": five })),
+        (&probe, "balances_at_once", json!({ "token": ft, "accounts": five })),
     ];
     for (contract, method, args) in cases {
         let gas = budget(&env.user, contract, method, &args).await?;
@@ -461,5 +465,37 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
     env.exchange.call("stop_drain").transact().await?.into_result()?;
     let res = env.call("withdraw", withdraw).await?;
     assert!(res.is_success(), "{res:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    ft.call("mint")
+        .args_json(json!({ "account_id": probe.id(), "amount": "7" }))
+        .transact()
+        .await?
+        .into_result()?;
+    let user = worker.dev_create_account().await?;
+    let run = |method: &'static str, accounts: usize| {
+        user.call(probe.id(), method)
+            .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); accounts] }))
+            .max_gas()
+            .transact()
+    };
+
+    for method in ["balances_in_turn", "balances_at_once"] {
+        let res = record(run(method, 3).await?);
+        assert!(res.is_success(), "{method}: {res:#?}");
+        assert_eq!(res.json::<String>()?, "21", "{method}");
+        let res = record(run(method, 6).await?);
+        assert!(res.is_failure(), "{method}: {res:#?}");
+        let text = failure_text(&res);
+        assert!(text.contains("exceeded max_iterations(5)") || text.contains("more than 5 calls"), "{text}");
+    }
     Ok(())
 }
