@@ -206,7 +206,7 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 2. **Build the CFG.** Branches that rejoin after an `.await` share their continuation, so code after an `if` is never duplicated.
 3. **Liveness analysis** (syntactic) decides which locals cross each `.await`. Those locals make up the step's captured set.
 4. **Emit step code.** Step 0 goes into the public entry method; every other step becomes a `match` arm in `__flow_<name>_resume`. The arm starts by reading the call result into the user's `let ... else` or `match`.
-5. **Hash each step's layout** (captured set plus CFG position) into a `SCHEMA_HASH`.
+5. **Hash each step's code** (its tokens, the joins it runs and the `.await` it resumes from) into a `SCHEMA_HASH`, so a continuation can only resume the exact code that created it.
 
 ### Continuation encoding
 
@@ -214,7 +214,7 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 #[derive(BorshSerialize, BorshDeserialize)]
 pub struct Continuation {
     pub step: u16,
-    pub schema: [u8; 8],      // SCHEMA_HASH of this step's layout
+    pub schema: [u8; 8],      // SCHEMA_HASH of this step's code
     pub vars: Vec<Vec<u8>>,   // one Borsh blob per captured local
 }
 ```
@@ -415,11 +415,13 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 ### Upgrades with flows in flight
 
-A continuation serialized by version N can be resumed by version N+1, so every step layout is versioned.
+A NEAR account runs one version of its code at a time, so a flow in flight during an upgrade would resume on code it didn't start on. Durable-execution systems avoid this by keeping each run on the code it started with and retiring old code once its runs finish (Temporal's pinned workflows, Restate's immutable deployments, Azure Durable Functions' side-by-side deployments); migrating or patching in-flight runs is the costly fallback, kept for long-running workflows. On NEAR, keeping a run on its code means draining before the deploy. Flows wait only a few blocks between steps, so a drain takes seconds.
 
-- Each continuation carries its step's `SCHEMA_HASH`; a resume with an unknown hash panics, and the finalizer then releases the flow's locks and rejects. Any refund in that step never runs, which is why in-flight hashes must not be dropped (below).
-- When a flow's layout changes, old steps are kept with `#[flow(legacy = "<hash>")]` or migrated explicitly.
-- The lockfile records which hashes have been deployed. The macro refuses to drop a hash that may still be in flight unless the developer confirms it.
+- **Strict detection.** Each continuation carries its step's `SCHEMA_HASH`, a hash of the step's code. A resume with any other hash panics; the finalizer releases the flow's locks and the caller sees a failure. A continuation therefore never runs code other than the code that created it. Any compensation in that step doesn't run either, which is why upgrades drain first. The hash doesn't include `type_name`s, so upgrading the compiler alone rejects nothing.
+- **Draining.** near-flow records each flow in flight in contract storage, with the block height of its latest step, and removes it when the outermost finalizer runs. `near_flow::drain::start()` stops new flows from starting: entry methods reject before doing anything, and methods that aren't flows are unaffected. `near_flow::drain::is_complete(stale_after_blocks)` says whether no flow has made progress within `stale_after_blocks`; `near_flow::drain::in_flight()` lists what is still recorded; `near_flow::drain::stop()` lets flows start again. The threshold must exceed the longest wait between two steps; yield waits up to 200 blocks, so the default is 500. near-flow doesn't decide who may drain: the contract exposes these in its own admin methods.
+- **Stuck flows.** Every step is followed by a finalizer that removes the flow's record when the flow ends, so a flow with no progress within the threshold means a receipt near-flow scheduled never ran. That is almost always a bug: in near-flow (a finalizer reservation too small) or in the contract (hand-edited gas bounds, say); extreme network congestion is the rare exception. Such a flow ages out of `is_complete` rather than blocking every future drain, but it may still hold locks. `near_flow::drain::stuck(stale_after_blocks)` lists these flows, and `near_flow::drain::abandon(flow_id, stale_after_blocks)` removes one's record and releases its locks, logging the flow and its last step's block height. It refuses a flow that made progress within the threshold. Each resume step checks that its flow's record still exists, so a receipt arriving after its flow was abandoned can't continue it. Abandoning is recovery after investigating the bug, not a routine step.
+- **The upgrade procedure** is: start a drain, poll until it is complete, deploy, stop the drain. Requests that arrive meanwhile fail with a message to retry.
+- **Long waits.** `flow::signal` and `#[flow(stored)]` (v0.3) can keep a flow waiting for minutes or indefinitely, beyond what a drain can wait for. Versioning for them is decided with v0.3.
 
 ### Testing
 
@@ -533,6 +535,12 @@ A per-impl `#[near_flow::flows(trace = false)]` can be added later without break
 | A build-time environment variable (`NEAR_FLOW_TRACE`, with per-crate overrides) | Works on stable if the macro emits `option_env!` so Cargo tracks it, but reproducible builds only see variables listed in `passed_env`, and the setting isn't visible in `Cargo.toml`. Per-crate control would mean per contract anyway |
 | A tracing switch in contract state | Each receipt would pay a storage read, which costs more than the log line |
 | A new call builder replacing `near_sdk::Promise` | Unnecessary: `Call<R>` wraps `Promise` and converts back, so existing promise code keeps working |
+| Keeping old steps with `#[flow(legacy = "<hash>")]` | The developer maintains a copy of every changed flow until its old continuations are gone, for windows of seconds that a drain covers |
+| Migrating in-flight continuations to new code | Migrations are hard to write and test, and only needed when a contract can't drain for a few seconds, which anyone able to upgrade it can do |
+| Recording deployed hashes in the lockfile | near-flow never sees deployments; with strict detection and draining, nothing needs to know which hashes were deployed |
+| Hashing captured locals and the step number (the original design) | Adding or removing an `.await` renumbers later steps; an old continuation could then resume a different step that captures the same locals |
+| An in-flight counter for drains | One finalizer that never runs leaves it above zero forever, blocking every later drain; per-flow records with block heights age out |
+| Queueing requests during a drain behind a yield | The resumed callback is a receipt from the contract to itself, so flow code would see the contract rather than the caller as predecessor; it would run the new code with arguments encoded for the old method; a deposit needs refunding on timeout |
 
 ### Open questions
 
@@ -540,6 +548,7 @@ A per-impl `#[near_flow::flows(trace = false)]` can be added later without break
 - [ ] How should `flow::signal` authorize the resuming caller: a capability passed to the resumer, or a plain access check in user code?
 - [ ] Should the reload-`self` lint be on by default, and how noisy is it on real contracts?
 - [ ] Should the macro flag code placed between an `.await` and the branch that handles its result?
+- [ ] How should flows that wait for long periods (`flow::signal`, `#[flow(stored)]`) survive upgrades? Version branching within one flow, as in Temporal's patches and Azure's orchestration versions, is the leading candidate.
 - [ ] Does the protocol charge for copying a promise result into a register before near-sdk checks its length? If so, the cap bounds decoding cost but not copying cost, and reservations must cover a result at the protocol's `max_length_returned_data`.
 
 ### Decided
@@ -552,11 +561,12 @@ A per-impl `#[near_flow::flows(trace = false)]` can be added later without break
 - **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
 - **Result length cap.** A static 16 KiB default, overridable per contract, per interface method and per call.
 - **Debug tracing.** One log line per generated receipt, written before user code, behind an opt-in `trace` feature that only the contract crate enables; gas is profiled with it on.
+- **Upgrades drain flows; no legacy steps, migrations or deployment tracking.** A continuation resumes only the code that created it. Upgrading means starting a drain, waiting until no flow has made progress within a staleness threshold (500 blocks by default, configurable per contract), deploying and stopping the drain; new flows are rejected meanwhile. A flow stuck past the threshold indicates a bug; it can be abandoned, which releases its locks and stops it for good. near-flow provides only these primitives and doesn't record deployments.
 - **Nested call results, one shape for every type.** `Result<Result<T, Unreadable>, Reverted>`, including `T = ()`, which decodes strictly (empty or `null`). The outer layer says whether the callee committed; compensation decisions match only that layer.
 
 ### Rollout
 
 1. **v0.1:** `#[near_flow::ext]` with `ext_awaitable`, `.returns` / `.returns_borsh` / `.returns_raw` / `.raw()`, the result length cap and its overrides, `Call<R>` wrapping `Promise`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, debug tracing, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`.
-2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, schema hashes for upgrades.
+2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, strict schema hashes and upgrade drains.
 3. **v0.3:** bounded loops, `flow::signal`, `#[flow(stored)]`, events.
 4. Port one production contract flow (for example a withdraw path) and compare gas, latency and line count with the current callback version.
