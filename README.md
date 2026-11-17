@@ -177,7 +177,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
 - `.await` may appear in statements, `let` and `let ... else` initializers, `match`
   scrutinees, the tail expression, and inside the branches of a statement-level `if` /
-  `match` / block (including `let x = if ..`). Not in loops, closures, match guards,
+  `match` / block (including `let x = if ..`), and in the body of a loop with
+  `#[max_iterations(..)]`. Not in a loop's condition or iterable, closures, match guards,
   `let ... else` blocks, or on the right of `&&` / `||`.
 - Locals that live across an `.await` must implement `BorshSerialize` and
   `BorshDeserialize`. Borrows cannot cross an `.await`.
