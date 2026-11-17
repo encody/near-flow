@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use near_workspaces::network::Sandbox;
 use near_workspaces::result::ExecutionFinalResult;
-use near_workspaces::types::NearToken;
+use near_workspaces::types::{Gas, NearToken};
 use near_workspaces::{Account, Contract, Worker};
 use serde_json::{json, Value};
 
@@ -372,6 +372,8 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
             .await?,
     );
     let lines = logs(&res);
+    let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
+    assert!(lines.iter().all(|l| l.contains(&id)), "every line carries the flow id: {lines:#?}");
     assert!(lines.iter().any(|l| l.ends_with("forwarded call committed")), "{lines:#?}");
     assert!(lines.iter().any(|l| l.contains("ok: forward at examples/probe/src/lib.rs:")), "{lines:#?}");
     Ok(())
@@ -390,5 +392,51 @@ async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
     let exchange_wasm = wasm("near-flow-example-exchange");
     assert!(!exchange_wasm.windows(b"started at".len()).any(|w| w == b"started at"));
     assert!(wasm("near-flow-example-probe").windows(b"started at".len()).any(|w| w == b"started at"));
+    Ok(())
+}
+
+/// A flow's budget, from the first transaction too small to start it. With
+/// less gas still, the receipt fails before the budget check.
+async fn budget(user: &Account, contract: &Contract, method: &str, args: &Value) -> anyhow::Result<u64> {
+    for tgas in 2..30 {
+        let res = user.call(contract.id(), method).args_json(args).gas(Gas::from_tgas(tgas)).transact().await?;
+        let text = failure_text(&res);
+        if let Some(gas) = text.split("of prepaid gas (").nth(1).and_then(|t| t.split(" gas)").next()) {
+            return Ok(gas.parse()?);
+        }
+        anyhow::ensure!(res.is_failure(), "{method} started with {tgas} Tgas before reporting its budget");
+    }
+    anyhow::bail!("{method}: no budget reported")
+}
+
+/// Funded with exactly its budget, every flow runs to the end: each receipt's
+/// reservation covers its measured gas and everything it creates.
+#[tokio::test]
+async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
+    let env = setup().await?;
+    let probe = env.worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    env.ft
+        .call("mint")
+        .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
+        .transact()
+        .await?
+        .into_result()?;
+    let ft = env.ft.id();
+    let cases: Vec<(&Contract, &str, Value)> = vec![
+        (&env.exchange, "withdraw", json!({ "token": ft, "amount": "10" })),
+        (&env.exchange, "withdraw_checked", json!({ "token": ft, "amount": "10", "check_liquidity": true })),
+        (&env.exchange, "audit", json!({ "token_a": ft, "token_b": env.ft2.id() })),
+        (&env.exchange, "holdings_untyped", json!({ "token": ft })),
+        (&probe, "three_reads", json!({ "token": ft })),
+        (&probe, "read_then_forward", json!({ "token": ft, "forward_to": ft })),
+    ];
+    for (contract, method, args) in cases {
+        let gas = budget(&env.user, contract, method, &args).await?;
+        let res = record(
+            env.user.call(contract.id(), method).args_json(&args).gas(Gas::from_gas(gas)).transact().await?,
+        );
+        assert!(res.is_success(), "{method} with exactly {gas} gas: {res:#?}");
+    }
     Ok(())
 }

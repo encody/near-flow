@@ -5,7 +5,7 @@ use near_flow::Unreadable;
 use near_flow::{FlowTester, RunOutcome};
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
+use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
 
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
@@ -234,6 +234,18 @@ impl Lab {
         let _ = ext_svc::ext_awaitable(svc).get("p".into()).await;
         let _ = self.locks.acquire(&"p".to_string());
         panic!("after acquiring");
+    }
+
+    /// Gas settings at the cost site.
+    pub async fn hinted(&mut self, svc: AccountId) -> u64 {
+        near_flow::gas_hint!(Gas::from_tgas(40));
+        ext_svc::ext_awaitable(svc.clone()).put("d".into(), 1).gas_hint(Gas::from_tgas(7)).detach();
+        let (a, b) = join!(
+            ext_svc::ext_awaitable(svc.clone()).get("a".into()).gas_hint(Gas::from_tgas(30)),
+            ext_svc::ext_awaitable(svc.clone()).get("b".into()).gas_override(Gas::from_tgas(4)),
+        )
+        .await;
+        val(a) + val(b)
     }
 
     pub fn acquire_outside_flow(&mut self) {
@@ -612,7 +624,7 @@ fn reverted_transaction_starts_no_flows() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 49.0 Tgas of prepaid gas, got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 56.0 Tgas of prepaid gas (56000000000000 gas), got 20.0 Tgas")]
 fn underfunded_flow_fails_before_step_zero() {
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
@@ -621,4 +633,27 @@ fn underfunded_flow_fails_before_step_zero() {
         .build());
     let mut t = FlowTester::new(Lab::new());
     t.start(|c| c.sum_two(svc()));
+}
+
+#[test]
+fn gas_settings_reserve_gas_for_calls() {
+    let mut t = tester();
+    let run = t.start(|c| c.hinted(svc()));
+    let static_gas: Vec<u64> = run.pending_calls().iter().map(|c| c.static_gas).collect();
+    assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas(), Gas::from_tgas(4).as_gas()]);
+    assert_eq!(t.take_detached()[0].static_gas, Gas::from_tgas(7).as_gas());
+}
+
+#[test]
+#[should_panic(expected = "needs at least 108.0 Tgas of prepaid gas (108000000000000 gas), got 100.0 Tgas")]
+fn gas_settings_count_in_the_budget() {
+    // Step hint 40 + detached 7 + calls 30 and 4 + resume 10 + finalizer 8 +
+    // reject 3, and 1 Tgas for each of the 6 receipts created.
+    testing_env!(VMContextBuilder::new()
+        .current_account_id("lab.near".parse().unwrap())
+        .predecessor_account_id("user.near".parse().unwrap())
+        .prepaid_gas(Gas::from_tgas(100))
+        .build());
+    let mut t = FlowTester::new(Lab::new());
+    t.start(|c| c.hinted(svc()));
 }

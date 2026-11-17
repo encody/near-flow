@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use near_flow::prelude::*;
 use near_sdk::json_types::U128;
-use near_sdk::{env, near, AccountId, PanicOnDefault, PromiseOrValue};
+use near_sdk::{env, near, AccountId, Gas, PanicOnDefault, PromiseOrValue};
 
 #[near_flow::ext(ext_ft)] // wraps near-sdk's #[ext_contract(ext_ft)]
 pub trait FungibleToken {
@@ -88,6 +88,7 @@ impl Exchange {
         let Ok(_) = ext_ft::ext_awaitable(token.clone()) // typed sibling of near-sdk's ext()
             .ft_transfer(user.clone(), amount, None) // pick the method
             .deposit(ONE_YOCTO) // then configure the call
+            .gas_hint(Gas::from_tgas(5)) // at least this: `token` is user-supplied, so tests can't see its worst case
             .await
         // receipt boundary; Ok(_): committed, return value ignored
         else {
