@@ -256,10 +256,12 @@ The step's outcome travels up as an ordinary successful value:
 ```rust
 #[derive(BorshSerialize, BorshDeserialize)]
 enum FlowOutcome {
-    Done(Vec<u8>),    // the bytes the caller receives: the encoded return value, or a forwarded call's result
-    Failed(Vec<u8>),  // the flow's error, a panic, or a forwarded call that reverted
+    Done { value: Vec<u8>, exit: u16 },   // the bytes the caller receives: the encoded return value, or a forwarded call's result
+    Failed { error: Vec<u8>, exit: u16 }, // the flow's error, a panic, or a forwarded call that reverted
 }
 ```
+
+`exit` indexes the flow's table of exit locations, used only by debug tracing (see Debug tracing).
 
 - **A resume step** either schedules the next call and returns its promise, or ends the flow: it releases the flow's locks and returns `Done` or `Failed`. It never panics on `Err`, so a refund in an `else` branch commits.
 - **A finalizer** reads its own resume step's result. `Failed` there can mean only one thing: that resume step panicked. The finalizer releases the flow's locks and produces `Failed`; otherwise it passes the `FlowOutcome` through unchanged. The outermost finalizer then returns `Done`'s bytes as its own result, or schedules `__flow_reject`.
@@ -394,6 +396,8 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 2. **Gas lockfile.** `cargo near-flow profile` runs the flows in sandbox tests and records, per step, the worst observed usage plus a margin in `flow-gas.lock`, stored next to the crate's `Cargo.toml` (see below). Real usage varies between runs, so the file holds bounds, not exact figures. The macro reads it at compile time; CI fails if a measured step exceeds its locked bound. Steps with no entry fall back to conservative defaults and produce a warning.
 3. **Upfront budget check.** From the step graph and the lockfile, the macro computes the cost of the most expensive path, finalizers included. The entry method checks `prepaid_gas >= critical_path` before any side effect, so an underfunded transaction fails at once, not four receipts in with a lock held. Each resume step's reservation covers decoding a result at its length cap.
 
+**Tracing is profiled.** Lockfile bounds are measured with the `trace` feature on, so they hold whether or not a deployment traces (see Debug tracing).
+
 **Finalizer gas is reserved, not weighted.** Each finalizer gets a fixed amount counted on every path, so it can never be starved by a greedy step.
 
 **Depth.** Every finalizer stays pending until the flow ends, and each holds its reserved gas, so the prepaid gas a flow needs grows linearly with its number of sequential awaits. In the simulation, with 5 Tgas per call and a 1 Tgas resume bound, a flow needs about 3.5 + 16·N Tgas, which allows N = 18 under the 300 Tgas cap; only about 9 Tgas per step is actually burnt. Lockfile-measured finalizer bounds raise that ceiling. The macro rejects at compile time any flow whose most expensive path exceeds 300 Tgas, rather than leaving every call to it to fail the upfront check.
@@ -441,6 +445,57 @@ Deterministic interleaving tests are close to impossible with near-sdk today, an
 
 Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step and outcome), `flow_failed` (returned `Err`, or panicked) and `flow_completed`. Indexers can then reconstruct any flow from its events.
 
+### Debug tracing
+
+With the `trace` feature on, every receipt near-flow generates writes one plain-text log line saying where in the source the flow is. These lines are for people debugging a transaction, not for indexers: the NEP-297 events above are the machine-readable channel, and the trace format is not a stable interface.
+
+```
+near-flow: withdraw 4XqTm2…9bFz: started at src/lib.rs:54, 30.0 Tgas
+near-flow: withdraw 4XqTm2…9bFz: step 1 at src/lib.rs:61, ft.near ft_transfer reverted, 14.1 Tgas
+near-flow: withdraw 4XqTm2…9bFz: failed: Err at src/lib.rs:64
+```
+
+(The flow id is shortened here; the line carries it in full, so an explorer search finds every receipt of the flow.)
+
+| Receipt | Line |
+| --- | --- |
+| Entry | The flow's source location and the prepaid gas |
+| Resume | The `.await` it resumed from, the callee and method, whether the call committed, reverted or is unreadable, and the prepaid gas |
+| Inner finalizer | Nothing when it passes the outcome up; "step k panicked, locks released" when it catches a panic |
+| Outermost finalizer | The exit point: `Ok` or `Err` at a source location, or the step that panicked |
+| `__flow_wrap`, `__flow_reject` | Whether the forwarded call committed; the flow's failure |
+
+**Source locations.** The macro sees every `.await`, `return`, `?` and tail expression in a flow body and writes their locations into the generated code as string literals, from `proc_macro::Span::file`, `line` and `column` (stable since Rust 1.88). Nothing is formatted at run time beyond the values that change. `FlowOutcome::Done` and `Failed` carry an exit index into the flow's table of exit locations, so the outermost finalizer can name the line a flow ended on. Panics locate themselves: near-sdk's panic hook passes the standard panic message, which includes the file and line, to the runtime. `require!` and `env::panic_str` carry no location; the finalizer's line still names the step.
+
+**Logged first.** A receipt may write at most 100 log lines and 16 KiB of logs in total; past either limit the receipt fails ([parameters](https://docs.rs/crate/near-parameters/0.34.3/source/res/runtime_configs/parameters.yaml)). Each trace line is written before any user code runs and is capped at 512 bytes, so it can never be the line that crosses a limit; it only takes one of the 100. Finalizers, `__flow_wrap` and `__flow_reject` run no user code.
+
+**Not logged:** captured locals, call results and error values. They are unbounded in size and would need `Debug` on every type. `FlowTester` prints a full trace off-chain instead, with values, at no gas cost; the rejection message carries the error as before, capped in length.
+
+**Cost.** Logging is charged per line and per byte, including UTF-8 decoding: about 0.04 Tgas for a 120-byte line, or 1–4% of a typical step. A three-step flow writes about seven lines, roughly 0.3 Tgas.
+
+**Turning it on.** `trace` is a feature of the near-flow crate, off by default. Because enabling it only adds code, feature unification can't surprise anyone: if any crate in the build enables it, it is on. A contract exposes it as its own feature:
+
+```toml
+[features]
+trace = ["near-flow/trace"]
+```
+
+```sh
+cargo near build non-reproducible-wasm --features trace
+```
+
+The generated code checks `near_flow::__private::TRACE`, a constant defined in the near-flow crate as `cfg!(feature = "trace")`. The check must live there: generated code is compiled in the user's crate, where `#[cfg(feature = "trace")]` would test the user's features. With the feature off the constant is `false`, and the compiler removes the logging code and its strings.
+
+Features are part of the build command, so a reproducible-build variant that passes `--features trace` is recorded in the contract's NEP-330 metadata and verified like any other build.
+
+Rules:
+
+1. **Libraries never enable `trace`.** Only the contract crate does. A dependency that enabled it would force tracing on for every contract using it. This is a convention, as for the `log` crate's global level features; Cargo does not enforce it.
+2. **Gas profiling always enables `trace`.** `cargo near-flow profile` builds with the feature on, so `flow-gas.lock` bounds are safe whether or not a deployment traces.
+3. **The documentation recommends it.** Developers should get traces on testnet without having to discover the option; whether to trace on mainnet is the contract owner's choice.
+
+A per-impl `#[near_flow::flows(trace = false)]` can be added later without breaking anything. It isn't needed in v1: every flow of a contract compiles in that contract's crate, including flows generated by a library's macros, so a per-crate setting would mean per contract. Logs written by other contracts already appear under those contracts' accounts.
+
 ## Alternatives, open questions and rollout
 
 ### Alternatives considered
@@ -472,6 +527,11 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 | `.awaitable()` at the end of the chain (after the method) | Not possible with types: near-sdk's generated method has already returned an untyped `Promise`. `.returns::<R>()` is the end-of-chain form, with an explicit type |
 | Awaiting a plain `Promise` with the result type inferred from use | No compile-time check against the trait's declared type; Borsh results would need annotations |
 | Collapsing calls declared to return `()` into `Result<(), Reverted>` | Hides interface mismatches (a callee returning a value where none was declared) and adds a special case to every result description. With one shape, `Ok(_)` already says "committed, return value ignored" |
+| Debug tracing on by default, turned off with `default-features = false` | Feature unification re-enables it as soon as any dependency uses near-flow with default features |
+| A non-additive `trace-off` feature, set only by the contract crate (as `log`'s level features are) | Works, but goes against Cargo's rule that features are additive. An opt-in `trace` feature gives the same control without that |
+| Turning tracing off with `RUSTFLAGS="--cfg …"` | cargo-near controls the build's rustflags and unsets `CARGO_ENCODED_RUSTFLAGS`; `rustflags` in `.cargo/config.toml` are ignored when `RUSTFLAGS` is set |
+| A build-time environment variable (`NEAR_FLOW_TRACE`, with per-crate overrides) | Works on stable if the macro emits `option_env!` so Cargo tracks it, but reproducible builds only see variables listed in `passed_env`, and the setting isn't visible in `Cargo.toml`. Per-crate control would mean per contract anyway |
+| A tracing switch in contract state | Each receipt would pay a storage read, which costs more than the log line |
 | A new call builder replacing `near_sdk::Promise` | Unnecessary: `Call<R>` wraps `Promise` and converts back, so existing promise code keeps working |
 
 ### Open questions
@@ -491,11 +551,12 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
 - **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
 - **Result length cap.** A static 16 KiB default, overridable per contract, per interface method and per call.
+- **Debug tracing.** One log line per generated receipt, written before user code, behind an opt-in `trace` feature that only the contract crate enables; gas is profiled with it on.
 - **Nested call results, one shape for every type.** `Result<Result<T, Unreadable>, Reverted>`, including `T = ()`, which decodes strictly (empty or `null`). The outer layer says whether the callee committed; compensation decisions match only that layer.
 
 ### Rollout
 
-1. **v0.1:** `#[near_flow::ext]` with `ext_awaitable`, `.returns` / `.returns_borsh` / `.returns_raw` / `.raw()`, the result length cap and its overrides, `Call<R>` wrapping `Promise`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`.
+1. **v0.1:** `#[near_flow::ext]` with `ext_awaitable`, `.returns` / `.returns_borsh` / `.returns_raw` / `.raw()`, the result length cap and its overrides, `Call<R>` wrapping `Promise`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`, debug tracing.
 2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, schema hashes for upgrades.
 3. **v0.3:** bounded loops, `flow::signal`, `#[flow(stored)]`, events.
 4. Port one production contract flow (for example a withdraw path) and compare gas, latency and line count with the current callback version.
