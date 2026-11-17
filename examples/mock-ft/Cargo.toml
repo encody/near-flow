@@ -1,0 +1,13 @@
+[package]
+name = "near-flow-example-mock-ft"
+description = "A minimal NEP-141-like token for near-flow's sandbox tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+near-sdk = { workspace = true, features = ["wee_alloc"] }

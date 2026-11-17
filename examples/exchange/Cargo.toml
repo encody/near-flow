@@ -1,0 +1,17 @@
+[package]
+name = "near-flow-example-exchange"
+description = "Example contract: withdrawals with near-flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+near-sdk = { workspace = true, features = ["wee_alloc"] }
+near-flow.workspace = true
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["unit-testing"] }

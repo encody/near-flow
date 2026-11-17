@@ -1,0 +1,405 @@
+//! Off-chain, deterministic driver for flows.
+//!
+//! Flows are explicit state machines, so tests can run them step by step with
+//! full control over call results, interleaved transactions and panics.
+
+use std::any::Any;
+use std::cell::{Ref, RefCell, RefMut};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
+
+use borsh::{BorshDeserialize, BorshSerialize};
+
+use crate::__private::{Continuation, FlowHandle, Outcome, RawResult, StepOutcome};
+use crate::{CallDescriptor, Reverted, Unreadable};
+
+struct Started {
+    handle: Box<dyn Any>,
+    flow: &'static str,
+    outcome: StepOutcome,
+}
+
+thread_local! {
+    static RECORDING: RefCell<Option<Vec<Started>>> = const { RefCell::new(None) };
+    static DETACHED: RefCell<Vec<CallDescriptor>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn record_start<C: 'static, T: serde::Serialize>(handle: FlowHandle<C>, outcome: &Outcome<T>) {
+    RECORDING.with(|r| {
+        if let Some(started) = r.borrow_mut().as_mut() {
+            let outcome = match outcome {
+                Outcome::Await { calls, next } => {
+                    StepOutcome::Await { calls: calls.clone(), next: next.clone() }
+                }
+                Outcome::Forward(d) => StepOutcome::Forward(d.clone()),
+                Outcome::Done(v) => StepOutcome::Done(serde_json::to_vec(v).expect("serialize result")),
+                Outcome::Fail(m) => StepOutcome::Fail(m.clone().into_bytes()),
+            };
+            started.push(Started { handle: Box::new(handle), flow: handle.meta.name, outcome });
+        }
+    });
+}
+
+pub(crate) fn record_detached(d: &CallDescriptor) {
+    DETACHED.with(|v| v.borrow_mut().push(d.clone()));
+}
+
+/// Where a flow run stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Waiting for the results of these calls.
+    Pending { calls: Vec<CallDescriptor> },
+    /// Finished; the JSON value the caller receives.
+    Done(Vec<u8>),
+    /// Failed: the flow returned `Err`, or a step panicked.
+    Failed(String),
+    /// Ended with a tail call; the caller receives this call's result.
+    Forwarded(CallDescriptor),
+}
+
+struct Run<C> {
+    flow: &'static str,
+    handle: FlowHandle<C>,
+    state: RunState,
+}
+
+enum RunState {
+    Pending { calls: Vec<CallDescriptor>, next: Continuation, results: Vec<Option<RawResult>> },
+    Finished(RunOutcome),
+}
+
+struct Inner<C> {
+    contract: C,
+    runs: Vec<Run<C>>,
+    panic_next_step: bool,
+    steps_run: usize,
+}
+
+/// Drives flows of contract `C` off-chain.
+///
+/// ```ignore
+/// let mut t = FlowTester::new(contract);
+/// let run = t.start(|c| c.withdraw(tok.clone(), U128(100)));
+/// t.interleave(|c| c.withdraw(tok.clone(), U128(100)));   // a concurrent transaction
+/// run.resolve(0, Err(Reverted));
+/// t.panic_next_step();                                   // exercise the finalizer path
+/// t.settle();
+/// assert_eq!(t.contract().balance_of(&user, &tok), 100);  // Withdrawal::compensate refunded
+/// ```
+///
+/// Each step runs on the in-memory contract, and storage goes to near-sdk's
+/// mocked blockchain, so set up `testing_env!` as for any unit test. When a
+/// step panics (really, or via [`FlowTester::panic_next_step`]) its changes to
+/// the contract struct are reverted, the guards it received are compensated,
+/// and the run fails, just as on chain. Changes the panicking step made directly
+/// to mocked storage (for example through near-sdk collections) are *not*
+/// rolled back by the tester; [`crate::Locks`] are released by compensation as usual.
+pub struct FlowTester<C> {
+    inner: Rc<RefCell<Inner<C>>>,
+}
+
+/// A handle to one flow run inside a [`FlowTester`].
+pub struct FlowRun<C> {
+    inner: Rc<RefCell<Inner<C>>>,
+    id: usize,
+}
+
+impl<C> Clone for FlowRun<C> {
+    fn clone(&self) -> Self {
+        FlowRun { inner: Rc::clone(&self.inner), id: self.id }
+    }
+}
+
+impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
+    pub fn new(contract: C) -> Self {
+        FlowTester {
+            inner: Rc::new(RefCell::new(Inner {
+                contract,
+                runs: Vec::new(),
+                panic_next_step: false,
+                steps_run: 0,
+            })),
+        }
+    }
+
+    fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (R, Vec<FlowRun<C>>) {
+        let prev = RECORDING.with(|r| r.borrow_mut().replace(Vec::new()));
+        let out = {
+            let mut inner = self.inner.borrow_mut();
+            let out = catch_unwind(AssertUnwindSafe(|| f(&mut inner.contract)));
+            match out {
+                Ok(out) => out,
+                Err(p) => {
+                    RECORDING.with(|r| *r.borrow_mut() = prev);
+                    std::panic::resume_unwind(p);
+                }
+            }
+        };
+        let started = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), prev)).unwrap_or_default();
+        let mut runs = Vec::new();
+        let mut inner = self.inner.borrow_mut();
+        for s in started {
+            let handle = *s
+                .handle
+                .downcast::<FlowHandle<C>>()
+                .expect("near-flow: a flow of another contract type was started inside the tester");
+            let state = state_from_outcome(s.outcome);
+            inner.runs.push(Run { flow: s.flow, handle, state });
+            runs.push(FlowRun { inner: Rc::clone(&self.inner), id: inner.runs.len() - 1 });
+        }
+        (out, runs)
+    }
+
+    /// Runs `f` (a transaction that starts exactly one flow, typically by
+    /// calling its entry method) and returns a handle to that flow.
+    pub fn start<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> FlowRun<C> {
+        let (_, mut runs) = self.record(f);
+        match runs.len() {
+            1 => runs.pop().unwrap(),
+            n => panic!("near-flow: `start` expected the closure to start one flow, it started {n}"),
+        }
+    }
+
+    /// Runs `f` as another transaction between steps. Flows it starts are
+    /// tracked and returned.
+    pub fn interleave<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (R, Vec<FlowRun<C>>) {
+        self.record(f)
+    }
+
+    /// The next step to run panics (its changes revert and the guards it
+    /// received are compensated).
+    pub fn panic_next_step(&mut self) {
+        self.inner.borrow_mut().panic_next_step = true;
+    }
+
+    /// Runs every run whose calls are all resolved, until none is.
+    /// Returns the number of steps executed.
+    pub fn settle(&mut self) -> usize {
+        let mut n = 0;
+        loop {
+            let ready = {
+                let inner = self.inner.borrow();
+                inner.runs.iter().position(|r| match &r.state {
+                    RunState::Pending { results, .. } => results.iter().all(Option::is_some),
+                    RunState::Finished(_) => false,
+                })
+            };
+            match ready {
+                Some(id) => {
+                    step_run(&self.inner, id);
+                    n += 1;
+                }
+                None => return n,
+            }
+        }
+    }
+
+    pub fn contract(&self) -> Ref<'_, C> {
+        Ref::map(self.inner.borrow(), |i| &i.contract)
+    }
+
+    pub fn contract_mut(&mut self) -> RefMut<'_, C> {
+        RefMut::map(self.inner.borrow_mut(), |i| &mut i.contract)
+    }
+
+    pub fn into_contract(self) -> C
+    where
+        C: Clone,
+    {
+        self.inner.borrow().contract.clone()
+    }
+
+    /// Total number of resume steps run so far.
+    pub fn steps_run(&self) -> usize {
+        self.inner.borrow().steps_run
+    }
+
+    /// Calls detached (fire-and-forget) since the last call to this method.
+    pub fn take_detached(&mut self) -> Vec<CallDescriptor> {
+        DETACHED.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
+}
+
+fn state_from_outcome(outcome: StepOutcome) -> RunState {
+    match outcome {
+        StepOutcome::Await { calls, next } => {
+            let results = vec![None; calls.len()];
+            RunState::Pending { calls, next, results }
+        }
+        StepOutcome::Forward(d) => RunState::Finished(RunOutcome::Forwarded(d)),
+        StepOutcome::Done(v) => RunState::Finished(RunOutcome::Done(v)),
+        StepOutcome::Fail(m) => {
+            RunState::Finished(RunOutcome::Failed(String::from_utf8_lossy(&m).into_owned()))
+        }
+    }
+}
+
+fn panic_message(p: &(dyn Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic".to_owned()
+    }
+}
+
+fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>, id: usize) {
+    let mut guard = inner.borrow_mut();
+    let inner = &mut *guard;
+    inner.steps_run += 1;
+    let run = &mut inner.runs[id];
+    let (next, results) =
+        match std::mem::replace(&mut run.state, RunState::Finished(RunOutcome::Failed(String::new()))) {
+            RunState::Pending { next, results, .. } => {
+                (next, results.into_iter().map(Option::unwrap).collect::<Vec<_>>())
+            }
+            RunState::Finished(o) => {
+                run.state = RunState::Finished(o);
+                return;
+            }
+        };
+    let handle = run.handle;
+    let flow = run.flow;
+    let step = next.step;
+
+    let simulated_panic = std::mem::take(&mut inner.panic_next_step);
+    let failure = if simulated_panic {
+        Some("simulated panic".to_owned())
+    } else {
+        let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
+        let res =
+            catch_unwind(AssertUnwindSafe(|| (handle.resume)(&mut inner.contract, next.clone(), results)));
+        match res {
+            Ok(outcome) => {
+                inner.runs[id].state = state_from_outcome(outcome);
+                None
+            }
+            Err(p) => {
+                inner.contract =
+                    C::try_from_slice(&snapshot).expect("near-flow: contract state must deserialize");
+                Some(panic_message(&*p))
+            }
+        }
+    };
+
+    if let Some(reason) = failure {
+        // As the finalizer does on chain: compensate the guards the step received.
+        (handle.abort)(&mut inner.contract, next);
+        inner.runs[id].state = RunState::Finished(RunOutcome::Failed(format!(
+            "near-flow: flow `{flow}` failed: step {step} panicked: {reason}"
+        )));
+    }
+}
+
+impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
+    fn with_pending<R>(&self, f: impl FnOnce(&[CallDescriptor], &mut Vec<Option<RawResult>>) -> R) -> R {
+        let mut inner = self.inner.borrow_mut();
+        match &mut inner.runs[self.id].state {
+            RunState::Pending { calls, results, .. } => f(calls, results),
+            RunState::Finished(o) => panic!("near-flow: the run is not waiting for calls ({o:?})"),
+        }
+    }
+
+    /// Supplies the result of pending call `index` (0-based, in `join!`
+    /// order): `Ok(value)` is the callee's JSON return value, `Err(Reverted)`
+    /// a reverted receipt.
+    pub fn resolve(&self, index: usize, result: Result<serde_json::Value, Reverted>) {
+        let raw = match result {
+            Ok(v) => RawResult::Successful(serde_json::to_vec(&v).unwrap()),
+            Err(Reverted) => RawResult::Failed,
+        };
+        self.resolve_raw(index, raw);
+    }
+
+    /// Call `index` committed but its result is unreadable.
+    pub fn resolve_unreadable(&self, index: usize, unreadable: Unreadable) {
+        let raw = match unreadable {
+            Unreadable::Undecodable { raw } => RawResult::Successful(raw),
+            Unreadable::TooLong(n) => RawResult::TooLong(n),
+        };
+        self.resolve_raw(index, raw);
+    }
+
+    /// Call `index` succeeded and returned nothing (like `ft_transfer`).
+    pub fn succeed(&self, index: usize) {
+        self.resolve_raw(index, RawResult::Successful(Vec::new()));
+    }
+
+    /// Call `index` reverted.
+    pub fn revert(&self, index: usize) {
+        self.resolve_raw(index, RawResult::Failed);
+    }
+
+    pub fn resolve_raw(&self, index: usize, raw: RawResult) {
+        self.with_pending(|calls, results| {
+            assert!(
+                index < calls.len(),
+                "near-flow: the run has {} pending calls, not {}",
+                calls.len(),
+                index + 1
+            );
+            results[index] = Some(raw);
+        });
+    }
+
+    /// Runs this flow's next step now (all its calls must be resolved).
+    pub fn step(&self) {
+        let ready = self.with_pending(|_, results| results.iter().all(Option::is_some));
+        assert!(ready, "near-flow: not every pending call of this run is resolved");
+        step_run(&self.inner, self.id);
+    }
+
+    /// Calls the run is waiting on (empty when finished).
+    pub fn pending_calls(&self) -> Vec<CallDescriptor> {
+        match &self.inner.borrow().runs[self.id].state {
+            RunState::Pending { calls, .. } => calls.clone(),
+            RunState::Finished(_) => Vec::new(),
+        }
+    }
+
+    pub fn outcome(&self) -> RunOutcome {
+        match &self.inner.borrow().runs[self.id].state {
+            RunState::Pending { calls, .. } => RunOutcome::Pending { calls: calls.clone() },
+            RunState::Finished(o) => o.clone(),
+        }
+    }
+
+    /// The step the run will resume at, while pending.
+    pub fn next_step(&self) -> Option<u16> {
+        match &self.inner.borrow().runs[self.id].state {
+            RunState::Pending { next, .. } => Some(next.step),
+            RunState::Finished(_) => None,
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.outcome(), RunOutcome::Pending { .. })
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.outcome(), RunOutcome::Done(_))
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.outcome(), RunOutcome::Failed(_))
+    }
+
+    /// The flow's return value, if it finished successfully.
+    pub fn result<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        match self.outcome() {
+            RunOutcome::Done(v) => {
+                Some(serde_json::from_slice(&v).expect("near-flow: result does not decode"))
+            }
+            _ => None,
+        }
+    }
+
+    /// The failure message, if the flow failed.
+    pub fn error(&self) -> Option<String> {
+        match self.outcome() {
+            RunOutcome::Failed(m) => Some(m),
+            _ => None,
+        }
+    }
+}

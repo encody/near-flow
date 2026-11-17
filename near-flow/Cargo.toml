@@ -1,0 +1,18 @@
+[package]
+name = "near-flow"
+description = "async/await cross-contract calls for NEAR, on top of near-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+near-flow-macros.workspace = true
+near-sdk.workspace = true
+borsh = { version = "1.5", features = ["derive", "unstable__schema"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["unit-testing"] }
