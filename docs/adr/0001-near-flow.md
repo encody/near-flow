@@ -42,8 +42,7 @@ Key commitments:
 A flow reads as straight-line code; every `.await` marks a point where other transactions may run.
 
 ```rust
-#[near_flow::awaitable]                                  // records each method's return type
-#[ext_contract(ext_ft)]                                  // near-sdk's own interface macro, unchanged
+#[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
 trait FungibleToken {
     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
@@ -56,8 +55,7 @@ impl Exchange {
         let user = env::predecessor_account_id();
         self.debit(&user, &token, amount.0)?;                    // the contract's own balance logic
 
-        let Ok(()) = ext_ft::ext(token.clone())
-            .awaitable()                                         // switch to a near-flow call chain
+        let Ok(()) = ext_ft::ext_awaitable(token.clone())        // typed sibling of near-sdk's ext()
             .ft_transfer(user.clone(), amount, None)             // pick the method
             .deposit(ONE_YOCTO)                                  // then configure the call
             .await                                               // receipt boundary; user, token, amount travel with the flow
@@ -114,20 +112,59 @@ near-flow is a companion crate, not a new SDK: it rewrites flows into ordinary m
 
 Per-flow names avoid collisions across `impl` blocks and read clearly in explorers. All calls go through near-sdk's `Promise` and `function_call_weight`.
 
-**Typed external interfaces.** near-flow reuses near-sdk's `#[ext_contract]` traits rather than defining its own interface format. Those traits already declare return types, but the generated methods return an untyped `Promise`; near-sdk's own docs note that strongly typed promises were never implemented. near-flow adds only the missing piece:
+**Typed external interfaces.** near-flow builds on near-sdk's `#[ext_contract]` rather than defining its own interface format. `#[ext_contract]` traits already declare return types, but the generated methods return an untyped `Promise`; near-sdk's own docs note that strongly typed promises were never implemented. near-flow adds only the missing piece.
 
-- **`#[near_flow::awaitable]`**, stacked above `#[ext_contract]`, reads each method's return type and adds an `.awaitable()` step at the start of near-sdk's builder chain. Methods called after it return `Call<R>` instead of `Promise`.
-- **Configuration comes after the method**, so a call reads in order: pick the contract, make it awaitable, pick the method, configure it, await it. `Call<R>` has `.deposit(..)`, `.gas(..)` and `.gas_weight(..)`. Anything already set on near-sdk's builder before `.awaitable()` is kept unless overridden.
-- **Argument encoding stays near-sdk's.** `Call<R>` is built lazily. When it is scheduled, it applies the stored settings with near-sdk's own `with_attached_deposit` / `with_static_gas` / `with_unused_gas_weight`, then calls near-sdk's generated method. Nothing about JSON or Borsh encoding is reimplemented.
-- **`.returns::<R>()`** turns any `Promise` into a `Call<R>`. It covers traits you can't annotate: near-contract-standards' interfaces, near-sdk-abi output, and your own contract's `Self::ext`.
+**`#[near_flow::ext(..)]`** replaces `#[ext_contract(..)]` on a trait and expands to it, so one declaration gives both near-sdk's untyped builder and a typed one:
+
+```rust
+#[near_flow::ext(ext_ft)]
+pub trait FungibleToken {
+    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+    fn ft_balance_of(&self, account_id: AccountId) -> U128;
+
+    #[result_serializer(borsh)]            // honoured: results of this method are decoded as Borsh
+    fn ft_snapshot(&self) -> Snapshot;
+}
+
+// Expands to, roughly:
+#[ext_contract(__near_sdk_ext_ft)]         // near-sdk's macro, under a private module name
+pub trait FungibleToken { /* unchanged */ }
+
+pub mod ext_ft {
+    pub use super::__near_sdk_ext_ft::*;   // near-sdk's ext(), ext_on() and builder type, unchanged
+    pub fn ext_awaitable(account_id: AccountId) -> FungibleTokenAwaitable { /* typed builder */ }
+}
+```
+
+- **`ext_ft::ext_awaitable(account)`** is the typed entry point. It sits beside near-sdk's own `ext()` and `ext_on()`, so autocomplete on `ext_ft::ext` shows it where people already look. Its methods return `Call<R>` instead of `Promise`.
+- **near-sdk's untyped path still works**: `ext_ft::ext(account).with_attached_deposit(..).ft_transfer(..)` is unchanged, for code outside flows.
+- **Configuration comes after the method**, so a call reads in order: pick the contract, pick the method, configure it, await it. `Call<R>` has `.deposit(..)`, `.gas(..)` and `.gas_weight(..)`.
+- **Argument and result encoding stay near-sdk's.** `Call<R>` is built lazily. When it is scheduled, it applies the stored settings with near-sdk's own `with_attached_deposit` / `with_static_gas` / `with_unused_gas_weight`, then calls near-sdk's generated method. Results are decoded as JSON unless the method carries `#[result_serializer(borsh)]`.
 - **`Call<R>` is a thin wrapper around `near_sdk::Promise`** (built lazily, as above) plus a marker for `R`, with `From<Call<R>> for Promise` and `Into<PromiseOrValue<R>>`, so it still composes with `.then`, `.and` and method returns. It is designed so it could be upstreamed, or replaced if near-sdk adds typed promises.
+
+**Escape hatches for untyped promises.** Traits you can't annotate (near-contract-standards' interfaces, near-sdk-abi output, your own contract's `Self::ext`) and inline-built promises become awaitable at the end of the chain. Nearly all data on NEAR is JSON or Borsh, so there are exactly three forms:
+
+| Method | Decodes as | Resolves to |
+| --- | --- | --- |
+| `.returns::<R>()` | JSON (near-sdk's default) | `Result<Result<R, Unreadable>, Reverted>`, or `Result<(), Reverted>` for `()` |
+| `.returns_borsh::<R>()` | Borsh | `Result<Result<R, Unreadable>, Reverted>` |
+| `.returns_raw()` | Nothing: the raw bytes | `Result<Result<Vec<u8>, Unreadable>, Reverted>` |
 
 ```rust
 // An interface from another crate, which can't be annotated:
 let balance = ext_ft_core::ext(token.clone()).ft_balance_of(me()).returns::<U128>().await;
+
+// An inline-built promise with a Borsh result:
+let Ok(Ok(snapshot)) = Promise::new(pool.clone())
+    .function_call("snapshot".to_string(), vec![], NearToken::from_yoctonear(0), Gas::from_tgas(10))
+    .returns_borsh::<Snapshot>()
+    .await
+else { .. };
 ```
 
-`.returns::<R>()` wraps a `Promise` that near-sdk has already built, so its deposit and gas are set on near-sdk's builder before the method, as usual. The post-method `.deposit(..)` / `.gas(..)` setters exist only on calls started with `.awaitable()`.
+These wrap a `Promise` that near-sdk has already built, so deposit and gas are set on near-sdk's builder before the method, as usual. The post-method `.deposit(..)` / `.gas(..)` setters exist only on calls started with `ext_awaitable`.
+
+**Raw bytes on typed calls.** `.raw()` on any `Call<R>` skips decoding and turns it into a `Call<Vec<u8>>`, for example `ext_ft::ext_awaitable(token).ft_balance_of(me()).raw().await`. Raw results keep the nested shape so they compose with `join!` and the usual patterns; since nothing is decoded, the only possible `Unreadable` is `TooLong`. `.max_result_len(n)` on `Call<R>` raises the length cap.
 
 **Ecosystem survey (November 2026).** No existing crate types the result of a cross-contract call:
 
@@ -171,7 +208,7 @@ After every `.await`, `self` is freshly loaded by `#[near]` and may have been ch
 
 - **Hand-expanded prototype.** A std-only expansion of `withdraw` and a value-returning `deposit` (stand-ins for Borsh, contract state and promise results; receipts modelled as commit-or-revert) compiled on stable Rust and behaved as designed: captured locals deserialized with no type annotations, `let ... else` worked on the resumed result, the refund committed with its step, and a panic after a successful call kept the debit without refunding.
 - **near-sdk.** `#[handle_result]` methods panic on `Err`, and a panic reverts the receipt, which is why generated resume methods return `StepOutcome`. `env::promise_yield_create` / `promise_yield_resume` exist in near-sdk 5, with a 200-block timeout ([docs](https://docs.near.org/smart-contracts/anatomy/yield-resume)). NEAR's own guidance is to settle failed cross-contract calls rather than panic in callbacks ([docs](https://docs.near.org/smart-contracts/security/cross-contract-calls/callback-panics)), which is the model this design generates.
-- **Not yet verified:** a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, and the name of the builder struct near-sdk generates for an ext trait (which `.awaitable()` attaches to; its settings are applied through near-sdk's public `with_*` methods, so its private fields are never touched). These are the first prototype milestones.
+- **Not yet verified:** a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, the name of the builder type near-sdk generates for an ext trait, and re-exporting near-sdk's generated module under the user's chosen name (`ext_awaitable` delegates to that builder through its public `with_*` methods and generated methods, so its private fields are never touched). These are the first prototype milestones.
 
 ## Receipt topology and failure semantics
 
@@ -236,7 +273,7 @@ The pattern you match on says whether the callee committed:
 ```rust
 self.debit(&user, &token, amount.0)?;
 
-let Ok(result) = ext_pool::ext(pool.clone()).awaitable().add_liquidity(amount).await else {
+let Ok(result) = ext_pool::ext_awaitable(pool.clone()).add_liquidity(amount).await else {
     self.credit(&user, &token, amount.0);                  // reverted: undo
     return Err(DepositError::Reverted);
 };
@@ -250,7 +287,7 @@ Ok(shares)
 Or, to see all three outcomes together:
 
 ```rust
-match ext_pool::ext(pool.clone()).awaitable().add_liquidity(amount).await {
+match ext_pool::ext_awaitable(pool.clone()).add_liquidity(amount).await {
     Ok(Ok(shares)) => { self.credit_shares(&user, shares); Ok(shares) }
     Ok(Err(_unreadable)) => Err(DepositError::Unreadable),
     Err(Reverted) => { self.credit(&user, &token, amount.0); Err(DepositError::Reverted) }
@@ -267,6 +304,7 @@ match ext_pool::ext(pool.clone()).awaitable().add_liquidity(amount).await {
 
 - near-flow ships no `From<Unreadable>` impls. A second `?` on the inner layer compiles only if the flow's error type implements `From<Unreadable>`, which is a deliberate, visible choice made once.
 - Results are read with a length cap (`promise_result_checked`), surfacing `Unreadable::TooLong` instead of running out of gas on a huge payload.
+- `.raw()` / `.returns_raw()` skip decoding; only `Unreadable::TooLong` can occur.
 - **Interop with near-sdk.** Decoding goes through near-sdk's `PromiseResult` / `promise_result_checked`, and `Unreadable::TooLong` wraps near-sdk's `PromiseError::TooLong`. `From` conversions to and from `PromiseError` keep existing callback code working. `PromiseError` itself can't replace the nested result: it puts a revert (`Failed`) and a committed-but-too-long result in one flat enum, which is the ambiguity this design removes.
 
 ## Compensation and locks
@@ -370,9 +408,11 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 | Compensation in both the `Err` branch and a separate panic handler | Writes the same undo twice |
 | A flat `CallError` enum plus a lint for `Undecodable` arms | A proc macro can't see what needs undoing, so the lint fires in flows with nothing to compensate; on stable it can only warn via a `#[deprecated]` workaround. Nesting the result encodes the distinction in types instead |
 | `impl !Drop` or `#[must_use]` alone for must-use enforcement | Negative impls are nightly-only and don't prevent dropping; `#[must_use]` only catches immediate discards |
-| A near-flow-specific interface macro (`#[near_flow::ext(json)] trait ...`) | Duplicates `#[ext_contract]`. Annotating the existing trait keeps one declaration and near-sdk's builders |
+| A standalone near-flow interface macro that doesn't use `#[ext_contract]` | Loses near-sdk's untyped builder (or needs a second declaration) and reimplements argument encoding. `#[near_flow::ext]` wraps `#[ext_contract]` instead |
+| `#[near_flow::awaitable]` stacked on `#[ext_contract]`, with an `.awaitable()` step on near-sdk's builder | An extra step on every call to an interface already known to be typed. `ext_awaitable(..)` gives the typed builder directly |
+| A generic result format (`.returns_as::<R, F>()` with a `ResultFormat` trait) | Over-general: nearly all NEAR data is JSON or Borsh. `.returns`, `.returns_borsh` and `.returns_raw` cover it |
 | An ABI-parsing macro (`near_flow::typed_abi!("abi.json")`) | Not planned for now. `.returns::<R>()` already works on traits generated by near-sdk-abi |
-| `.typed()` / `.awaitable()` in the middle of the chain (after `with_attached_deposit`, before the method) | Reads out of order: configure, convert, then pick the method. The step goes first and configuration follows the method |
+| `.typed()` / `.awaitable()` in the middle of the chain (after `with_attached_deposit`, before the method) | Reads out of order: configure, convert, then pick the method. The typed entry point comes first and configuration follows the method |
 | `.awaitable()` at the end of the chain (after the method) | Not possible with types: near-sdk's generated method has already returned an untyped `Promise`. `.returns::<R>()` is the end-of-chain form, with an explicit type |
 | Awaiting a plain `Promise` with the result type inferred from use | No compile-time check against the trait's declared type; the result shape couldn't depend on the type, so `()` calls would need the nested pattern; Borsh results would need annotations |
 | A new call builder replacing `near_sdk::Promise` | Unnecessary: `Call<R>` wraps `Promise` and converts back, so existing promise code keeps working |
@@ -389,12 +429,12 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 - **Finalizer after every step, scheduling the next step.** The extra hop per step is accepted; most flows make three or fewer cross-contract calls.
 - **Implicit message passing; compensation is ordinary code.** Captured locals carry messages between steps. Undo work goes in a `let ... else` or `match` directly on the `.await`; near-flow has no compensation primitive.
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
-- **`#[near_flow::awaitable]` / `.awaitable()` at the start of the call chain**, with deposit and gas set after the method; `.returns::<R>()` as the escape hatch for untyped promises.
+- **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
 - **Nested call results.** `Result<Result<T, Unreadable>, Reverted>`, collapsing to `Result<(), Reverted>` for `Call<()>`. The pattern you match on says whether the callee committed.
 
 ### Rollout
 
-1. **v0.1:** `#[near_flow::awaitable]` on `#[ext_contract]` traits, `.returns::<R>()`, `Call<R>` wrapping `Promise`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`.
+1. **v0.1:** `#[near_flow::ext]` with `ext_awaitable`, `.returns` / `.returns_borsh` / `.returns_raw` / `.raw()`, `Call<R>` wrapping `Promise`, `#[flows]` with `.await` in straight-line code, `if`/`match`, `let ... else` and `match` on call results, finalizer, `Reverted` / `Unreadable` call results, `Locks`, `FlowTester`.
 2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, schema hashes for upgrades.
 3. **v0.3:** bounded loops, `flow::signal`, `#[flow(stored)]`, events.
 4. Port one production contract flow (for example a withdraw path) and compare gas, latency and line count with the current callback version.
