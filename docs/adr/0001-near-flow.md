@@ -54,18 +54,15 @@ trait FungibleToken {
 impl Exchange {
     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
         let user = env::predecessor_account_id();
-        let w = self.debit(&user, &token, amount.0)?;            // Guard<Withdrawal>: the refund is armed
+        let _w = self.debit(&user, &token, amount.0)?;           // Guard<Withdrawal>: the refund is armed
 
-        let res = FungibleToken::at(&token)
+        FungibleToken::at(&token)
             .ft_transfer(user, amount, None)
             .deposit(ONE_YOCTO)
-            .await;                                              // receipt boundary; `w` travels with the flow
+            .await                                               // receipt boundary; `_w` travels with the flow
+            .map_err(|Reverted| WithdrawError::TransferFailed)?; // reverted: `_w` is refunded automatically
 
-        match res {
-            Ok(()) => Ok(amount),                                // kept: the tokens left
-            Err(CallError::Failed) => Err(WithdrawError::TransferFailed), // refunded automatically
-            Err(e) => { w.commit(); Err(WithdrawError::Unknown(e)) }      // callee committed: keep the debit
-        }
+        Ok(amount)                                               // kept: the tokens left
     }
 }
 ```
@@ -74,8 +71,8 @@ impl Exchange {
 
 | Form | Meaning | NEAR mapping |
 | --- | --- | --- |
-| `call.await` | Run the call, resume with `Result<T, CallError>` | `call.then(resume).then(finalize)` |
-| `join!(a, b, ...).await` | Run in parallel, resume with a typed tuple of results | `promise_and`, then `.then(resume).then(finalize)` |
+| `call.await` | Run the call, resume with `Result<Result<T, Unreadable>, Reverted>` (`Result<(), Reverted>` for `Call<()>`) | `call.then(resume).then(finalize)` |
+| `join!(a, b, ...).await` | Run in parallel, resume with a tuple of per-call results | `promise_and`, then `.then(resume).then(finalize)` |
 | `return call.forward()` | Tail call; the caller receives the callee's result | Scheduled by the finalizer via `promise_return` |
 | `call.detach()` | Fire and forget, no resume | Plain promise, no `then` |
 | `flow::signal::<T>(name).await` | Wait for data from a later transaction or a relayer | `promise_yield_create` / `promise_yield_resume` |
@@ -175,7 +172,7 @@ This makes the finalizer unambiguous. A `Failed` result always means the step it
 | Situation | Detected by | What happens | Upstream caller sees |
 | --- | --- | --- | --- |
 | Entry (step 0) panics | Runtime | Whole transaction reverts; nothing was committed | Failure |
-| An awaited call fails | Resume step | Flow code receives `Err(CallError::Failed)` and handles it | Depends on the flow |
+| An awaited call reverts | Resume step | Flow code receives `Err(Reverted)` and handles it, usually with `?` | Depends on the flow |
 | Flow returns `Ok` | Generated exit code | Live guards are kept; state commits | The value |
 | Flow returns `Err` | Generated exit code | Live guards are compensated in the same receipt, state commits, then `__flow_reject` panics | Failure |
 | Resume step panics | Finalizer, via `Failed` | Step state reverted by the runtime; the finalizer compensates each captured guard; then reject | Failure |
@@ -185,27 +182,44 @@ The rule for flow authors: **never panic on purpose**. Return `Err`, and the fra
 
 ## Call results and decode failures
 
-An undecodable result is an `Err`, matching ecosystem convention, but it is a **distinct variant** from `Failed`, because the callee's state did commit.
+A call result separates the two ways a call can go wrong, because they need opposite handling: **did the callee's receipt revert, or did it commit with a result we can't read?**
 
 ```rust
+// Outer Err: the callee's receipt reverted, so compensating is always correct.
+// Inner Err: the callee committed, but its return value can't be read.
+pub type CallResult<T> = Result<Result<T, Unreadable>, Reverted>;
+
+pub struct Reverted;
+
 #[non_exhaustive]
-pub enum CallError {
-    Failed,                        // the callee's receipt failed and its changes reverted
-    Undecodable { raw: Vec<u8> },  // the callee committed; its return value can't be read
+pub enum Unreadable {
+    Undecodable { raw: Vec<u8> },  // bytes didn't decode as T
     TooLong(usize),                // result exceeded the length cap
 }
 ```
 
-**What existing code does.** The reference fungible-token resolver in `near-contract-standards` (`internal_ft_resolve_transfer`) treats both cases the same way: a failed promise and an undeserializable `U128` both fall back to "the whole amount is unused". The refund is then capped at the transferred amount and at what the receiver still holds ([source](https://github.com/near/near-sdk-rs/blob/master/near-contract-standards/src/fungible_token/core_impl.rs)). NEAR's docs show the same hand-rolled `if let Ok(..) = serde_json::from_slice(..)` pattern, and note that `#[callback_unwrap]` panics if the value can't be cast ([docs](https://docs.near.org/ko/sdk/rust/cross-contract/callbacks)). Recent near-sdk versions add `PromiseError::TooLong` for results over the length limit ([near-sdk 5.25 source](https://docs.rs/crate/near-sdk/5.25.0/source/src/types/vm_types.rs)).
+`?` on the outer layer propagates only `Reverted`, and that is exactly the case where automatic compensation is right. Reaching the value forces a decision about `Unreadable`:
 
-**Why not merge the variants.** The FT resolver gets away with it because its compensation is self-limiting. In `withdraw`, treating `Undecodable` as `Failed` would refund the withdrawal after the tokens had already left, paying the user twice.
+```rust
+let w = self.debit(&user, &token, amount.0)?;                  // Guard<Withdrawal>
+
+let shares = Pool::at(&pool).deposit(amount).await?;           // only Reverted propagates; `w` is refunded
+match shares {
+    Ok(shares) => { self.credit_shares(&user, shares); Ok(shares) }
+    Err(_unreadable) => { w.commit(); Err(DepositError::Unreadable) } // pool committed: keep the debit
+}
+```
+
+**Calls with no return value collapse.** For `Call<()>` (`ft_transfer` and most writes) there is nothing to decode, so ignoring the returned bytes is safe and the inner layer disappears: these calls resolve to `Result<(), Reverted>`.
+
+**What existing code does.** The reference fungible-token resolver in `near-contract-standards` (`internal_ft_resolve_transfer`) treats a failed promise and an undeserializable `U128` the same way: both fall back to "the whole amount is unused". The refund is then capped at the transferred amount and at what the receiver still holds ([source](https://github.com/near/near-sdk-rs/blob/master/near-contract-standards/src/fungible_token/core_impl.rs)). NEAR's docs show the same hand-rolled `if let Ok(..) = serde_json::from_slice(..)` pattern, and note that `#[callback_unwrap]` panics if the value can't be cast ([docs](https://docs.near.org/ko/sdk/rust/cross-contract/callbacks)). Recent near-sdk versions add `PromiseError::TooLong` for results over the length limit ([near-sdk 5.25 source](https://docs.rs/crate/near-sdk/5.25.0/source/src/types/vm_types.rs)).
+
+**Why not merge them.** The FT resolver gets away with it because its compensation is self-limiting. In general, treating an unreadable result as a revert would compensate an effect the callee already made, for example refunding a withdrawal after the tokens had left.
 
 **Rules:**
 
-- `?` and `Err(_)` treat every variant as failure, so the convention holds by default.
-- On `Undecodable` the callee committed, so automatic compensation would be wrong. Resolve guards explicitly in that arm, usually with `commit()`. The macro warns when a flow matches on `CallError` and an arm that covers `Undecodable` (including `Err(e)` and `?`) resolves no guard explicitly.
-- `Call<()>` accepts empty bytes as success: methods such as `ft_transfer` return nothing.
-- Results are read with a length cap (`promise_result_checked`), surfacing `TooLong` instead of running out of gas on a huge payload.
+- near-flow ships no `From<Unreadable>` impls. A second `?` on the inner layer compiles only if the flow's error type implements `From<Unreadable>`, which is a deliberate, visible choice made once.
+- Results are read with a length cap (`promise_result_checked`), surfacing `Unreadable::TooLong` instead of running out of gas on a huge payload.
 
 ## Guards and locks
 
@@ -266,6 +280,17 @@ impl Exchange {
 
 The invariant lives in the contract's own API: no call site writes a refund, so there is nothing to forget. Pairing a type with `Guard` happens once, where the value is created; flow code only ever receives the guard. near-flow never touches the balance.
 
+Implementing `Compensate` only declares the undo; it arms nothing. `Withdrawal` stays a plain struct usable anywhere, and only a `Guard<Withdrawal>` carries the obligation. Two more patterns need no extra machinery:
+
+```rust
+// Different compensations over the same data: ordinary newtypes, one impl each.
+pub struct Refund(Transfer);    impl Compensate for Refund  { /* credit the sender */ }
+pub struct Reclaim(Transfer);   impl Compensate for Reclaim { /* debit the receiver */ }
+
+// A name for the guarded type in signatures: a type alias.
+pub type ArmedWithdrawal = Guard<Withdrawal>;
+```
+
 ### How guards are tracked
 
 - **Within a receipt.** `Guard::new` registers the guard in a per-receipt registry, with a function pointer for its type. When the flow exits, generated code walks the registry. Wasm is single-threaded, so this is just a static.
@@ -318,7 +343,7 @@ Flows are explicit state machines, so they can be driven off-chain with full con
 let mut t = FlowTester::new(contract);
 let run = t.start(|c| c.withdraw(tok, U128(100)));
 t.interleave(|c| c.withdraw(tok, U128(100)));       // concurrent tx between steps
-run.resolve(0, Err(CallError::Failed));
+run.resolve(0, Err(Reverted));
 t.panic_next_step();                                  // exercise the finalizer path
 assert_eq!(t.contract().balance_of(&user), 100);     // Withdrawal::compensate refunded the user
 ```
@@ -345,24 +370,26 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 | `Baton<T>`: a must-use message wrapper, enforced by a compile-time `Drop` trick | Message passing is already implicit across `.await`. The trick gives late, misplaced errors and requires `panic = "abort"`; typed compensation with outcome-based defaults is safer and simpler |
 | Inline compensation blocks (`flow::on_abort!(...)`) | Procedural and easy to forget at each call site; a `Compensate` impl declares the undo once, on the type |
 | `impl !Drop` or `#[must_use]` alone for enforcement | Negative impls are nightly-only and don't prevent dropping; `#[must_use]` only catches immediate discards |
+| A flat `CallError` enum plus a lint for `Undecodable` arms | A proc macro can't see which locals are guards, so the lint fires in flows with nothing to compensate; on stable it can only warn via a `#[deprecated]` workaround. Nesting the result encodes the distinction in types instead |
+| A `#[near_flow::guarded]` attribute (on the record, or on a newtype) | `Guard<T>` already separates the plain type from the armed one; newtypes give multiple compensations and aliases give names. Not worth a macro that rewrites user types |
 
 ### Open questions
 
 - [ ] Confirm whether near-sdk's `#[callback_result]` returns `Err` or panics on a decode failure, to document the behavioural difference.
 - [ ] How should `flow::signal` authorize the resuming caller: a guard-like capability, or a plain access check in user code?
 - [ ] Should the reload-`self` lint be on by default, and how noisy is it on real contracts?
-- [ ] Should the `Undecodable` lint warn or deny by default?
-- [ ] Is a `#[near_flow::guarded]` attribute worth adding later? It would add a hidden token field so the record type itself is the guard, removing `Guard<T>` from signatures.
 
 ### Decided
 
 - **Finalizer after every step, scheduling the next step.** The extra hop per step is accepted; most flows make three or fewer cross-contract calls.
 - **Implicit message passing plus typed compensation.** Captured locals carry messages between steps. `Compensate` + `Guard<T>` encode "undo on failure" in types, with defaults by outcome: kept on `Ok`, compensated on `Err` or panic. Named `Compensate` (the saga term) rather than `Abort`, because it runs on `Err` as well as on panics.
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
+- **Nested call results.** `Result<Result<T, Unreadable>, Reverted>`, collapsing to `Result<(), Reverted>` for `Call<()>`. `?` propagates only reverts, so no `Undecodable` lint is needed.
+- **No `#[guarded]` attribute.** `Guard<T>` plus plain newtypes and type aliases is the API.
 
 ### Rollout
 
-1. **v0.1:** typed `Call<R>`, `#[flows]` with `.await` in straight-line code and `if`/`match`, finalizer, `CallError`, `Compensate` and `Guard<T>`, `Locks`, `FlowTester`.
-2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, schema hashes for upgrades, the `Undecodable` lint.
+1. **v0.1:** typed `Call<R>`, `#[flows]` with `.await` in straight-line code and `if`/`match`, finalizer, `Reverted` / `Unreadable` call results, `Compensate` and `Guard<T>`, `Locks`, `FlowTester`.
+2. **v0.2:** `join!`, `.forward()`, the gas lockfile and upfront budget check, schema hashes for upgrades.
 3. **v0.3:** bounded loops, `flow::signal`, `#[flow(stored)]`, events.
 4. Port one production contract flow (for example a withdraw path) and compare gas, latency and line count with the current callback version.
