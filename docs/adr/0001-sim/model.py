@@ -18,7 +18,7 @@ import copy
 TGAS = 10**12
 FN_CALL_BASE = int(2.5 * TGAS)     # burnt by any function-call receipt
 PROMISE_CREATE = int(0.5 * TGAS)   # burnt by the creator per receipt it creates
-MAX_PREPAID = 300 * TGAS           # per-transaction cap
+MAX_PREPAID = 1000 * TGAS          # per-transaction cap
 
 
 class Panic(Exception):
