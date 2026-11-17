@@ -55,10 +55,10 @@ impl Exchange {
         let user = env::predecessor_account_id();
         self.debit(&user, &token, amount.0)?;                    // the contract's own balance logic
 
-        let Ok(()) = ext_ft::ext_awaitable(token.clone())        // typed sibling of near-sdk's ext()
+        let Ok(_) = ext_ft::ext_awaitable(token.clone())         // typed sibling of near-sdk's ext()
             .ft_transfer(user.clone(), amount, None)             // pick the method
             .deposit(ONE_YOCTO)                                  // then configure the call
-            .await                                               // receipt boundary; user, token, amount travel with the flow
+            .await                                               // receipt boundary; Ok(_): committed, return value ignored
         else {
             self.credit(&user, &token, amount.0);                // reverted: refund, in plain sight
             return Err(WithdrawError::TransferFailed);
@@ -73,7 +73,7 @@ impl Exchange {
 
 | Form | Meaning | NEAR mapping |
 | --- | --- | --- |
-| `call.await` | Run the call, resume with `Result<Result<T, Unreadable>, Reverted>` (`Result<(), Reverted>` for `Call<()>`) | `call.then(resume).then(finalize)` |
+| `call.await` | Run the call, resume with `Result<Result<T, Unreadable>, Reverted>` | `call.then(resume).then(finalize)` |
 | `join!(a, b, ...).await` | Run in parallel, resume with a tuple of per-call results | `promise_and`, then `.then(resume).then(finalize)` |
 | `return call.forward()` | Tail call; the caller receives the callee's result | Scheduled by the finalizer via `promise_return` |
 | `call.detach()` | Fire and forget, no resume | Plain promise, no `then` |
@@ -146,7 +146,7 @@ pub mod ext_ft {
 
 | Method | Decodes as | Resolves to |
 | --- | --- | --- |
-| `.returns::<R>()` | JSON (near-sdk's default) | `Result<Result<R, Unreadable>, Reverted>`, or `Result<(), Reverted>` for `()` |
+| `.returns::<R>()` | JSON (near-sdk's default) | `Result<Result<R, Unreadable>, Reverted>` |
 | `.returns_borsh::<R>()` | Borsh | `Result<Result<R, Unreadable>, Reverted>` |
 | `.returns_raw()` | Nothing: the raw bytes | `Result<Result<Vec<u8>, Unreadable>, Reverted>` |
 
@@ -316,7 +316,23 @@ match ext_pool::ext_awaitable(pool.clone()).add_liquidity(amount).await {
 }
 ```
 
-**Calls with no return value collapse.** For `Call<()>` (`ft_transfer` and most writes) there is nothing to decode, so ignoring the returned bytes is safe and the inner layer disappears: these calls resolve to `Result<(), Reverted>`.
+**`()` is decoded like any other type.** Every call resolves to the same shape, including calls declared to return nothing. An empty result (what near-sdk produces for a method returning `()`) or JSON `null` decodes to `()`. Anything else is `Unreadable::Undecodable`: the callee committed, but its interface doesn't match the declaration. When only the revert matters, match `Ok(_)`:
+
+```rust
+let Ok(_) = ext_ft::ext_awaitable(token.clone()).ft_transfer(user.clone(), amount, None).deposit(ONE_YOCTO).await else {
+    self.credit(&user, &token, amount.0);                  // reverted: refund
+    return Err(WithdrawError::TransferFailed);
+};
+
+// Strict, when an unexpected return value should be reported:
+match ext_ft::ext_awaitable(token).ft_transfer(user, amount, None).deposit(ONE_YOCTO).await {
+    Ok(Ok(())) => { /* as expected */ }
+    Ok(Err(unexpected)) => { log!("interface mismatch: {unexpected:?}"); /* still committed: keep the debit */ }
+    Err(Reverted) => { /* refund */ }
+}
+```
+
+An empty result proves nothing about what the callee did: a dishonest contract can return nothing without transferring. The strict check catches interface mismatches, as `Unreadable` does for every other type.
 
 **What existing code does.** The reference fungible-token resolver in `near-contract-standards` (`internal_ft_resolve_transfer`) treats a failed promise and an undeserializable `U128` the same way: both fall back to "the whole amount is unused". The refund is then capped at the transferred amount and at what the receiver still holds ([source](https://github.com/near/near-sdk-rs/blob/master/near-contract-standards/src/fungible_token/core_impl.rs)). NEAR's docs show the same hand-rolled `if let Ok(..) = serde_json::from_slice(..)` pattern, and note that `#[callback_unwrap]` panics if the value can't be cast ([docs](https://docs.near.org/ko/sdk/rust/cross-contract/callbacks)). Recent near-sdk versions add `PromiseError::TooLong` for results over the length limit ([near-sdk 5.25 source](https://docs.rs/crate/near-sdk/5.25.0/source/src/types/vm_types.rs)).
 
@@ -324,6 +340,8 @@ match ext_pool::ext_awaitable(pool.clone()).add_liquidity(amount).await {
 
 **Rules:**
 
+- **Decide compensation on the outer layer only:** `Ok(_)` versus `Err(Reverted)`. Matching `Ok(Ok(..))` in a refund-or-not decision would refund an effect that committed with an unexpected return value, paying twice.
+- `?` on the outer layer leaves a `Result<T, Unreadable>`, which is `#[must_use]`, so a bare `call.await?;` warns. Write `let _ = call.await?;` to ignore the return value deliberately.
 - near-flow ships no `From<Unreadable>` impls. A second `?` on the inner layer compiles only if the flow's error type implements `From<Unreadable>`, which is a deliberate, visible choice made once.
 - Results are read with a length cap (`promise_result_checked`; 16 KiB by default, see Result length cap), surfacing `Unreadable::TooLong` instead of running out of gas on a huge payload.
 - `.raw()` / `.returns_raw()` skip decoding; only `Unreadable::TooLong` can occur.
@@ -342,7 +360,7 @@ The refund in a `let ... else` runs in the same receipt as the resume step and r
 | Transfer succeeds, flow finishes | Debit kept |
 | Transfer reverts | The `else` branch refunds and returns; the refund commits with the step |
 | Transfer succeeds, later code panics | The step reverts; the debit stands, which is correct because the tokens really left |
-| A value-returning call commits but its result is `Unreadable` | Matched separately; the effect is kept unless the flow decides otherwise (`Call<()>` calls such as `ft_transfer` can't be `Unreadable`) |
+| A call commits but its result is `Unreadable` (including an unexpected value from a call declared to return nothing) | Treated like success for compensation: the flow matches `Ok(_)` on the outer layer, and the effect stands |
 
 The remaining exposure is a panic inside the `else` branch itself, or in the generated prologue that restores captured locals. Reserved gas and the upfront budget check cover the prologue; the branch should stay small.
 
@@ -438,7 +456,8 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 | An ABI-parsing macro (`near_flow::typed_abi!("abi.json")`) | Not planned for now. `.returns::<R>()` already works on traits generated by near-sdk-abi |
 | `.typed()` / `.awaitable()` in the middle of the chain (after `with_attached_deposit`, before the method) | Reads out of order: configure, convert, then pick the method. The typed entry point comes first and configuration follows the method |
 | `.awaitable()` at the end of the chain (after the method) | Not possible with types: near-sdk's generated method has already returned an untyped `Promise`. `.returns::<R>()` is the end-of-chain form, with an explicit type |
-| Awaiting a plain `Promise` with the result type inferred from use | No compile-time check against the trait's declared type; the result shape couldn't depend on the type, so `()` calls would need the nested pattern; Borsh results would need annotations |
+| Awaiting a plain `Promise` with the result type inferred from use | No compile-time check against the trait's declared type; Borsh results would need annotations |
+| Collapsing calls declared to return `()` into `Result<(), Reverted>` | Hides interface mismatches (a callee returning a value where none was declared) and adds a special case to every result description. With one shape, `Ok(_)` already says "committed, return value ignored" |
 | A new call builder replacing `near_sdk::Promise` | Unnecessary: `Call<R>` wraps `Promise` and converts back, so existing promise code keeps working |
 
 ### Open questions
@@ -456,7 +475,7 @@ Each flow emits NEP-297 events with a flow id: `flow_started`, `flow_step` (step
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
 - **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
 - **Result length cap.** A static 16 KiB default, overridable per contract, per interface method and per call.
-- **Nested call results.** `Result<Result<T, Unreadable>, Reverted>`, collapsing to `Result<(), Reverted>` for `Call<()>`. The pattern you match on says whether the callee committed.
+- **Nested call results, one shape for every type.** `Result<Result<T, Unreadable>, Reverted>`, including `T = ()`, which decodes strictly (empty or `null`). The outer layer says whether the callee committed; compensation decisions match only that layer.
 
 ### Rollout
 
