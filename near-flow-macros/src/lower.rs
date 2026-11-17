@@ -75,7 +75,7 @@ pub struct Edges {
     pub overrides: Vec<Expr>,
     /// The calls awaited to resume into this segment.
     pub calls: Vec<CallGas>,
-    /// When this segment resumes from `join_all::<N>(..)`: `N`.
+    /// When this segment resumes from `join_all::<N, _>(..)`: `N`.
     pub join_all: Option<Count>,
     /// The segment's `.detach()` calls.
     pub detached: Vec<CallGas>,

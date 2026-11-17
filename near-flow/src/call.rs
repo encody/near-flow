@@ -492,7 +492,7 @@ pub struct JoinAll<A, const N: usize> {
     overrun: bool,
 }
 
-/// Awaits up to `N` calls in parallel: `join_all::<N>(calls).await` resumes
+/// Awaits up to `N` calls in parallel: `join_all::<N, _>(calls).await` resumes
 /// with a `Vec` of their results, in order, after one receipt boundary. More
 /// than `N` calls fails the flow at the `.await`, before any is scheduled.
 /// `N` is at most 128, the receipts a callback can wait for.

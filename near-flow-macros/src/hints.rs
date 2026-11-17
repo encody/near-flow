@@ -44,7 +44,7 @@ pub fn call_gas(call: &Expr) -> CallGas {
     }
 }
 
-/// The bound `N` of an awaited `join_all::<N>(..)`: `None` for other
+/// The bound `N` of an awaited `join_all::<N, _>(..)`: `None` for other
 /// operands, an error when `N` isn't written.
 pub fn join_all_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
     let Expr::Call(call) = operand else { return None };
@@ -68,7 +68,7 @@ pub fn join_all_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
     Some(bound.ok_or_else(|| {
         syn::Error::new_spanned(
             &call.func,
-            "near-flow: write `join_all`'s bound in the call: `join_all::<N>(..)`",
+            "near-flow: write `join_all`'s bound in the call: `join_all::<N, _>(..)`",
         )
     }))
 }
