@@ -1,0 +1,82 @@
+# ADR 0004: The schema hash covers the contract's whole source
+
+- **Status:** Proposed
+- **Date:** 2026-11-18
+- **Amends:** [ADR 0001](0001-near-flow.md), section Upgrades (strict detection)
+
+## Context
+
+A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flows(..)]` arguments and near-flow's `FORMAT_VERSION`.
+
+That still misses code the flow depends on but doesn't contain. The commonest case is a carried type defined elsewhere:
+
+```rust
+// src/orders.rs
+#[derive(BorshSerialize, BorshDeserialize, MaxBorshSize)]
+pub struct Order { pub id: u64, pub amount: u128 }   // an upgrade adds `pub fee: u128`
+```
+
+A flow carrying an `Order` across an `.await` hashes the same before and after the upgrade, so a continuation written by the old code is decoded as the new type. That panics, or worse, decodes into wrong values and runs on them. The same goes for a helper function the flow calls, a constant it reads, a dependency's version, or a `BorshSerialize` impl written by hand.
+
+The rule from ADR 0001 is that a code change is never assumed compatible. Deciding which changes outside a flow can affect it would need exactly the judgement that rule avoids.
+
+## Decision
+
+**`SCHEMA_HASH` includes a hash of the contract crate's whole source.** Any change to it rejects every continuation written before, with the "started by other code" error.
+
+### What is hashed
+
+The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`):
+
+- every file under `src/`, and `build.rs` if present;
+- `Cargo.toml` and `flow-gas.lock`;
+- the `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit;
+- for each path dependency, found through `Cargo.toml` and the workspace's `Cargo.toml`, its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
+
+It also hashes which of the crate's own features are enabled. Features are passed on the command line, not in files, so the generated code combines the macro's hash with one `cfg!(feature = "..")` per feature declared in `Cargo.toml`, in a `const` expression.
+
+Files are hashed as bytes, sorted by path relative to their package. Nothing is normalized: a changed comment changes the hash. That is the cost of not judging which changes matter.
+
+Each flow's `SCHEMA_HASH` is then the hash of the crate hash, the `#[flows(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
+
+### Rebuilding when a file changes
+
+A proc macro that reads files doesn't tell Cargo about them, so a change to `orders.rs` alone would not re-run `#[flows]` and the hash would go stale. The macro emits, for every file it read,
+
+```rust
+const _: &[u8] = include_bytes!("/abs/path/to/src/orders.rs");
+```
+
+which makes Cargo track the file. An unused `const` is not emitted into the Wasm, so this costs nothing in the contract. (`proc_macro::tracked_path` would do this directly once it is stable.)
+
+### What is not hashed
+
+- **The toolchain.** As ADR 0001 decided, a compiler upgrade alone rejects nothing: Borsh encodings don't depend on it.
+- **Files outside the source closure**: tests, examples, benches, documentation. They don't reach the contract's Wasm.
+- **The contract's Cargo version.** Most contracts don't bump it between deploys, and when it does change it says nothing the sources don't.
+
+## Consequences
+
+- Any deploy with changed code rejects every flow in flight, not only flows whose code changed. This is no extra burden for the documented upgrade procedure, since drains already cover the whole contract, but an undrained deploy now fails every flow in flight, where it used to fail only changed flows.
+- A deploy whose sources are identical, rebuilt on another machine, rejects nothing, even if the Wasm differs.
+- v0.3's long waits (`flow::signal`, `#[flow(stored)]`) can outlast a drain. With this ADR, any deploy would reject them, so their versioning, already left to v0.3, must account for it.
+- Builds read the source closure once per `#[flows]` impl block. For a contract this is a few files and is cheap next to compiling them.
+
+## Alternatives considered
+
+- **Hash only the flow's code (ADR 0001).** Misses carried types and everything else defined outside the flow.
+- **A layout hash from `#[derive(MaxBorshSize)]`.** Precise: only changes to carried types would reject flows. It misses hand-written `BorshSerialize` impls whose logic changes while their fields don't, helper functions, constants and dependencies.
+- **The contract's Cargo version.** Not bumped reliably, so it misses most of what it would be for.
+- **The deployed Wasm's hash.** Complete, but a contract can't read its own code hash, so it would need a post-build step that patches the hash into the Wasm. It would also make a compiler upgrade, or a non-reproducible rebuild, reject flows.
+- **Normalizing sources (token streams, no comments).** Fewer spurious rejections, but it makes the hash depend on a parser of every file and still treats formatting-only changes as a question of judgement.
+
+## Open questions
+
+- [ ] Should a path dependency outside the workspace be followed, or only members of the contract's workspace?
+- [ ] Is there a case where reading the source closure fails (sources generated into `OUT_DIR`, a vendored registry), and should the macro then error or fall back to ADR 0003's hash?
+
+## Rollout
+
+1. The source-closure walk, the feature hash and the `include_bytes!` tracking in `#[flows]`.
+2. `SCHEMA_HASH` combines them with ADR 0003's parts.
+3. A test that changing a file outside the flow, such as a carried type, makes a continuation from the old build fail with "started by other code".
