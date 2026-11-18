@@ -92,8 +92,10 @@ Every cost that grows with a byte count gets a cap that makes it bounded, and th
 
 The cost of a size is its per-byte host costs, from the protocol's cost config, plus decoding and encoding. Decoding has no protocol price, so it is a region (A) with two recorded parts, chosen so that the line they give lies above every observation:
 
-- a **fixed** part: the largest cost observed at small sizes;
-- a **per-byte** part: the largest marginal cost between observations at different sizes, and never below near-flow's calibrated ceiling for the codec (Borsh, JSON), measured in near-flow's own CI on shapes that are costly per byte, such as arrays of one-digit numbers.
+- a **fixed** part `F`: the largest cost observed at small sizes;
+- a **per-byte** part `P`: the largest `(cost − F) / size` over all observations, and never below near-flow's calibrated ceiling for the codec (Borsh, JSON), measured in near-flow's own CI on shapes that are costly per byte, such as arrays of one-digit numbers.
+
+Every observation then lies under `F + P·size` by construction. Anchoring each observation to `F`, rather than taking slopes between pairs, keeps two observations of nearly equal size from inflating `P`: decoding cost depends on content (number widths, escapes, nesting) as well as size, so 100 and 101 bytes can differ by far more than one byte's worth. The calibrated ceiling covers content costlier than any test used.
 
 A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byte result is 0.05 Tgas per byte, about 800 Tgas at the 16 KiB cap. Decoders like Borsh and JSON are linear in their input, so the line is an upper bound at any size up to the cap.
 
@@ -145,6 +147,7 @@ These remain empirical: tests plus hints, with E as the safety net. The README l
 - **Static worst-case analysis of the Wasm.** It would bound instruction counts without tests, but loops and host calls whose cost depends on data (storage, decoding) have no static bound without the same caps and hints, and it would have to be redone for each compiler output. A–C get the same guarantee for the code near-flow controls, with far less machinery.
 - **Branch coverage instead of regions.** Requiring coverage of every branch still leaves the worst path untested; regions turn coverage into a bound.
 - **Fitting a line to sizes.** A least-squares line passes below some observations. A fixed part and a per-byte part, each the worst observed, give a line above all of them.
+- **The largest marginal cost between pairs of observations.** Two observations of nearly equal size whose costs differ by content give a slope of their whole difference per byte, which reproduces the blow-up at the cap.
 - **The largest observed cost per byte.** Never below an observation, but small inputs give huge ratios: one 10-byte decode can make the bound at the cap hundreds of Tgas.
 - **Attaching the protocol maximum.** It guarantees nothing about a single receipt's share and makes flows uncallable from other contracts.
 
