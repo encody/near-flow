@@ -42,7 +42,7 @@ The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`)
 - every `.rs` file under `src/`, skipping hidden files and directories, and `build.rs` if present;
 - `Cargo.toml` and `flow-gas.lock`;
 - the `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit;
-- for each path dependency, found through `Cargo.toml` and the workspace's `Cargo.toml`, its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
+- for each path dependency, found through `Cargo.toml` and the workspace's `Cargo.toml`, the same files: `.rs` sources under its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
 
 It also hashes which of the crate's own features are enabled. Features are passed on the command line, not in files, so the generated code combines the macro's hash with one `cfg!(feature = "..")` per feature declared in `Cargo.toml`, in a `const` expression.
 
