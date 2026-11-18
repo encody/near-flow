@@ -20,6 +20,15 @@ A flow carrying an `Order` across an `.await` hashes the same before and after t
 
 The rule from ADR 0001 is that a code change is never assumed compatible. Deciding which changes outside a flow can affect it would need exactly the judgement that rule avoids.
 
+## Prior art
+
+- **Durable execution pins runs to a whole build, not a function.** Temporal's worker versioning routes each workflow run to workers with the build ID it started on, and recommends a git commit SHA as that ID ([Temporal versioning](https://mintlify.com/temporalio/temporal/advanced/versioning)). ADR 0001 already follows this family. Its identity is the build, which is what this ADR adopts.
+- **Hand-bumped versions are the common fallback, with tooling to catch mistakes.** Substrate bumps `spec_version` per runtime upgrade and keeps a `StorageVersion` per pallet, checked by `VersionedMigration`; a forgotten bump is a known failure mode ([Substrate upgrades](https://docs.substrate.io/main-docs/build/upgrade), [frame-support migrations](https://docs.rs/frame-support/45.0.0/src/frame_support/migrations.rs.html)). ADR 0003's `FORMAT_VERSION` is such a version, guarded by a golden test; contract code gets no hand-kept version.
+- **Type-structure hashes** detect changed message types between versions of a crate: `type-signature`, `type_hash` and `tysh` derive one, and `abi_stable` checks `TypeLayout` when a library loads ([type-signature](https://docs.rs/crate/type-signature/0.1.2), [type_hash](https://docs.rs/crate/type_hash/0.3.0), [tysh](https://docs.rs/crate/tysh/0.1.0/source/README.md), [abi_stable](https://docs.rs/abi_stable)). They see only structure: a changed hand-written impl or helper passes (Alternatives).
+- **NEAR identifies deployed code by its Wasm hash.** cargo-near's reproducible builds and NEP-330's `contract_source_metadata` let anyone rebuild a contract and compare hashes ([reproducible builds](https://docs.near.org/sdk/rust/building/reproducible-builds), [NEP-330](https://nomicon-pr-504.onrender.com/Standards/SourceMetadata)). That identity lives outside the contract: it can't read its own code hash.
+- **Proc macros that read files** make Cargo track them with a dummy `include_str!`/`include_bytes!` constant, as `pest_derive` documents for grammar files ([pest_derive](https://docs.rs/crate/pest_derive/1.0.6/source/src/lib.rs), [pre-RFC](https://internals.rust-lang.org/t/pre-rfc-add-a-builtin-macro-to-indicate-build-dependency-to-file/9242)). The direct API, `proc_macro::tracked::path`, is still unstable ([#99515](https://doc.rust-lang.org/unstable-book/library-features/proc-macro-tracked-path.html)).
+- **Cargo itself** decides freshness by mtime, with content checksums behind the unstable `checksum-freshness` ([fingerprint docs](https://doc.rust-lang.org/nightly/nightly-rustc/cargo/core/compiler/fingerprint/index.html)). Its fingerprints aren't exposed to macros, so near-flow hashes contents itself.
+
 ## Decision
 
 **`SCHEMA_HASH` includes a hash of the contract crate's whole source.** Any change to it rejects every continuation written before, with the "started by other code" error.
@@ -66,6 +75,7 @@ which makes Cargo track the file. An unused `const` is not emitted into the Wasm
 
 - **Hash only the flow's code (ADR 0001).** Misses carried types and everything else defined outside the flow.
 - **A layout hash from `#[derive(MaxBorshSize)]`.** Precise: only changes to carried types would reject flows. It misses hand-written `BorshSerialize` impls whose logic changes while their fields don't, helper functions, constants and dependencies.
+- **A git commit SHA** (as `vergen` or `built` embed, and Temporal recommends for build IDs). It misses uncommitted changes and isn't available when building outside a checkout, such as from a source archive.
 - **The contract's Cargo version.** Not bumped reliably, so it misses most of what it would be for.
 - **The deployed Wasm's hash.** Complete, but a contract can't read its own code hash, so it would need a post-build step that patches the hash into the Wasm. It would also make a compiler upgrade, or a non-reproducible rebuild, reject flows.
 - **Normalizing sources (token streams, no comments).** Fewer spurious rejections, but it makes the hash depend on a parser of every file and still treats formatting-only changes as a question of judgement.
