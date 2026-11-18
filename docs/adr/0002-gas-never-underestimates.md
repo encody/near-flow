@@ -112,13 +112,15 @@ The budget and the compile-time 1 PGas check use the caps. Each resume's reserva
 
 ### E. Production reports steps close to their reservation
 
-After each step and finalizer, near-flow compares `env::used_gas()` with that receipt's reservation. Above 90% (configurable), it logs one line:
+After each resume step and finalizer, near-flow compares `env::used_gas()` with that receipt's reservation. Above 90% (configurable), it reports one line:
 
 ```text
 near-flow: withdraw 7f3a…: step 2 used 93% of its reserved 4.1 Tgas
 ```
 
 The prefix is the debug trace's (`near-flow: <flow> <trace id>:`), so both are found by one search; without the `trace` feature, the flow id stands in for the trace id.
+
+**When the line is written.** A resume step's usage is known only after its code has run, and a line logged there could be the one that crosses the protocol's log limits, turning the warning into the failure it exists to prevent. So it is a note (ADR 0001, Debug tracing, Notes), in production builds too: the step records `used_gas()` as late as it can, after scheduling what follows, and the line goes in the next resume's first line, or in a detached `__flow_note` receipt when the flow ends in that step. The note receipt's gas is then reserved on every path that ends any flow, not only flows with bounded loops. A finalizer compares and logs directly, since all its code is near-flow's. Step 0 isn't checked: its gas is the caller's prepaid gas, which the budget check covers up front.
 
 This is the only check that sees mainnet's data. It costs one host call per receipt and one log line only when triggered, and it catches growth (state, callee changes, inputs larger than tested) before it becomes an out-of-gas failure.
 
