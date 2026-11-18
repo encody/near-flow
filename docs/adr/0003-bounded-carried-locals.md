@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-11-18
-- **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section C (oversized continuations); [ADR 0001](0001-near-flow.md), `Unreadable::Undecodable` and `join_at_most`'s result type
+- **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section C (oversized continuations); [ADR 0001](0001-near-flow.md), `Unreadable::Undecodable`, `join_at_most`'s result type and the schema hash
 
 ## Context
 
@@ -107,6 +107,8 @@ Like ADR 0001's `check_calls`, the `const` assertion fires only on a full build.
 
 **The derived bound is a real constraint, and the same in every build.** With the defaults, a `join_at_most::<128, _>` reserves 128 result caps and 8 labels, well under the 16 KiB cap. Raising `trace_labels` to 128 would reserve about 18 KiB and fail to compile with or without `trace`; the fix is a lower limit or a larger `max_continuation_len`.
 
+**The schema hash covers the `#[flows(..)]` arguments.** `trace_labels` and `trace_notes` are bounds that decoding enforces, so a continuation written under one setting may not decode under another. Rather than judge which settings are compatible, every `#[flows(..)]` argument on the impl block becomes part of each flow's `SCHEMA_HASH`, alongside its signature and body (ADR 0001, Upgrades). Any change to them is a code change, and a continuation written before it is rejected with the clear "started by other code" error rather than a decode panic. Upgrades drain first, as for any other code change.
+
 **The same rule applies to every message near-flow encodes**: resume and finalizer arguments, `FlowOutcome` and `__flow_note`'s arguments each derive their bound, which ADR 0002's argument caps then use instead of a figure kept by hand. Where a message embeds a user value, such as a flow's return value, its bound comes from that type when it implements the trait, and from ADR 0002's cap otherwise.
 
 With every local bounded, ADR 0002's runtime continuation check can't fire, and C charges decoding at the continuation's real bound rather than at the cap, so budgets shrink as well.
@@ -133,6 +135,7 @@ A flow taking `orders: Vec<Order>` and carrying it can take `orders: BoundedVec<
 - **Parity's `MaxEncodedLen` and `bounded-collections`.** The same design for SCALE, which Substrate uses to bound storage and proof size, and the precedent for this ADR. Its bounds are SCALE's and its collections carry type-level `Get<u32>` bounds; a Borsh crate with const generics fits NEAR better.
 - **Trace fields typed `()` in plain builds.** Plain builds would reserve nothing for trace data, but turning on `trace` could then stop a flow compiling, exactly when someone wants to debug it, and toggling it on a redeploy would change the encoding without changing the schema hash.
 - **Labelling every call.** 128 labels are about 18 KiB, over the default cap, and every build reserves for them.
+- **Decoding near-flow's own bounded fields leniently on read**, so that changing a limit can't make a continuation unreadable. It would need a judgement of which setting changes are compatible, where ADR 0001's rule is that a code change never is.
 - **Adding a hand-kept overhead figure for near-flow's own fields.** Every new field would need remembering in a separate sum, and one forgotten field makes the bound an underestimate. Deriving the bound from `Continuation`'s type makes an unbounded field a compile error in near-flow itself.
 - **Checking sizes at run time before the step's first side effect.** The values don't exist yet when the step starts.
 - **Panicking at the `.await` instead of failing the flow.** That reverts the step's own work, but earlier steps stay committed and their compensation still doesn't run.
@@ -148,5 +151,5 @@ A flow taking `orders: Vec<Order>` and carrying it can take `orders: BoundedVec<
 
 1. The crate: trait, derive, impls for std and near-sdk types, the four wrappers.
 2. near-flow: implement the trait for its own types, `Undecodable { len }`, bounded `for` buffers and `join_at_most` results, `stash`'s bound, the opt-out.
-3. `Continuation<V, CALLS, LABELS, NOTES>` and near-flow's other messages derive their bounds; trace fields in every build, with `trace_labels` and `trace_notes`; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion.
+3. `Continuation<V, CALLS, LABELS, NOTES>` and near-flow's other messages derive their bounds; trace fields in every build, with `trace_labels` and `trace_notes`; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion; the `#[flows(..)]` arguments in `SCHEMA_HASH`.
 4. ADR 0002's C charges decoding at the continuation's bound when every local is bounded.
