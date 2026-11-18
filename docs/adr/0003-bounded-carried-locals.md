@@ -109,6 +109,8 @@ Like ADR 0001's `check_calls`, the `const` assertion fires only on a full build.
 
 **The schema hash covers the `#[flows(..)]` arguments.** `trace_labels` and `trace_notes` are bounds that decoding enforces, so a continuation written under one setting may not decode under another. Rather than judge which settings are compatible, every `#[flows(..)]` argument on the impl block becomes part of each flow's `SCHEMA_HASH`, alongside its signature and body (ADR 0001, Upgrades). Any change to them is a code change, and a continuation written before it is rejected with the clear "started by other code" error rather than a decode panic. Upgrades drain first, as for any other code change.
 
+**The schema hash covers near-flow's format.** A near-flow upgrade can change how continuations and its other messages are encoded, or what their bounds are, without any change to the flow's code. near-flow keeps a `FORMAT_VERSION`, bumped whenever any message it encodes changes layout or bounds, and every `SCHEMA_HASH` includes it. A golden test guards the bump: it encodes one fixture of each message and compares the bytes with those recorded for the current `FORMAT_VERSION`, so changing an encoding fails near-flow's own CI until the version is bumped and the fixtures are recorded again. An upgrade that leaves the format alone rejects nothing, as with a compiler upgrade.
+
 **The same rule applies to every message near-flow encodes**: resume and finalizer arguments, `FlowOutcome` and `__flow_note`'s arguments each derive their bound, which ADR 0002's argument caps then use instead of a figure kept by hand. Where a message embeds a user value, such as a flow's return value, its bound comes from that type when it implements the trait, and from ADR 0002's cap otherwise.
 
 With every local bounded, ADR 0002's runtime continuation check can't fire, and C charges decoding at the continuation's real bound rather than at the cap, so budgets shrink as well.
@@ -151,5 +153,5 @@ A flow taking `orders: Vec<Order>` and carrying it can take `orders: BoundedVec<
 
 1. The crate: trait, derive, impls for std and near-sdk types, the four wrappers.
 2. near-flow: implement the trait for its own types, `Undecodable { len }`, bounded `for` buffers and `join_at_most` results, `stash`'s bound, the opt-out.
-3. `Continuation<V, CALLS, LABELS, NOTES>` and near-flow's other messages derive their bounds; trace fields in every build, with `trace_labels` and `trace_notes`; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion; the `#[flows(..)]` arguments in `SCHEMA_HASH`.
+3. `Continuation<V, CALLS, LABELS, NOTES>` and near-flow's other messages derive their bounds; trace fields in every build, with `trace_labels` and `trace_notes`; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion; the `#[flows(..)]` arguments and `FORMAT_VERSION` in `SCHEMA_HASH`, with the golden test.
 4. ADR 0002's C charges decoding at the continuation's bound when every local is bounded.
