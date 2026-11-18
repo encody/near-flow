@@ -33,6 +33,8 @@ The rule from ADR 0001 is that a code change is never assumed compatible. Decidi
 
 **`SCHEMA_HASH` includes a hash of the contract crate's whole source.** Any change to it rejects every continuation written before, with the "started by other code" error.
 
+The hash is **best-effort**: it covers the source as Cargo's files lay it out, found without parsing any Rust. Code that reaches the build some other way (below) is missed, which takes deliberate effort to arrange and isn't worth parsing every file to catch.
+
 ### What is hashed
 
 The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`):
@@ -64,6 +66,11 @@ which makes Cargo track the file. An unused `const` is not emitted into the Wasm
 - **Files outside the source closure**: tests, examples, benches, documentation. They don't reach the contract's Wasm.
 - **The contract's Cargo version.** Most contracts don't bump it between deploys, and when it does change it says nothing the sources don't.
 
+### What it misses
+
+- **Files pulled in from outside the hashed directories** by `#[path = ".."]` modules, `include!`, `include_str!` or `include_bytes!`. Finding them would mean parsing every source file.
+- **Sources generated into `OUT_DIR`** are not read, but they come from `build.rs` and its inputs, which are hashed when they are inside the package.
+
 ## Consequences
 
 - Any deploy with changed code rejects every flow in flight, not only flows whose code changed. This is no extra burden for the documented upgrade procedure, since drains already cover the whole contract, but an undrained deploy now fails every flow in flight, where it used to fail only changed flows.
@@ -78,12 +85,13 @@ which makes Cargo track the file. An unused `const` is not emitted into the Wasm
 - **A git commit SHA** (as `vergen` or `built` embed, and Temporal recommends for build IDs). It misses uncommitted changes and isn't available when building outside a checkout, such as from a source archive.
 - **The contract's Cargo version.** Not bumped reliably, so it misses most of what it would be for.
 - **The deployed Wasm's hash.** Complete, but a contract can't read its own code hash, so it would need a post-build step that patches the hash into the Wasm. It would also make a compiler upgrade, or a non-reproducible rebuild, reject flows.
+- **Parsing the sources to follow `#[path]` modules and `include!`s.** Complete where this ADR is best-effort, at the cost of a Rust parser and a parse of every file on every build, to catch layouts that mostly arise from deliberately working around the hash.
 - **Normalizing sources (token streams, no comments).** Fewer spurious rejections, but it makes the hash depend on a parser of every file and still treats formatting-only changes as a question of judgement.
 
 ## Open questions
 
-- [ ] Should a path dependency outside the workspace be followed, or only members of the contract's workspace?
-- [ ] Is there a case where reading the source closure fails (sources generated into `OUT_DIR`, a vendored registry), and should the macro then error or fall back to ADR 0003's hash?
+- [x] Should files outside the hashed directories be found? No: the hash is best-effort, and finding `#[path]` modules or `include!`d files would mean parsing every source file. Path dependencies are still followed, since that needs only their `Cargo.toml`.
+- [x] What about generated or vendored sources? Generated sources follow from the hashed `build.rs`; vendored registry dependencies are pinned by `Cargo.lock`'s checksums.
 
 ## Rollout
 
