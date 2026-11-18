@@ -435,6 +435,8 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
         // Loops and `join_at_most` are budgeted for their full bound, so use it.
         (&probe, "balances_in_turn", json!({ "token": ft, "accounts": five })),
         (&probe, "balances_at_once", json!({ "token": ft, "accounts": five })),
+        // Reaches its bound in the entry receipt and ends there: `__flow_note`.
+        (&probe, "balances_except", json!({ "token": ft, "accounts": five, "skip": [probe.id()] })),
     ];
     for (contract, method, args) in cases {
         let gas = budget(&env.user, contract, method, &args).await?;
@@ -442,6 +444,7 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
             env.user.call(contract.id(), method).args_json(&args).gas(Gas::from_gas(gas)).transact().await?,
         );
         assert!(res.is_success(), "{method} with exactly {gas} gas: {res:#?}");
+        assert!(res.receipt_failures().is_empty(), "{method} with exactly {gas} gas: {res:#?}");
     }
     Ok(())
 }
@@ -488,13 +491,43 @@ async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
             .transact()
     };
 
-    // Past its bound, each takes the first five accounts.
-    for method in ["balances_in_turn", "balances_at_once"] {
+    // Past its bound, each takes the first five accounts, and the trace says
+    // the bound was reached: in the next resume's first line, or in a
+    // `__flow_note` receipt when the flow ends.
+    for (method, what) in [("balances_in_turn", "loop at"), ("balances_at_once", "join_at_most at")] {
         for (accounts, total) in [(3, "21"), (6, "35")] {
             let res = record(run(method, accounts).await?);
             assert!(res.is_success(), "{method}: {res:#?}");
+            let lines = logs(&res);
+            let reached = lines.iter().any(|l| l.contains(what) && l.contains("reached its bound (5)"));
+            assert_eq!(reached, accounts == 6, "{method} with {accounts} accounts: {lines:#?}");
             assert_eq!(res.json::<String>()?, total, "{method} with {accounts} accounts");
         }
     }
+
+    // Every account skipped: the loop reaches its bound in the entry receipt,
+    // where the flow also ends, so a `__flow_note` receipt carries the note.
+    let res = record(
+        user.call(probe.id(), "balances_except")
+            .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); 3], "skip": [probe.id()] }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
+    assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+    let lines = logs(&res);
+    assert!(lines.iter().any(|l| l.contains("loop at") && l.contains("reached its bound (2)")), "{lines:#?}");
+    assert_eq!(res.json::<String>()?, "0");
+
+    // Nothing skipped: two reads, and the bound is reached after the second.
+    let res = record(
+        user.call(probe.id(), "balances_except")
+            .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); 3], "skip": [] }))
+            .max_gas()
+            .transact()
+            .await?,
+    );
+    assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+    assert_eq!(res.json::<String>()?, "14");
     Ok(())
 }

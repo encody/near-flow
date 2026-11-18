@@ -97,6 +97,29 @@ impl Probe {
         Ok(U128(total))
     }
 
+    /// Reads the balances of the accounts not in `skip`, at most two loop
+    /// iterations in all: with every account skipped, the loop reaches its
+    /// bound and the flow ends in its first receipt.
+    pub async fn balances_except(
+        &mut self,
+        token: AccountId,
+        accounts: Vec<AccountId>,
+        skip: Vec<AccountId>,
+    ) -> Result<U128, String> {
+        let mut total = 0u128;
+        #[max_iterations(2)]
+        for account in accounts {
+            if skip.contains(&account) {
+                continue;
+            }
+            let Ok(Ok(balance)) = ext_token::ext_awaitable(token.clone()).ft_balance_of(account).await else {
+                return Err("a read failed".into());
+            };
+            total += balance.0;
+        }
+        Ok(U128(total))
+    }
+
     /// The same, read all at once.
     pub async fn balances_at_once(
         &mut self,

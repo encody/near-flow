@@ -38,6 +38,9 @@ pub struct Param {
 struct Var {
     ident: Ident,
     mutable: bool,
+    /// Initialized with a `join!` or `join_at_most`, which must be awaited
+    /// where it's built.
+    join: bool,
 }
 
 #[derive(Clone, Default)]
@@ -148,9 +151,6 @@ struct Lowerer<'a> {
     meta: &'a TokenStream,
     /// The contract's default result length cap (`Option<usize>` tokens).
     cap: &'a TokenStream,
-    /// Locals initialized with a `join!` or `join_at_most`, which must be
-    /// awaited where they're built.
-    stored_joins: HashSet<String>,
 }
 
 fn witness(id: usize) -> Ident {
@@ -175,7 +175,7 @@ impl Scope {
 impl<'a> Lowerer<'a> {
     fn declare(&mut self, b: &Binding, scope: &mut Scope) -> usize {
         let id = self.vars.len();
-        self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable });
+        self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, join: false });
         scope.vars.push(id);
         id
     }
@@ -366,6 +366,11 @@ impl<'a> Lowerer<'a> {
         if let Stmt::Local(local) = &stmt {
             let bs = pattern_bindings(&local.pat);
             let ids = self.declare_all(&bs, scope);
+            if let (Pat::Ident(_), Some(init)) = (&local.pat, &local.init) {
+                if is_join(&init.expr) {
+                    ids.iter().for_each(|&id| self.vars[id].join = true);
+                }
+            }
             out.extend(self.binds(&ids));
         }
         out
@@ -483,7 +488,8 @@ impl<'a> Lowerer<'a> {
         let operand_span = operand.span();
         let await_location = crate::analysis::location(operand_span);
         if let Expr::Path(p) = &operand {
-            if p.path.get_ident().is_some_and(|i| self.stored_joins.contains(&i.to_string())) {
+            let stored = p.path.get_ident().and_then(|i| scope.lookup(&self.vars, &i.to_string()));
+            if stored.is_some_and(|id| self.vars[id].join) {
                 self.errors.push(syn::Error::new_spanned(
                     &operand,
                     "near-flow: await a `join!` or `join_at_most` where it's built, \
@@ -866,30 +872,20 @@ fn take_bound(attrs: &mut Vec<syn::Attribute>, loop_span: Span) -> syn::Result<B
     let count = attr.parse_args::<Expr>().map_err(|e| {
         syn::Error::new(e.span(), "near-flow: `max_iterations` takes one bound: `#[max_iterations(N)]`")
     })?;
+    if matches!(Count::new(&count), Count::Lit(0)) {
+        return Err(syn::Error::new_spanned(
+            &count,
+            "near-flow: a loop with `#[max_iterations(0)]` never runs",
+        ));
+    }
     Ok(Bound { count })
 }
 
-/// Locals bound directly to a `join!(..)` or `join_at_most(..)`.
-fn stored_joins(body: &syn::Block) -> HashSet<String> {
-    struct Finder(HashSet<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Finder {
-        fn visit_local(&mut self, l: &'ast syn::Local) {
-            if let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &l.init) {
-                let join = match &*init.expr {
-                    Expr::Macro(m) => m.mac.path.segments.last().is_some_and(|s| s.ident == "join"),
-                    e => crate::hints::join_at_most_bound(e).is_some(),
-                };
-                if join {
-                    self.0.insert(p.ident.to_string());
-                }
-            }
-            syn::visit::visit_local(self, l);
-        }
-        fn visit_item(&mut self, _: &'ast syn::Item) {}
+fn is_join(e: &Expr) -> bool {
+    match e {
+        Expr::Macro(m) => m.mac.path.segments.last().is_some_and(|s| s.ident == "join"),
+        e => crate::hints::join_at_most_bound(e).is_some(),
     }
-    let mut f = Finder(HashSet::new());
-    syn::visit::visit_block(&mut f, body);
-    f.0
 }
 
 /// The span of a `break value` that leaves the loop labeled `label` (or the
@@ -1025,7 +1021,6 @@ fn run_pass<'a>(
         rw,
         meta,
         cap,
-        stored_joins: stored_joins(body),
     };
     let entry = l.alloc_segment();
     rw.segment.set(entry);

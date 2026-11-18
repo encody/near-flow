@@ -33,6 +33,7 @@ const RESUME_GAS: u64 = 10 * TGAS;
 const FINALIZE_GAS: u64 = 8 * TGAS;
 const WRAP_GAS: u64 = 3 * TGAS;
 const REJECT_GAS: u64 = 3 * TGAS;
+const NOTE_GAS: u64 = 3 * TGAS;
 const RECEIPT_GAS: u64 = TGAS;
 
 /// The protocol's `max_total_prepaid_gas` (1 PGas since protocol version 83).
@@ -472,6 +473,9 @@ impl<'a> Planner<'a> {
             .map(|g| G::call(here.and_then(|s| s.forward), g))
             .reduce(|a, b| G::Max(vec![a, b]))
             .unwrap_or(G::Lit(0));
+        // A flow with loops may end with trace notes: `__flow_note`'s gas,
+        // its fee, and creating it. Reserved in every build.
+        let note = if mode == Mode::Flow && !self.loops.is_empty() { NOTE_GAS + 2 * RECEIPT_GAS } else { 0 };
         if !forwards.is_empty() {
             let mut call = forward.clone();
             if here.is_some_and(|s| s.forward_prebuilt) {
@@ -479,11 +483,12 @@ impl<'a> Planner<'a> {
             }
             // Step 0 forwards directly; later steps through `__flow_wrap`.
             options.push(if n == Some(0) {
-                G::Sum(vec![call, G::Lit(RECEIPT_GAS)])
+                G::Sum(vec![call, G::Lit(RECEIPT_GAS + note)])
             } else {
-                G::Sum(vec![call, G::Lit(WRAP_GAS + 2 * RECEIPT_GAS)])
+                G::Sum(vec![call, G::Lit(WRAP_GAS + 2 * RECEIPT_GAS + note)])
             });
         }
+        options.push(G::Lit(note));
         let mut parts = vec![G::Sum(detached_items.clone()), G::Lit(detached_count as u64 * RECEIPT_GAS)];
         for &l in &region.entered {
             let count = self.loops[l].count.clone();
@@ -705,6 +710,9 @@ mod tests {
         assert!(consts.contains("Gas :: as_gas (Gas :: from_tgas (7))"), "{consts}");
     }
 
+    /// `__flow_note`, which a flow with loops may create as it ends.
+    const NOTE: u64 = NOTE_GAS + 2 * RECEIPT_GAS;
+
     /// `for x in items { call(x).await }` lowers to: 0 jumps to head 1; the
     /// head awaits into 2 or exits to 3; 2 jumps back to the head.
     fn one_loop(n: u64) -> (Vec<Edges>, Vec<LoopInfo>) {
@@ -718,13 +726,14 @@ mod tests {
     fn a_loop_costs_its_bound_times_one_iteration() {
         let (g, loops) = one_loop(10);
         let p = plan("f", &g, &loops, None);
-        assert_eq!(p.min_budget(), ENTRY_GAS + 10 * AWAIT + REJECT);
+        assert_eq!(p.min_budget(), ENTRY_GAS + 10 * AWAIT + NOTE + REJECT);
         // Inside the loop, a step reserves the rest of the flow with no more
-        // iterations; each remaining iteration adds one iteration's cost.
+        // iterations (here, the trace note at its end); each remaining
+        // iteration adds one iteration's cost.
         let consts = p.cost_consts(&Names { prefix: "F_" }).to_string();
         assert!(consts.contains("const F_STEP2"), "{consts}");
         assert!(consts.contains("const F_LOOP0"), "{consts}");
-        assert_eq!(p.numbers.receipts[&(Mode::Flow, 2)], RESUME_GAS);
+        assert_eq!(p.numbers.receipts[&(Mode::Flow, 2)], RESUME_GAS + NOTE);
         assert_eq!(p.numbers.loops[&0], AWAIT);
     }
 
@@ -746,6 +755,6 @@ mod tests {
             LoopInfo { head: 2, exit: 4, count: Count::Lit(4), body: vec![2, 3] },
         ];
         let p = plan("f", &g, &loops, None);
-        assert_eq!(p.min_budget(), ENTRY_GAS + 3 * 4 * AWAIT + REJECT);
+        assert_eq!(p.min_budget(), ENTRY_GAS + 3 * 4 * AWAIT + NOTE + REJECT);
     }
 }

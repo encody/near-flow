@@ -133,6 +133,14 @@ mod exports {
         crate::__private::reject_now();
     }
 
+    /// The single, contract-wide `__flow_note` method: logs a trace note a
+    /// step learned after its own code ran, as this receipt's only line.
+    #[no_mangle]
+    pub extern "C" fn __flow_note() {
+        require_private("__flow_note");
+        crate::__private::note_now();
+    }
+
     /// The single, contract-wide `__flow_wrap` method: follows a forwarded
     /// call and turns its result into a `FlowOutcome` for the finalizers.
     #[no_mangle]

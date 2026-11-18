@@ -103,7 +103,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   Stopping at a bound is silent, and a `for` loop or `join_at_most` drops what's past it
   (`drain(..)` empties its collection), so check the length first wherever dropping would be
   wrong. Reaching a bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`,
-  with the `trace` feature and in `FlowTester::trace`).
+  with the `trace` feature and in `FlowTester::trace`). It is only known after the step's code
+  has run, so it is written in the next resume's first line, or by a `__flow_note` receipt
+  when the flow ends there; its gas is in every build's budget, so tracing can't make a step
+  fail. `#[max_iterations(0)]` doesn't compile.
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).

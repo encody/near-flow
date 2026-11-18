@@ -585,6 +585,8 @@ mod tests {
         let err =
             expand_err(quote! { #[max_iterations(3, on_overrun = fail)] loop { X::at(&t).go().await; } });
         assert!(err.contains("`max_iterations` takes one bound"), "{err}");
+        let err = expand_err(quote! { #[max_iterations(0)] loop { X::at(&t).go().await; } Ok(a) });
+        assert!(err.contains("never runs"), "{err}");
         let err = expand_err(quote! {
             let x = #[max_iterations(3)] loop { X::at(&t).go().await; };
             Ok(x)
@@ -619,6 +621,13 @@ mod tests {
         assert_eq!(expand_err(quote! { let r = join_at_most::<MAX, _>(calls).await; Ok(a) }), "");
         let err = expand_err(quote! { let j = join_at_most::<3, _>(calls); let r = j.await; Ok(a) });
         assert!(err.contains("await a `join!` or `join_at_most` where it's built"), "{err}");
+        let shadowed = quote! {
+            let j = join_at_most::<3, _>(calls);
+            let j = X::at(&t).go();
+            let r = j.await;
+            Ok(a)
+        };
+        assert_eq!(expand_err(shadowed), "", "a later `let j` shadows the join");
     }
 
     #[test]

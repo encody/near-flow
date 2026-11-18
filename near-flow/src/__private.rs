@@ -37,6 +37,9 @@ pub struct Continuation {
     /// Callee and method of each awaited call, for the trace (`trace`
     /// feature only).
     pub labels: Vec<String>,
+    /// What the previous step learned after its own code ran, for the
+    /// resume's first trace line (`trace` feature only).
+    pub notes: Vec<String>,
 }
 
 /// Arguments of a finalizer.
@@ -283,6 +286,7 @@ impl FlowMeta {
             caps: calls.caps,
             trace: current_trace(),
             labels: calls.labels,
+            notes: take_notes(),
         }
     }
 
@@ -742,8 +746,10 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
             format!("{label} {status}")
         })
         .collect();
+    // Notes before the call list, so that the line's length cap cuts labels first.
+    let notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
     log_trace(format!(
-        "{}step {} at {}, {}, {}",
+        "{}step {} at {}, {notes}{}, {}",
         prefix(meta, &cont.trace),
         cont.step,
         at,
@@ -752,16 +758,54 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
     ));
 }
 
-/// A loop or `join_at_most` (`what`, with its location) reached its bound
-/// `n`: the trace says so, since anything past it is dropped silently.
-pub fn trace_bound(meta: &FlowMeta, what: &str, n: u64) {
+thread_local! {
+    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_notes() -> Vec<String> {
+    if TRACE {
+        NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+    } else {
+        Vec::new()
+    }
+}
+
+/// Trace lines are written before user code, so they can never be the log
+/// that crosses the protocol's limits. What a step learns afterwards is a
+/// note: the next resume's first line carries it, and when the flow ends in
+/// this step, a detached `__flow_note` receipt does (its gas is in every
+/// build's budget).
+fn note(line: String) {
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {
-        crate::tester::note(format!("{what} reached its bound ({n})"));
+        crate::tester::note(line);
+        return;
     }
     if TRACE {
-        log_trace(format!("{}{what} reached its bound ({n})", prefix(meta, &current_trace())));
+        NOTES.with(|n| n.borrow_mut().push(line));
     }
+}
+
+/// Schedules `__flow_note` for notes still pending as the flow ends.
+fn send_notes(meta: &FlowMeta) {
+    let notes = take_notes();
+    if !notes.is_empty() {
+        let line = format!("{}{}", prefix(meta, &current_trace()), notes.join("; "));
+        own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
+    }
+}
+
+/// Body of the contract-wide `__flow_note`: logs its argument, the receipt's
+/// only line.
+pub fn note_now() {
+    let line = env::input().unwrap_or_default();
+    log_trace(String::from_utf8_lossy(&line).into_owned());
+}
+
+/// A loop or `join_at_most` (`what`, with its location) reached its bound
+/// `n`: the trace says so, since anything past it is dropped silently.
+pub fn trace_bound(_meta: &FlowMeta, what: &str, n: u64) {
+    note(format!("{what} reached its bound ({n})"));
 }
 
 pub fn trace_join_bound<A: Awaitable, const N: usize>(
@@ -851,6 +895,7 @@ pub fn entry<C: 'static, T: serde::Serialize>(
     match outcome {
         Outcome::Done(v, _) => {
             log_ended_step();
+            send_notes(handle.meta);
             PromiseOrValue::Value(v)
         }
         // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
@@ -861,7 +906,10 @@ pub fn entry<C: 'static, T: serde::Serialize>(
         }
         // No finalizer above step 0: the caller receives the callee's result
         // directly. (The flow's locks were released when step 0 ended.)
-        Outcome::Forward(p, _) => PromiseOrValue::Promise(build_forward(p)),
+        Outcome::Forward(p, _) => {
+            send_notes(handle.meta);
+            PromiseOrValue::Promise(build_forward(p))
+        }
     }
 }
 
@@ -920,6 +968,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
     match result {
         StepResult::Await { calls, next } => schedule_step(meta, calls, next, false).as_return().detach(),
         StepResult::Forward(p, exit) => {
+            send_notes(meta);
             let trace = ended_step().map(|s| s.trace).unwrap_or_default();
             let trace_prefix = if TRACE { prefix(meta, &trace) } else { String::new() };
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
@@ -927,10 +976,12 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
         }
         StepResult::Done(value, exit) => {
             log_ended_step();
+            send_notes(meta);
             return_outcome(&FlowOutcome::Done { value, exit })
         }
         StepResult::Fail(msg, exit) => {
             log_ended_step();
+            send_notes(meta);
             return_outcome(&FlowOutcome::Failed { error: msg.into_bytes(), exit })
         }
     }

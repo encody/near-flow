@@ -35,6 +35,11 @@ pub const WRAP_GAS: Gas = Gas::from_tgas(3);
 /// Gas for the `__flow_reject` receipt, which only panics.
 pub const REJECT_GAS: Gas = Gas::from_tgas(3);
 
+/// Gas for the `__flow_note` receipt, which logs one trace line. Reserved in
+/// every build's budget for flows with bounded loops, so that tracing never
+/// changes whether a flow fits.
+pub const NOTE_GAS: Gas = Gas::from_tgas(3);
+
 /// The execution fee a receipt's creator prepays for each function-call
 /// receipt it creates, on top of the static gas it attaches: receipt creation
 /// (0.108 Tgas) and a function call (0.78 Tgas since protocol version 66), plus
