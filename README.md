@@ -49,7 +49,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
 | Path | What |
 | --- | --- |
-| `near-flow` | Runtime: `Call<R>`, `join!`, `Reverted` / `Unreadable`, `Locks`, `FlowTester` |
+| `near-flow` | Runtime: `Call<R>`, `join!`, `join_at_most`, `Reverted` / `Unreadable`, `Locks`, `drain`, `FlowTester` |
 | `near-flow-macros` | `#[flows]` (lowering) and `#[ext]` (typed interfaces) |
 | `near-flow-profile` | The `flow-gas.lock` format, and `record` for sandbox tests (feature `sandbox`) |
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
@@ -76,9 +76,37 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **Result length cap.** 16 KiB by default; override per contract
   (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
   call (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`.
-- **`join!(a, b).await`** resolves to a tuple of per-call results. **`return call.forward()`**
-  is a tail call (the flow's locks are released first). **`call.detach()`** is
-  fire-and-forget.
+- **`join!(a, b).await`** resolves to a tuple of per-call results, and
+  **`join_at_most::<N, _>(calls).await`** to a `Vec` of the results of the first `N` calls,
+  all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
+  is not a concurrency limit. `N` times the receipts per call is at most 128, and the budget
+  covers all `N` calls however many are sent. Write it in the `.await` itself.
+  **`return call.forward()`** is a tail call (the flow's locks are released first).
+  **`call.detach()`** is fire-and-forget.
+- **Loops.** A loop containing `.await` states how many times it may run, and stops there:
+
+  ```rust
+  if orders.len() > 10 { return Err(TooMany); } // refuse up front, if stopping early isn't fine
+  #[max_iterations(10)]
+  for order in orders {
+      let Ok(_) = ext_ft::ext_awaitable(order.token).ft_transfer(..).await else { /* compensate */ };
+  }
+  ```
+
+  The bound works like `.take(10)` on a `for` loop's items (which must be Borsh) and like
+  `iter < 10 &&` before a `while` condition: after 10 iterations the loop ends, its condition
+  isn't evaluated again, and the code after it runs. `while`, `while let`, `loop`, `break`,
+  `continue`, labels and nested loops work; a bounded loop has no value (`break value`), since
+  it may stop at its bound. Each iteration's `.await` costs a step, so independent calls belong
+  in `join_at_most`.
+
+  Stopping at a bound is silent, and a `for` loop or `join_at_most` drops what's past it
+  (`drain(..)` empties its collection), so check the length first wherever dropping would be
+  wrong. Reaching a bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`,
+  with the `trace` feature and in `FlowTester::trace`). It is only known after the step's code
+  has run, so it is written in the next resume's first line, or by a `__flow_note` receipt
+  when the flow ends there; its gas is in every build's budget, so tracing can't make a step
+  fail. `#[max_iterations(0)]` doesn't compile.
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).
@@ -160,7 +188,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
 - `.await` may appear in statements, `let` and `let ... else` initializers, `match`
   scrutinees, the tail expression, and inside the branches of a statement-level `if` /
-  `match` / block (including `let x = if ..`). Not in loops, closures, match guards,
+  `match` / block (including `let x = if ..`), and in the body of a loop with
+  `#[max_iterations(..)]`. Not in a loop's condition or iterable, closures, match guards,
   `let ... else` blocks, or on the right of `&&` / `||`.
 - Locals that live across an `.await` must implement `BorshSerialize` and
   `BorshDeserialize`. Borrows cannot cross an `.await`.
@@ -180,8 +209,11 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   one built with near-sdk's builder. Receipt fees assume arguments under about 50 KB. After
   `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
   that cargo rebuilds it whenever the lockfile changes.
-- These ADR items are not implemented yet: `#[flow(stored)]`, bounded loops, `flow::signal`,
-  and NEP-297 events.
+- These ADR items are not implemented yet: `#[flow(stored)]`, `flow::signal`, and NEP-297
+  events.
+- Loop and `join_at_most` budgets cover their full bound. A `continue` that skips an iteration's
+  `.await` runs the next iteration in the same receipt, which profiling measures only as far
+  as the tests exercise it. A `join_at_most`'s calls share one bound: the most any of them used.
 - `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but
   not raw storage writes made through near-sdk collections.
 - `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id

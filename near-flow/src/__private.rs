@@ -21,11 +21,14 @@ use crate::config;
 #[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Continuation {
     /// The flow's id, or 0 if it has none yet (one is allocated when the
-    /// flow first acquires a lock).
+    /// flow first acquires a lock or awaits).
     pub flow: u64,
     pub step: u16,
-    /// `SCHEMA_HASH` of the step's layout.
+    /// `SCHEMA_HASH`: the flow's code and this step's number.
     pub schema: [u8; 8],
+    /// Static gas of this step's resume receipt: the step and the most
+    /// expensive path after it, given the iterations its loops have left.
+    pub reserve: u64,
     pub vars: Vec<Vec<u8>>,
     /// Length cap for each awaited call's result, in order.
     pub caps: Vec<u32>,
@@ -34,6 +37,9 @@ pub struct Continuation {
     /// Callee and method of each awaited call, for the trace (`trace`
     /// feature only).
     pub labels: Vec<String>,
+    /// What the previous step learned after its own code ran, for the
+    /// resume's first trace line (`trace` feature only).
+    pub notes: Vec<String>,
 }
 
 /// Arguments of a finalizer.
@@ -112,6 +118,13 @@ pub fn returning<R>(value: R, exit: u16) -> Exit<R> {
 /// `return call.forward()` inside a flow.
 pub fn forwarding<R>(call: Pending, exit: u16) -> Exit<R> {
     Exit::Forward(call, exit)
+}
+
+/// The first `n` items in reverse, so `pop` yields them in order.
+pub fn bounded_items<I: IntoIterator>(items: I, n: u64) -> Vec<I::Item> {
+    let mut items: Vec<I::Item> = items.into_iter().take(usize::try_from(n).unwrap_or(usize::MAX)).collect();
+    items.reverse();
+    items
 }
 
 impl<T> Outcome<T> {
@@ -216,9 +229,6 @@ impl<R> ProbeInfallible for ReturnProbe<R> {}
 
 /// Gas for the receipts of one step, in gas units. Step 0 is the entry.
 pub struct StepGas {
-    /// Static gas of the step's resume receipt: the step itself and the most
-    /// expensive path after it.
-    pub resume: u64,
     /// Static gas of the finalizer after it (plus `REJECT_GAS` when outermost).
     pub finalize: u64,
     /// Minimum static gas of each awaited call the step resumes from.
@@ -256,19 +266,27 @@ pub struct FlowMeta {
 }
 
 impl FlowMeta {
-    /// The continuation for `step`. The flow gets an id now if it has none,
-    /// and is recorded as in flight.
-    pub fn continuation(&'static self, step: u16, vars: Vec<Vec<u8>>, calls: CallsMeta) -> Continuation {
+    /// The continuation for `step`, whose resume receipt gets `reserve` gas.
+    /// The flow gets an id now if it has none, and is recorded as in flight.
+    pub fn continuation(
+        &'static self,
+        step: u16,
+        vars: Vec<Vec<u8>>,
+        calls: CallsMeta,
+        reserve: u64,
+    ) -> Continuation {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
         Continuation {
             flow,
             step,
+            reserve,
             schema: self.schemas.get(step as usize).copied().unwrap_or_default(),
             vars,
             caps: calls.caps,
             trace: current_trace(),
             labels: calls.labels,
+            notes: take_notes(),
         }
     }
 
@@ -330,6 +348,17 @@ pub fn stash<T: BorshSerialize>(value: T) -> Vec<u8> {
     bytes
 }
 
+/// The gas plan reserves for `N` calls at this `.await`.
+pub fn check_calls<const N: usize, A: Awaitable>(_: &A) {
+    const {
+        assert!(
+            A::CALLS == N,
+            "near-flow: this `.await` makes calls its gas plan can't see: write `join_at_most::<N, _>(..)` \
+             in the `.await` itself, and don't nest `join!`"
+        )
+    };
+}
+
 pub fn into_awaitable<A: Awaitable>(a: A) -> A {
     a
 }
@@ -353,9 +382,6 @@ pub struct CallsMeta {
 pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>) -> (Vec<Pending>, CallsMeta) {
     let mut calls = Vec::new();
     a.into_pending(&mut calls);
-    if calls.is_empty() {
-        env::panic_str("near-flow: nothing to await");
-    }
     let caps = calls
         .iter()
         .map(|p| {
@@ -720,14 +746,76 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
             format!("{label} {status}")
         })
         .collect();
+    // Notes before the call list, so that the line's length cap cuts labels first.
+    let notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
     log_trace(format!(
-        "{}step {} at {}, {}, {}",
+        "{}step {} at {}, {notes}{}, {}",
         prefix(meta, &cont.trace),
         cont.step,
         at,
         calls.join("; "),
         tgas(env::prepaid_gas())
     ));
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_notes() -> Vec<String> {
+    if TRACE {
+        NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+    } else {
+        Vec::new()
+    }
+}
+
+/// Trace lines are written before user code, so they can never be the log
+/// that crosses the protocol's limits. What a step learns afterwards is a
+/// note: the next resume's first line carries it, and when the flow ends in
+/// this step, a detached `__flow_note` receipt does (its gas is in every
+/// build's budget).
+fn note(line: String) {
+    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+    if crate::tester::active() {
+        crate::tester::note(line);
+        return;
+    }
+    if TRACE {
+        NOTES.with(|n| n.borrow_mut().push(line));
+    }
+}
+
+/// Schedules `__flow_note` for notes still pending as the flow ends.
+fn send_notes(meta: &FlowMeta) {
+    let notes = take_notes();
+    if !notes.is_empty() {
+        let line = format!("{}{}", prefix(meta, &current_trace()), notes.join("; "));
+        own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
+    }
+}
+
+/// Body of the contract-wide `__flow_note`: logs its argument, the receipt's
+/// only line.
+pub fn note_now() {
+    let line = env::input().unwrap_or_default();
+    log_trace(String::from_utf8_lossy(&line).into_owned());
+}
+
+/// A loop or `join_at_most` (`what`, with its location) reached its bound
+/// `n`: the trace says so, since anything past it is dropped silently.
+pub fn trace_bound(_meta: &FlowMeta, what: &str, n: u64) {
+    note(format!("{what} reached its bound ({n})"));
+}
+
+pub fn trace_join_bound<A: Awaitable, const N: usize>(
+    meta: &FlowMeta,
+    what: &str,
+    join: &crate::JoinAtMost<A, N>,
+) {
+    if join.len() == N {
+        trace_bound(meta, what, N as u64);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -762,13 +850,17 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
         .into_iter()
         .enumerate()
         .map(|(i, p)| p.build_with_min_gas(near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0))));
-    let first = calls.next().unwrap_or_else(|| env::panic_str("near-flow: nothing to await"));
-    let joined = calls.fold(first, Promise::and);
+    // An empty `join_at_most` resumes at once.
+    let joined = calls.next().map(|first| calls.fold(first, Promise::and));
     let finalize_args =
         FinalizeArgs { flow: next.flow, step: next.step, outermost, trace: next.trace.clone() };
     let resume_args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
-    let resume =
-        own_call(meta.resume_method, resume_args, near_sdk::Gas::from_gas(gas.resume), config::RESUME_WEIGHT);
+    let resume = own_call(
+        meta.resume_method,
+        resume_args,
+        near_sdk::Gas::from_gas(next.reserve),
+        config::RESUME_WEIGHT,
+    );
     // The outermost finalizer may create `__flow_reject`.
     let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
     let finalize_gas = gas.finalize + if outermost { reject } else { 0 };
@@ -778,7 +870,10 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
         near_sdk::Gas::from_gas(finalize_gas),
         0,
     );
-    joined.then(resume).then(finalize)
+    match joined {
+        Some(joined) => joined.then(resume).then(finalize),
+        None => resume.then(finalize),
+    }
 }
 
 /// A receipt that fails with `message`, so the flow's caller sees a failure
@@ -800,6 +895,7 @@ pub fn entry<C: 'static, T: serde::Serialize>(
     match outcome {
         Outcome::Done(v, _) => {
             log_ended_step();
+            send_notes(handle.meta);
             PromiseOrValue::Value(v)
         }
         // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
@@ -810,7 +906,10 @@ pub fn entry<C: 'static, T: serde::Serialize>(
         }
         // No finalizer above step 0: the caller receives the callee's result
         // directly. (The flow's locks were released when step 0 ended.)
-        Outcome::Forward(p, _) => PromiseOrValue::Promise(build_forward(p)),
+        Outcome::Forward(p, _) => {
+            send_notes(handle.meta);
+            PromiseOrValue::Promise(build_forward(p))
+        }
     }
 }
 
@@ -869,6 +968,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
     match result {
         StepResult::Await { calls, next } => schedule_step(meta, calls, next, false).as_return().detach(),
         StepResult::Forward(p, exit) => {
+            send_notes(meta);
             let trace = ended_step().map(|s| s.trace).unwrap_or_default();
             let trace_prefix = if TRACE { prefix(meta, &trace) } else { String::new() };
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
@@ -876,10 +976,12 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
         }
         StepResult::Done(value, exit) => {
             log_ended_step();
+            send_notes(meta);
             return_outcome(&FlowOutcome::Done { value, exit })
         }
         StepResult::Fail(msg, exit) => {
             log_ended_step();
+            send_notes(meta);
             return_outcome(&FlowOutcome::Failed { error: msg.into_bytes(), exit })
         }
     }

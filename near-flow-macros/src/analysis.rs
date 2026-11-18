@@ -83,14 +83,20 @@ impl<'ast> Visit<'ast> for ForbiddenAwaits {
         ));
     }
     fn visit_expr_while(&mut self, w: &'ast syn::ExprWhile) {
-        self.check_inside(contains_await(&*w.cond) || contains_await(&w.body), w.span(), LOOP_MSG);
-    }
-    fn visit_expr_loop(&mut self, l: &'ast syn::ExprLoop) {
-        self.check_inside(contains_await(&l.body), l.span(), LOOP_MSG);
+        self.check_inside(
+            contains_await(&*w.cond),
+            w.cond.span(),
+            "near-flow: `.await` in a loop condition is not supported; await in the body",
+        );
+        visit::visit_expr_while(self, w);
     }
     fn visit_expr_for_loop(&mut self, l: &'ast syn::ExprForLoop) {
-        self.check_inside(contains_await(&l.body), l.span(), LOOP_MSG);
-        self.visit_expr(&l.expr);
+        self.check_inside(
+            contains_await(&*l.expr),
+            l.expr.span(),
+            "near-flow: `.await` in what a `for` loop iterates over is not supported; await before the loop",
+        );
+        visit::visit_expr_for_loop(self, l);
     }
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         if let Some((_, guard)) = &arm.guard {
@@ -115,9 +121,6 @@ impl<'ast> Visit<'ast> for ForbiddenAwaits {
     }
     fn visit_item(&mut self, _: &'ast syn::Item) {}
 }
-
-const LOOP_MSG: &str = "near-flow: loops containing `.await` are not supported yet \
-                        (planned: `#[flow(max_iterations = N)]`, ADR rollout v0.3)";
 
 pub fn check_forbidden(block: &syn::Block) -> Result<(), syn::Error> {
     let mut v = ForbiddenAwaits { errors: Vec::new() };
@@ -412,6 +415,13 @@ pub struct Rewriter {
     pub exits: Exits,
     /// The segment being lowered, set by the lowerer.
     pub segment: std::rc::Rc<std::cell::Cell<u16>>,
+    /// Lowered loops enclosing the code being rewritten, innermost last.
+    pub loops: std::rc::Rc<std::cell::RefCell<Vec<LoopTarget>>>,
+    /// `break`/`continue` jumps rewritten: (segment, join label).
+    pub jumps: std::rc::Rc<std::cell::RefCell<Vec<(u16, usize)>>>,
+    /// Ordinary loops entered inside the expression being rewritten: an
+    /// unlabeled `break`/`continue` there is theirs.
+    plain_loops: usize,
     /// Per segment containing a `.forward()` exit: each one's gas settings.
     pub forwards:
         std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<u16, Vec<crate::hints::CallGas>>>>,
@@ -426,7 +436,15 @@ pub fn location(span: Span) -> String {
 
 impl Rewriter {
     pub fn new(ok_ty: TokenStream) -> Self {
-        Rewriter { ok_ty, exits: Exits::default(), segment: Default::default(), forwards: Default::default() }
+        Rewriter {
+            ok_ty,
+            exits: Exits::default(),
+            segment: Default::default(),
+            loops: Default::default(),
+            jumps: Default::default(),
+            plain_loops: 0,
+            forwards: Default::default(),
+        }
     }
 
     fn copy(&self) -> Self {
@@ -434,6 +452,9 @@ impl Rewriter {
             ok_ty: self.ok_ty.clone(),
             exits: self.exits.clone(),
             segment: self.segment.clone(),
+            loops: self.loops.clone(),
+            jumps: self.jumps.clone(),
+            plain_loops: 0,
             forwards: self.forwards.clone(),
         }
     }
@@ -552,6 +573,34 @@ impl VisitMut for Rewriter {
                 });
             }
             Expr::Macro(m) => self.rewrite_macro(&mut m.mac),
+            Expr::ForLoop(_) | Expr::While(_) | Expr::Loop(_) => {
+                self.plain_loops += 1;
+                visit_mut::visit_expr_mut(self, e);
+                self.plain_loops -= 1;
+            }
+            Expr::Continue(c) => {
+                if let Some(t) = self.loop_target(c.label.as_ref()) {
+                    self.jumps.borrow_mut().push((self.segment.get(), t.head_label));
+                    *e = Expr::Verbatim(t.continue_code);
+                }
+            }
+            Expr::Break(b) => {
+                if let Some(t) = self.loop_target(b.label.as_ref()) {
+                    let value = match b.expr.as_mut() {
+                        Some(v) => {
+                            self.visit_expr_mut(v);
+                            v.to_token_stream()
+                        }
+                        None => quote!(()),
+                    };
+                    self.jumps.borrow_mut().push((self.segment.get(), t.exit_label));
+                    let code = t.break_code;
+                    *e = Expr::Verbatim(quote!({
+                        let __flow_break_value = #value;
+                        #code
+                    }));
+                }
+            }
             _ => visit_mut::visit_expr_mut(self, e),
         }
     }
@@ -563,7 +612,28 @@ impl VisitMut for Rewriter {
     fn visit_item_mut(&mut self, _: &mut syn::Item) {}
 }
 
+/// A loop the lowering split into segments: `break` and `continue` become
+/// jumps to its exit and head.
+#[derive(Clone)]
+pub struct LoopTarget {
+    pub label: Option<String>,
+    pub head_label: usize,
+    pub exit_label: usize,
+    pub continue_code: TokenStream,
+    /// Jumps to the exit with `__flow_break_value`.
+    pub break_code: TokenStream,
+}
+
 impl Rewriter {
+    fn loop_target(&self, label: Option<&syn::Lifetime>) -> Option<LoopTarget> {
+        let loops = self.loops.borrow();
+        match label {
+            Some(l) => loops.iter().rev().find(|t| t.label.as_deref() == Some(&l.ident.to_string())).cloned(),
+            None if self.plain_loops == 0 => loops.last().cloned(),
+            None => None,
+        }
+    }
+
     fn rw_expr(&self, e: &mut Expr) {
         let mut r = self.copy();
         VisitMut::visit_expr_mut(&mut r, e);

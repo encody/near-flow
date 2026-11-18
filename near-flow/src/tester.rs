@@ -93,6 +93,16 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static RECORDING: RefCell<Vec<Started>> = const { RefCell::new(Vec::new()) };
     static DETACHED: RefCell<Vec<CallInfo>> = const { RefCell::new(Vec::new()) };
+    static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds `line` to the trace line of the step that is running.
+pub(crate) fn note(line: String) {
+    NOTES.with(|n| n.borrow_mut().push(line));
+}
+
+fn take_notes() -> String {
+    NOTES.with(|n| n.borrow_mut().drain(..).map(|l| format!("; {l}")).collect())
 }
 
 /// Whether a `FlowTester` is driving the current call: the runtime then
@@ -185,6 +195,7 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
         }
     };
     let mut line = format!("started at {}, {}", handle.meta.entry, describe_end(handle.meta, &state, exit));
+    line.push_str(&take_notes());
     if matches!(state, RunState::Finished(RunOutcome::Failed(_))) {
         line.push_str(" (step 0: the transaction reverts)");
     }
@@ -533,6 +544,7 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
         }
     };
 
+    line.push_str(&take_notes());
     if let Some(reason) = &failure {
         line.push_str(&format!(" -> panicked: {reason}; locks released"));
     }
@@ -623,6 +635,15 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
     pub fn next_step(&self) -> Option<u16> {
         match &self.inner.borrow().runs[self.id].state {
             RunState::Pending { next, .. } => Some(next.step),
+            RunState::Finished(_) => None,
+        }
+    }
+
+    /// The static gas reserved for the resume step, while pending: the step
+    /// and the most expensive path after it.
+    pub fn resume_gas(&self) -> Option<u64> {
+        match &self.inner.borrow().runs[self.id].state {
+            RunState::Pending { next, .. } => Some(next.reserve),
             RunState::Finished(_) => None,
         }
     }

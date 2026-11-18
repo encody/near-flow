@@ -48,8 +48,8 @@ mod locks;
 mod tester;
 
 pub use call::{
-    Awaitable, Borsh, Call, CallConfig, CallResult, Configurable, DecodeWith, Forwarded, Join, Json,
-    Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
+    join_at_most, Awaitable, Borsh, Call, CallConfig, CallResult, Configurable, DecodeWith, Forwarded, Join,
+    JoinAtMost, Json, Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
 };
 pub use locks::{Locked, Locks};
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
@@ -107,7 +107,8 @@ macro_rules! gas_override {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, Call, CallResult, Join, Locked, Locks, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
+        ext, flows, join, join_at_most, Call, CallResult, Join, JoinAtMost, Locked, Locks, PromiseExt,
+        Reverted, Unreadable, ONE_YOCTO,
     };
 }
 
@@ -130,6 +131,14 @@ mod exports {
     pub extern "C" fn __flow_reject() {
         require_private("__flow_reject");
         crate::__private::reject_now();
+    }
+
+    /// The single, contract-wide `__flow_note` method: logs a trace note a
+    /// step learned after its own code ran, as this receipt's only line.
+    #[no_mangle]
+    pub extern "C" fn __flow_note() {
+        require_private("__flow_note");
+        crate::__private::note_now();
     }
 
     /// The single, contract-wide `__flow_wrap` method: follows a forwarded

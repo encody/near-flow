@@ -421,10 +421,15 @@ pub trait Awaitable {
     /// Reads this awaitable's results, in the same order.
     #[doc(hidden)]
     fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output;
+    /// How many calls it schedules; 0 when that varies ([`JoinAtMost`]),
+    /// which rules it out inside [`Join`] and [`JoinAtMost`].
+    #[doc(hidden)]
+    const CALLS: usize;
 }
 
 impl<R: DecodeWith<F>, F, S> Awaitable for Call<R, F, S> {
     type Output = CallResult<R>;
+    const CALLS: usize = 1;
 
     fn into_pending(self, out: &mut Vec<Pending>) {
         out.push(self.into_pending_one());
@@ -450,9 +455,11 @@ macro_rules! impl_join {
     ($($name:ident)+) => {
         impl<$($name: Awaitable),+> Awaitable for Join<($($name,)+)> {
             type Output = ($($name::Output,)+);
+            const CALLS: usize = 0 $(+ $name::CALLS)+;
 
             #[allow(non_snake_case)]
             fn into_pending(self, out: &mut Vec<Pending>) {
+                $(const { assert!($name::CALLS > 0, "near-flow: `join_at_most` can't be nested in `join!`") };)+
                 let ($($name,)+) = self.0;
                 $($name.into_pending(out);)+
             }
@@ -472,3 +479,58 @@ impl_join!(A B C D E);
 impl_join!(A B C D E G);
 impl_join!(A B C D E G H);
 impl_join!(A B C D E G H I);
+
+/// Up to `N` awaitables of one type run in parallel; built by [`join_at_most`].
+#[must_use = "a join does nothing unless it is `.await`ed"]
+pub struct JoinAtMost<A, const N: usize> {
+    calls: Vec<A>,
+}
+
+/// Awaits the first `N` of `calls` in parallel, resuming with a `Vec` of their
+/// results, in order, after one receipt boundary. Calls past `N` are never
+/// created or sent; check the count first if they matter. `N` caps how many
+/// calls are made, not how many run at once: all of them run together.
+///
+/// `N` times the receipts per call is at most 128, the most a callback can
+/// wait for. Write the call in the `.await` itself, so the gas plan sees `N`.
+///
+/// ```ignore
+/// let reads = join_at_most::<5, _>(
+///     accounts.iter().map(|a| ext_ft::ext_awaitable(ft.clone()).ft_balance_of(a.clone())),
+/// )
+/// .await;
+/// ```
+pub fn join_at_most<const N: usize, A: Awaitable>(calls: impl IntoIterator<Item = A>) -> JoinAtMost<A, N> {
+    const { assert!(N * A::CALLS <= 128, "near-flow: `join_at_most` can wait for at most 128 receipts") };
+    JoinAtMost { calls: calls.into_iter().take(N).collect() }
+}
+
+impl<A, const N: usize> JoinAtMost<A, N> {
+    /// How many calls it sends.
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+}
+
+impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
+    type Output = Vec<A::Output>;
+    const CALLS: usize = 0;
+
+    fn into_pending(self, out: &mut Vec<Pending>) {
+        const { assert!(A::CALLS > 0, "near-flow: `join_at_most` can't be nested in `join_at_most`") };
+        for a in self.calls {
+            a.into_pending(out);
+        }
+    }
+
+    fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output {
+        let results: Vec<RawResult> = results.collect();
+        let count = results.len() / A::CALLS;
+        let mut results = results.into_iter();
+        (0..count).map(|_| A::resume(&mut results)).collect()
+    }
+}

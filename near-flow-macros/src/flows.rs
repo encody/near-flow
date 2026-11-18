@@ -265,24 +265,26 @@ fn expand_flow(
 
     let meta_path = quote!(Self::#meta_const);
     let rw = Rewriter::new(ok_ty.to_token_stream());
-    let lowered = lower(&params, &f.block, &rw, &meta_path, cap)?;
+    let prefix = format!("__FLOW_{upper}_");
+    let lowered = lower(&params, &f.block, &rw, &meta_path, cap, &prefix)?;
     let name_str = name.to_string();
-    let gas = crate::gas::plan(&name_str, &lowered.edges, lockfile.map(|l| l.flows.get(&name_str)));
+    let gas =
+        crate::gas::plan(&name_str, &lowered.edges, &lowered.loops, lockfile.map(|l| l.flows.get(&name_str)));
     let cap_message = format!(
         "this flow's most expensive path needs more than the {} prepaid gas limit; split it into smaller flows",
         crate::gas::tgas(crate::gas::MAX_PREPAID_GAS)
     );
-    if gas.min_budget > crate::gas::MAX_PREPAID_GAS {
+    if gas.min_budget() > crate::gas::MAX_PREPAID_GAS {
         return Err(syn::Error::new(
             f.sig.ident.span(),
-            format!("near-flow: {cap_message} (it needs {})", crate::gas::tgas(gas.min_budget)),
+            format!("near-flow: {cap_message} (it needs {})", crate::gas::tgas(gas.min_budget())),
         ));
     }
-    let step_const = |n: u16| format_ident!("__FLOW_{}_STEP{}", upper, n);
+    let names = crate::gas::Names { prefix: &prefix };
     let budget_const = format_ident!("__FLOW_{}_BUDGET", upper);
-    let cost_consts = gas.cost_consts(&step_const);
-    let step_gas = gas.step_gas(&step_const);
-    let step0 = step_const(0);
+    let cost_consts = gas.cost_consts(&names);
+    let step_gas = gas.step_gas(&names);
+    let budget = gas.budget(&names);
     let max_gas = crate::gas::MAX_PREPAID_GAS;
     let cap_panic = format!("near-flow: flow `{name}`: {cap_message}");
 
@@ -410,13 +412,13 @@ fn expand_flow(
 
         #cfgs
         const #budget_const: u64 = {
-            let budget = Self::#step0;
+            let budget = #budget;
             ::core::assert!(budget <= #max_gas, #cap_panic);
             budget
         };
 
         #cfgs
-        #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, clippy::all)]
+        #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, redundant_semicolons, clippy::all)]
         fn #step_fn(
             &mut self,
             mut __flow_params: ::core::option::Option<(#(#param_tys,)*)>,
@@ -565,7 +567,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_positions() {
         let err = expand_err(quote! { loop { X::at(&t).go().await; } });
-        assert!(err.contains("loops containing `.await`"), "{err}");
+        assert!(err.contains("a loop containing `.await` needs a bound"), "{err}");
         let err = expand_err(quote! { let f = || X::at(&t).go().await; Ok(a) });
         assert!(err.contains("inside a closure"), "{err}");
         let err = expand_err(quote! { if a > 1 && X::at(&t).ok().await { } Ok(a) });
@@ -574,6 +576,58 @@ mod tests {
             quote! { let Some(x) = o else { X::at(&t).go().await; return Err("e".into()); }; Ok(a) },
         );
         assert!(err.contains("not in a supported position"), "{err}");
+    }
+
+    #[test]
+    fn loop_bounds_are_required_and_checked() {
+        let err = expand_err(quote! { for x in v { X::at(&t).go().await; } Ok(a) });
+        assert!(err.contains("a loop containing `.await` needs a bound"), "{err}");
+        let err =
+            expand_err(quote! { #[max_iterations(3, on_overrun = fail)] loop { X::at(&t).go().await; } });
+        assert!(err.contains("`max_iterations` takes one bound"), "{err}");
+        let err = expand_err(quote! { #[max_iterations(0)] loop { X::at(&t).go().await; } Ok(a) });
+        assert!(err.contains("never runs"), "{err}");
+        let err = expand_err(quote! {
+            let x = #[max_iterations(3)] loop { X::at(&t).go().await; };
+            Ok(x)
+        });
+        assert!(err.contains("has no value"), "{err}");
+        let err = expand_err(quote! {
+            #[max_iterations(3)] loop { X::at(&t).go().await; break 1; }
+            Ok(a)
+        });
+        assert!(err.contains("has no value"), "{err}");
+        let err = expand_err(quote! { #[max_iterations(3)] for x in v { f(x); } Ok(a) });
+        assert!(err.contains("only applies to loops containing `.await`"), "{err}");
+        let err = expand_err(quote! { while X::at(&t).ok().await { } Ok(a) });
+        assert!(err.contains("`.await` in a loop condition"), "{err}");
+        let ok = quote! {
+            #[max_iterations(3)]
+            'outer: while a > 0 {
+                X::at(&t).go().await;
+                loop { break 'outer; }
+            }
+            Ok(a)
+        };
+        assert_eq!(expand_err(ok), "");
+    }
+
+    #[test]
+    fn join_at_most_bounds_are_written_and_at_most_128() {
+        let err = expand_err(quote! { let r = join_at_most(calls).await; Ok(a) });
+        assert!(err.contains("write `join_at_most`'s bound"), "{err}");
+        let err = expand_err(quote! { let r = join_at_most::<200, _>(calls).await; Ok(a) });
+        assert!(err.contains("at most 128 receipts"), "{err}");
+        assert_eq!(expand_err(quote! { let r = join_at_most::<MAX, _>(calls).await; Ok(a) }), "");
+        let err = expand_err(quote! { let j = join_at_most::<3, _>(calls); let r = j.await; Ok(a) });
+        assert!(err.contains("await a `join!` or `join_at_most` where it's built"), "{err}");
+        let shadowed = quote! {
+            let j = join_at_most::<3, _>(calls);
+            let j = X::at(&t).go();
+            let r = j.await;
+            Ok(a)
+        };
+        assert_eq!(expand_err(shadowed), "", "a later `let j` shadows the join");
     }
 
     #[test]

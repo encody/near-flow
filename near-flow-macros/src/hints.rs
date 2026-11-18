@@ -44,6 +44,35 @@ pub fn call_gas(call: &Expr) -> CallGas {
     }
 }
 
+/// The bound `N` of an awaited `join_at_most::<N, _>(..)`: `None` for other
+/// operands, an error when `N` isn't written.
+pub fn join_at_most_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
+    let Expr::Call(call) = operand else { return None };
+    let Expr::Path(path) = &*call.func else { return None };
+    let last = path.path.segments.last()?;
+    if last.ident != "join_at_most" {
+        return None;
+    }
+    let bound = match &last.arguments {
+        syn::PathArguments::AngleBracketed(args) => args.args.first().and_then(|a| match a {
+            syn::GenericArgument::Const(e) => Some(e.clone()),
+            syn::GenericArgument::Type(syn::Type::Path(t)) => Some(Expr::Path(syn::ExprPath {
+                attrs: Vec::new(),
+                qself: t.qself.clone(),
+                path: t.path.clone(),
+            })),
+            _ => None,
+        }),
+        _ => None,
+    };
+    Some(bound.ok_or_else(|| {
+        syn::Error::new_spanned(
+            &call.func,
+            "near-flow: write `join_at_most`'s bound in the call: `join_at_most::<N, _>(..)`",
+        )
+    }))
+}
+
 /// The calls an awaited operand schedules: the arguments of `join!(..)`, or
 /// the operand itself.
 pub fn awaited_calls(operand: &Expr) -> Vec<Expr> {
