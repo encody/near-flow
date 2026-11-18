@@ -1,0 +1,187 @@
+# ADR 0002: Gas estimates never silently underestimate
+
+- **Status:** Proposed
+- **Date:** 2026-11-17
+- **Amends:** [ADR 0001](0001-near-flow.md), sections Gas and Debug tracing (Notes)
+
+## Context
+
+near-flow attaches gas to every receipt a flow creates and checks the whole budget before step 0 runs (ADR 0001, Gas). The two ways to get this wrong are not equally bad:
+
+- **Overestimating** costs the caller prepaid gas that is refunded at the end. The user can lower any figure with `gas_override`. It only becomes a problem near the protocol's 1 PGas prepaid gas limit, where callers, contracts in particular, run out of room to call the flow.
+- **Underestimating** is a hidden bug. A resume step that runs out of gas reverts after earlier calls have committed, so its compensation never runs. Nothing in the build shows it; it surfaces in production on inputs the tests didn't use.
+
+So near-flow must attach the least gas that still **guarantees** no receipt it creates runs out, with protocol changes (gas limits, operation costs) as the only exception.
+
+For arbitrary Rust this can't be guaranteed outright: cost depends on data and on code the macro can't see. The invariant this ADR adopts is therefore: **no underestimate is hidden.** Every cost a flow incurs is bounded by construction, measured in a way that can't miss a path, or a compile error until the user writes a bound.
+
+### Where underestimates hide today
+
+Wasm gas is deterministic for a given input and state. An underestimate can only come from paths the tests didn't take, data larger than the tests used, or callee contracts.
+
+| Gap | Today |
+| --- | --- |
+| A costlier path inside one receipt (an `if`/`match` arm, a `?` exit, a join of segments) that the tests never took | The profiler records each receipt's `gas_burnt`, worst observed. The untaken path is unmeasured and nothing warns. |
+| A `continue` that skips an iteration's `.await` | The next iteration runs in the same receipt, up to `N` times. Profiling measures only the skips the tests made. |
+| A step, finalizer or call site never reached, or changed since profiling | A compile warning, and the `near_flow::config` default (10 Tgas per resume, 8 Tgas per finalizer). |
+| Reloading `self` | near-sdk deserializes the whole `STATE` value in every receipt, so its cost grows with the contract's state. |
+| Continuations and call arguments | Stored, loaded and charged per byte; receipt fees assume arguments under about 50 KB. |
+| Results | Decoding a result at its length cap is not in the budget, though ADR 0001 says it is. |
+| Code size | Contract loading is charged per byte of Wasm, and the profiled build may be smaller than the deployed one. |
+| A call's `.gas(..)` above its reserved gas; a gas setting the macro can't see; unused-gas weights other than 1 beside builder calls | Not counted, per the README. |
+| Margin | A flat 20%, which is almost nothing on a small step. |
+
+## Decision
+
+Six changes, A to F. Each closes gaps above or keeps overestimates in check.
+
+### A. Measure regions, compose the worst path statically
+
+The profiler stops treating a receipt as one number. In profile builds, the macro instruments every **region** of step code it can see, with `env::used_gas()` before and after:
+
+- each segment (the code between two `.await`s, or between an `.await` and a join);
+- each arm of an `if`, `match`, or `let ... else`;
+- each early exit: `?` and `return`;
+- each bounded loop's head, and the path of an iteration that reaches `continue` without an `.await`.
+
+Regions nest. The lockfile records, per region, the worst cost observed for the region's own code, excluding its child regions.
+
+**What `used_gas()` counts** (nearcore 2.14.1, `GasCounter::used_gas`, confirmed on the sandbox). It is everything charged so far against the receipt's own attached gas: contract loading, Wasm and host-call costs, and for each promise the receipt creates, the static gas attached to it, its receipt's send *and* execution fees (about 0.89 Tgas per function call, plus 2.24 Mgas per argument byte, prepaid here for the child), and data-dependency and return-value fees. It doesn't count:
+
+- **weight shares**, which the runtime distributes after the method returns: a receipt that attaches any call by weight always ends using all its gas, so any ratio is read before that;
+- **the receipt's own execution fees**, which its creator prepaid. Its `gas_burnt` includes them, so `gas_burnt` is not what its reservation pays for.
+
+near-flow subtracts from a region only the static gas it attached itself, never a planned weight share, which `used_gas()` never contained. Gas attached by near-sdk builder calls inside step code stays in the region's figure, which overestimates (the planner also reserves that call's gas separately) but never underestimates.
+
+A receipt's **overhead**, its cost outside the regions, is built from parts:
+
+- contract loading, per byte of Wasm, from the protocol's cost config; it is charged before the first region reads `used_gas()`;
+- near-flow's own work in the receipt (`#[near]`'s wrapper, loading and storing the continuation, scheduling each call, writing `STATE`, returning a value) is a set of regions like the user's, and the ones that depend on size are charged by size against C's caps.
+
+The receipt's own function-call and per-byte execution fees are not overhead: they are in its creator's region at the call site.
+
+The planner already composes segments across `.await`s. It now composes inside receipts too: a sequence adds up, a branch takes its costliest arm, an exit counts the code before it plus the exit, and a skip path counts once per remaining iteration. A receipt's bound is its overhead plus its worst composed path.
+
+**Self-check.** For every receipt the tests ran, the profiler composes the bound for the path that receipt took and compares it with what the receipt used from its own gas: the sum of its outcome's gas profile, plus the static gas and execution fees of each receipt it created. Both come from the execution outcome and the cost config. `gas_burnt` is the wrong figure: it includes the receipt's own execution fees and leaves out what it attached. A bound below an observation means the model is missing a cost; profiling fails and names the receipt.
+
+So the tests no longer have to take the worst path, only to **reach every region once**. Three arms each reached once by a different test bound the step as well as a test that took the costliest one.
+
+What stays empirical is straight-line code and what it calls: helper functions, near-sdk, and branches inside them. Each `used_gas()` call costs about 0.27 Ggas, so profile builds are slightly costlier than production, which only raises estimates.
+
+Each region's lockfile entry is keyed by a hash of its code, like steps today (lockfile format version 3).
+
+### B. Every gap is a compile error
+
+These become errors in a wasm build that reads a lockfile (they were warnings, or not reported):
+
+- a step, finalizer, call site or region with no measurement, or whose code changed since profiling;
+- a call's `.gas(..)` above what near-flow reserves for it;
+- a `gas_hint`/`gas_override` the macro can't see (not written in the awaited, forwarded or detached expression).
+
+Each error names the region and gives two fixes: a test that reaches it, or a `gas_hint!`/`gas_override!` inside it, which then stands in for the measurement. Regions that diverge (`panic!`, `unreachable!`, `env::panic_str`) need neither: their receipt reverts.
+
+An override is the user's to set, including below the measurement. One below the lockfile's bound for the same site gives a compile warning naming both figures, so the underestimate is stated rather than hidden.
+
+The `near_flow::config` defaults remain only for `#[flows(gas = "manual")]`, where every call already needs a hint or override.
+
+### C. Size-dependent costs are bounded by caps
+
+Every cost that grows with a byte count gets a cap that makes it bounded, and the budget charges the cap:
+
+| Size | Cap | When exceeded |
+| --- | --- | --- |
+| Result | `max_result_len` (exists; 16 KiB default) | `Unreadable::TooLong` (exists) |
+| Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails at that `.await` (below) |
+| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default, overridable per call | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`: nothing happened at any callee, so the flow's compensation runs as for a reverted call |
+| Contract state (`STATE`) | none: see below | — |
+
+**Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. Failing at the `.await` commits what the step did before it, so the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. Otherwise the flow fails at the `.await`, after the step's work has committed; the compile-time check gives a warning naming the unbounded locals, so the risk is visible where the flow is written. [ADR 0003](0003-bounded-carried-locals.md) proposes making that warning an error, with size-bounded types as the fix.
+
+The cost of a size is its per-byte host costs, from the protocol's cost config, plus decoding and encoding. Decoding has no protocol price, so it is a region (A) with two recorded parts, chosen so that the line they give lies above every observation:
+
+- a **fixed** part `F`: the largest cost observed at small sizes;
+- a **per-byte** part `P`: the largest `(cost − F) / size` over all observations, and never below near-flow's calibrated ceiling for the codec (Borsh, JSON), measured in near-flow's own CI on shapes that are costly per byte, such as arrays of one-digit numbers.
+
+Every observation then lies under `F + P·size` by construction. Anchoring each observation to `F`, rather than taking slopes between pairs, keeps two observations of nearly equal size from inflating `P`: decoding cost depends on content (number widths, escapes, nesting) as well as size, so 100 and 101 bytes can differ by far more than one byte's worth. The calibrated ceiling covers content costlier than any test used.
+
+A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byte result is 0.05 Tgas per byte, about 800 Tgas at the 16 KiB cap. Decoders like Borsh and JSON are linear in their input, so the line is an upper bound at any size up to the cap.
+
+The budget and the compile-time 1 PGas check use the caps. Each resume's reservation uses the actual sizes, known when it is scheduled, so the gas a receipt actually holds stays close to what it needs.
+
+**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. The reservation for reloading `self` uses the length at scheduling time plus a headroom, `#[flows(state_headroom = ..)]`, 25% by default; the entry's budget does the same. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
+
+**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow profile --check <wasm>` fails when a release build is larger, since contract loading is charged per byte.
+
+### D. Overestimates are checked against the protocol limit
+
+- A flow whose budget exceeds 1 PGas still doesn't compile. With C, the budget is computed at the caps, and the size of `STATE` is added at run time: an entry whose runtime budget exceeds 1 PGas fails with a message naming the state size.
+- A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flows(warn_budget_above = ..)]`.
+
+### E. Production reports steps close to their reservation
+
+After each resume step and finalizer, near-flow compares `env::used_gas()` with that receipt's reservation. Above 90% (configurable), it reports one line:
+
+```text
+near-flow: withdraw 7f3a…: step 2 used 93% of its reserved 4.1 Tgas
+```
+
+The prefix is the debug trace's (`near-flow: <flow> <trace id>:`), so both are found by one search; without the `trace` feature, the flow id stands in for the trace id.
+
+**When the line is written.** A resume step's usage is known only after its code has run, and a line logged there could be the one that crosses the protocol's log limits, turning the warning into the failure it exists to prevent. So it is a note (ADR 0001, Debug tracing, Notes), in production builds too: the line goes in the next resume's first line, or in a detached `__flow_note` receipt when the flow ends in that step.
+
+Both carry the note in their arguments, which are serialized when those receipts are built, so the step can't measure after scheduling them. It reads `used_gas()` just before building them and adds bounds, all known at that point, for everything the receipt is still charged:
+
+- each receipt's and action's send and execution fees, per argument byte and per data dependency, from the protocol's cost config, with argument sizes at C's caps;
+- the host calls that build them: memory reads per argument byte and decoding each account id;
+- the work after scheduling: near-sdk's `STATE` write at the state's size plus C's headroom, returning a value, and the step's remaining Wasm, as A's regions measure it.
+
+The figure then overestimates the step's usage rather than missing what scheduling and the receipt's tail cost. It is computed in the receipt, so weight shares, distributed afterwards, are not in it.
+
+This amends ADR 0001's Notes rule in two ways. E's notes don't depend on the `trace` feature, so a plain build creates the `__flow_note` receipt when a flow's last step is near its reservation. And the note receipt's gas is reserved on every path that ends any flow, not only flows with bounded loops.
+
+A finalizer compares and logs directly, since all its code is near-flow's. Step 0 isn't checked: its gas is the caller's prepaid gas, which the budget check covers up front.
+
+This is the only check that sees mainnet's data. It costs one host call per receipt and one log line only when triggered, and it catches growth (state, callee changes, inputs larger than tested) before it becomes an out-of-gas failure.
+
+### F. The margin has a floor
+
+A bound is the measured worst plus the larger of `--margin` (20% default) and a fixed amount, `--margin-floor` (1 Tgas default). A 2 Tgas step gets 1 Tgas of slack, not 0.4.
+
+## Outside the guarantee
+
+These remain empirical: tests plus hints, with E as the safety net. The README lists them.
+
+- **Callee contracts.** A callee's gas is profiled against the sandbox build of it, and the mainnet callee may differ or be upgraded. A callee that runs out of gas comes back as `Reverted`, which the flow already handles, so this failure is visible.
+- **Data-dependent work in user code** that is not a near-flow size: reading a stored value of variable size, iterating stored data, a loop without `.await` over a carried collection. Bounds for such loops are left for later (Rollout).
+- **Branches inside functions the step calls.** The macro instruments only step code.
+- **Protocol changes** to gas limits or operation costs. Profiling again after a protocol upgrade restores the bounds.
+
+## Consequences
+
+- Tests must reach every region, including error exits. This is more work than today and is the point: an unreached region is an unmeasured cost. A hint is the explicit alternative.
+- Budgets rise: caps, headroom and the floor all add gas. D keeps that visible.
+- Profile builds are instrumented and differ from release builds more than today; only in the direction of higher estimates.
+- The lockfile grows from one entry per receipt to one per region. It is still generated, never edited.
+
+## Alternatives considered
+
+- **Static worst-case analysis of the Wasm.** It would bound instruction counts without tests, but loops and host calls whose cost depends on data (storage, decoding) have no static bound without the same caps and hints, and it would have to be redone for each compiler output. A–C get the same guarantee for the code near-flow controls, with far less machinery.
+- **Branch coverage instead of regions.** Requiring coverage of every branch still leaves the worst path untested; regions turn coverage into a bound.
+- **Fitting a line to sizes.** A least-squares line passes below some observations. A fixed part and a per-byte part, each the worst observed, give a line above all of them.
+- **The largest marginal cost between pairs of observations.** Two observations of nearly equal size whose costs differ by content give a slope of their whole difference per byte, which reproduces the blow-up at the cap.
+- **The largest observed cost per byte.** Never below an observation, but small inputs give huge ratios: one 10-byte decode can make the bound at the cap hundreds of Tgas.
+- **Attaching the protocol maximum.** It guarantees nothing about a single receipt's share and makes flows uncallable from other contracts.
+
+## Open questions
+
+- [x] Should a loop without `.await` in step code need a bound when it iterates a carried or stored collection? Not in this ADR; it stays outside the guarantee and is on the roadmap.
+- [x] Should carried locals of unbounded size be an error instead of a warning? Moved to [ADR 0003](0003-bounded-carried-locals.md).
+- [x] Is 25% the right default headroom for `STATE`? Yes.
+- [x] What exactly does `env::used_gas()` count? Answered in A from nearcore 2.14.1 and sandbox measurements; it fixed overhead, the self-check and E.
+
+## Rollout
+
+1. B, D, E and F: small, and close the default-gas gap at once.
+2. A: regions, lockfile format 3, and the planner composing inside receipts.
+3. C: the caps, per-byte costs, `STATE` headroom and the Wasm size check.
+4. Later: bounds for loops without `.await` over carried or stored collections.
