@@ -41,7 +41,7 @@ The profiler stops treating a receipt as one number. In profile builds, the macr
 
 - each segment (the code between two `.await`s, or between an `.await` and a join);
 - each arm of an `if`, `match`, or `let ... else`;
-- each early exit: `?`, `return`, and a failing loop overrun;
+- each early exit: `?` and `return`;
 - each bounded loop's head, and the path of an iteration that reaches `continue` without an `.await`.
 
 Regions nest. The lockfile records, per region, the worst cost observed for the region's own code, excluding its child regions.
@@ -85,7 +85,7 @@ Every cost that grows with a byte count gets a cap that makes it bounded, and th
 | --- | --- | --- |
 | Result | `max_result_len` (exists; 16 KiB default) | `Unreadable::TooLong` (exists) |
 | Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails at that `.await` (below) |
-| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default, overridable per call | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`, as a `join_all` overrun does (ADR 0001, Loops) |
+| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default, overridable per call | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`: nothing happened at any callee, so the flow's compensation runs as for a reverted call |
 | Contract state (`STATE`) | none: see below | — |
 
 **Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. Failing at the `.await` commits what the step did before it, so the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. Otherwise the flow fails at the `.await`, after the step's work has committed; the compile-time check gives a warning naming the unbounded locals, so the risk is visible where the flow is written.
