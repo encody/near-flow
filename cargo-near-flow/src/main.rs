@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
-use near_flow_profile::{Lockfile, Observation, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV};
+use near_flow_profile::{Lockfile, Margin, Observation, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV};
 use serde::Deserialize;
 
 #[derive(Parser)]
@@ -39,6 +39,9 @@ struct Args {
     /// Percentage added to the worst observation.
     #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_MARGIN_PERCENT)]
     margin: u64,
+    /// The least margin added to any bound, in Tgas.
+    #[arg(long, value_name = "TGAS", default_value_t = 1.0)]
+    margin_floor: f64,
     /// Arguments for `cargo test`, after `--`.
     #[arg(last = true, value_name = "CARGO_TEST_ARGS")]
     test_args: Vec<String>,
@@ -133,7 +136,8 @@ fn run(args: Args) -> Result<(), String> {
         }
         let created = existing.is_none();
         let mut lock = existing.unwrap_or_else(Lockfile::new);
-        lock.apply(&observations, args.margin);
+        let floor = (args.margin_floor * 1e12).round() as u64;
+        lock.apply(&observations, Margin { percent: args.margin, floor });
         std::fs::write(&path, lock.render()).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("wrote {}", path.display());
         if created {

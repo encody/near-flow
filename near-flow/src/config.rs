@@ -35,10 +35,31 @@ pub const WRAP_GAS: Gas = Gas::from_tgas(3);
 /// Gas for the `__flow_reject` receipt, which only panics.
 pub const REJECT_GAS: Gas = Gas::from_tgas(3);
 
-/// Gas for the `__flow_note` receipt, which logs one trace line. Reserved in
-/// every build's budget for flows with bounded loops, so that tracing never
-/// changes whether a flow fits.
+/// Gas for the `__flow_note` receipt, which logs one line a step learned
+/// after its code ran. Reserved on every path that ends a flow, in every
+/// build, so that tracing never changes whether a flow fits.
 pub const NOTE_GAS: Gas = Gas::from_tgas(3);
+
+/// Protocol fees (protocol version 88's runtime config, rounded up) that a
+/// receipt is still charged after near-flow measures it, for reports of
+/// receipts close to their reservation.
+pub(crate) mod fees {
+    /// Creating a receipt and its function call: send and execution, with the
+    /// host calls that build it.
+    pub const RECEIPT: u64 = 1_300_000_000_000;
+    /// Per argument byte: send and execution fees, and reading it from memory.
+    pub const ARG_BYTE: u64 = 60_000_000;
+    /// A data dependency (`.then` / `.and`): send and execution.
+    pub const DATA_RECEIPT: u64 = 73_000_000_000;
+    /// Per byte of a returned value, for each receipt waiting on it.
+    pub const DATA_BYTE: u64 = 65_000_000;
+    /// `value_return` / `promise_return` itself.
+    pub const RETURN: u64 = 60_000_000_000;
+    /// near-sdk's `STATE` write: base, key bytes, and per value byte both the
+    /// written and the evicted value.
+    pub const STATE_WRITE: u64 = 65_000_000_000;
+    pub const STATE_BYTE: u64 = 64_000_000;
+}
 
 /// The execution fee a receipt's creator prepays for each function-call
 /// receipt it creates, on top of the static gas it attaches: receipt creation

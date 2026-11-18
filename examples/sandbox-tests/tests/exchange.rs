@@ -297,6 +297,29 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    let res = record(
+        probe.call("reported_reads").args_json(json!({ "token": ft.id() })).max_gas().transact().await?,
+    );
+    assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+    let lines = logs(&res);
+    for what in ["step 1 used", "step 2 used", "finalizer of step 1 used", "finalizer of step 2 used"] {
+        assert!(
+            lines.iter().any(|l| l.contains(what) && l.contains("% of its reserved")),
+            "{what}: {lines:#?}"
+        );
+    }
+    let prefix = |l: &String| l.split(": ").next().map(str::to_owned);
+    assert!(lines.windows(2).all(|w| prefix(&w[0]) == prefix(&w[1])), "one prefix for the flow: {lines:#?}");
+    Ok(())
+}
+
 fn logs(res: &ExecutionFinalResult) -> Vec<String> {
     res.logs().into_iter().map(str::to_owned).filter(|l| l.starts_with("near-flow: ")).collect()
 }

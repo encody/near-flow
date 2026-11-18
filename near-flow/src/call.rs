@@ -406,6 +406,26 @@ impl Pending {
         self.source.build_with_gas(gas)
     }
 
+    /// Built in a flow step with the gas its flow reserved for it, `planned`.
+    /// A gas setting above that is one `#[flows]` didn't see; attaching it
+    /// would take gas the rest of the flow is counting on.
+    pub(crate) fn build_planned(self, planned: Gas) -> Promise {
+        if let Source::Lazy { config, .. } = &self.source {
+            let asked = [self.exact, self.hint, Some(config.static_gas)].into_iter().flatten().max();
+            if let Some(asked) = asked.filter(|&g| g > planned) {
+                near_sdk::env::panic_str(&format!(
+                    "near-flow: call to {} asks for {} gas but its flow reserved {}: write `.gas(..)`, \
+                     `.gas_hint(..)` or `.gas_override(..)` in the awaited, forwarded or detached expression \
+                     itself, so that `#[flows]` counts it",
+                    self.label(),
+                    asked.as_gas(),
+                    planned.as_gas()
+                ));
+            }
+        }
+        self.build_with_min_gas(planned)
+    }
+
     pub(crate) fn prebuilt(&self) -> bool {
         matches!(self.source, Source::Built(_))
     }

@@ -12,6 +12,8 @@ use syn::{Expr, Stmt, Token};
 pub struct CallGas {
     pub hint: Option<Expr>,
     pub exact: Option<Expr>,
+    /// `.gas(..)`: near-sdk's static gas, which the reservation must cover.
+    pub fixed: Option<Expr>,
 }
 
 impl CallGas {
@@ -29,6 +31,7 @@ pub fn call_gas(call: &Expr) -> CallGas {
                 let slot = match m.method.to_string().as_str() {
                     "gas_hint" => Some(&mut out.hint),
                     "gas_override" => Some(&mut out.exact),
+                    "gas" => Some(&mut out.fixed),
                     _ => None,
                 };
                 if let (Some(slot), Some(arg)) = (slot, m.args.first()) {

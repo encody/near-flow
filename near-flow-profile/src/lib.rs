@@ -20,6 +20,31 @@ pub const VERSION: u32 = 2;
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
 
+/// The least margin added to any bound, in gas: 1 Tgas.
+pub const DEFAULT_MARGIN_FLOOR: u64 = 1_000_000_000_000;
+
+/// What a bound adds to the worst observation: `percent` of it, but at least
+/// `floor` gas, so small receipts get real slack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Margin {
+    pub percent: u64,
+    pub floor: u64,
+}
+
+impl Default for Margin {
+    fn default() -> Self {
+        Margin { percent: DEFAULT_MARGIN_PERCENT, floor: DEFAULT_MARGIN_FLOOR }
+    }
+}
+
+impl Margin {
+    pub fn bound(&self, gas: u64) -> u64 {
+        let scaled = (u128::from(gas) * u128::from(self.percent)).div_ceil(100);
+        let extra = u64::try_from(scaled).unwrap_or(u64::MAX).max(self.floor);
+        gas.saturating_add(extra)
+    }
+}
+
 /// Environment variable naming the file that [`record`] appends
 /// observations to. `cargo near-flow profile` sets it; when it is unset,
 /// [`record`] does nothing.
@@ -131,10 +156,10 @@ impl Lockfile {
     }
 
     /// Replaces the bounds of every measured item with the worst
-    /// observation plus `margin_percent`. Items not observed keep their
+    /// observation plus `margin`. Items not observed keep their
     /// bounds, unless their step's layout changed: then the step's old bounds
     /// are dropped.
-    pub fn apply(&mut self, observations: &[Observation], margin_percent: u64) {
+    pub fn apply(&mut self, observations: &[Observation], margin: Margin) {
         for o in observations {
             let Some(layout) = &o.layout else { continue };
             let step =
@@ -144,7 +169,7 @@ impl Lockfile {
             }
         }
         for (key, worst) in worst(observations) {
-            let bound = with_margin(worst.gas, margin_percent);
+            let bound = margin.bound(worst.gas);
             let step = self
                 .flows
                 .entry(key.flow.clone())
@@ -217,11 +242,6 @@ fn set_index(v: &mut Vec<u64>, index: usize, value: u64) {
         v.resize(index + 1, 0);
     }
     v[index] = value;
-}
-
-fn with_margin(gas: u64, margin_percent: u64) -> u64 {
-    let scaled = u128::from(gas) * u128::from(100 + margin_percent);
-    u64::try_from(scaled.div_ceil(100)).unwrap_or(u64::MAX)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -583,7 +603,7 @@ mod tests {
                 call,
                 receipt.clone(),
             ],
-            20,
+            Margin { percent: 20, floor: 0 },
         );
         assert_eq!(lock.step("f", 0).unwrap().receipt, Some(240));
         let step = lock.step("f", 1).unwrap();
@@ -595,16 +615,23 @@ mod tests {
 
         // A new layout drops the step's old bounds.
         receipt.layout = Some("02".into());
-        lock.apply(&[receipt], 0);
+        lock.apply(&[receipt], Margin { percent: 0, floor: 0 });
         let step = lock.step("f", 1).unwrap();
         assert!(step.calls.is_empty());
         assert_eq!((step.layout.as_deref(), step.receipt), (Some("02"), Some(7)));
     }
 
     #[test]
+    fn the_margin_has_a_floor() {
+        let m = Margin { percent: 20, floor: 1_000 };
+        assert_eq!(m.bound(2_000), 3_000, "20% of 2000 is below the floor");
+        assert_eq!(m.bound(10_000), 12_000);
+    }
+
+    #[test]
     fn violations_report_overruns_and_missing_bounds() {
         let mut lock = Lockfile::new();
-        lock.apply(&[obs("f", 1, Measured::Receipt, 100)], 0);
+        lock.apply(&[obs("f", 1, Measured::Receipt, 100)], Margin { percent: 0, floor: 0 });
         let v = lock.violations(&[obs("f", 1, Measured::Receipt, 101), obs("f", 1, Measured::Finalize, 1)]);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("over its bound of 100"), "{}", v[0]);

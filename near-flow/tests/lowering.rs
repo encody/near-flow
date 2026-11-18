@@ -624,7 +624,7 @@ fn reverted_transaction_starts_no_flows() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 56.0 Tgas of prepaid gas (56000000000000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 61.0 Tgas of prepaid gas (61000000000000 gas), got 20.0 Tgas")]
 fn underfunded_flow_fails_before_step_zero() {
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
@@ -645,10 +645,10 @@ fn gas_settings_reserve_gas_for_calls() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 108.0 Tgas of prepaid gas (108000000000000 gas), got 100.0 Tgas")]
+#[should_panic(expected = "needs at least 113.0 Tgas of prepaid gas (113000000000000 gas), got 100.0 Tgas")]
 fn gas_settings_count_in_the_budget() {
     // Step hint 40 + detached 7 + calls 30 and 4 + resume 10 + finalizer 8 +
-    // reject 3, and 1 Tgas for each of the 6 receipts created.
+    // reject 3, `__flow_note` 3, and 1 Tgas for each of the 8 receipts created.
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
         .predecessor_account_id("user.near".parse().unwrap())

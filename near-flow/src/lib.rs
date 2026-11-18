@@ -86,7 +86,9 @@ macro_rules! join {
 /// The least gas the current step's own receipt needs, for work profiling
 /// can't see the worst case of (a loop over stored data, say). A floor: the
 /// reserved gas is the larger of the profiled bound and the step's hints,
-/// summed. The value must be a constant.
+/// summed. The value must be a constant, and the statement must be written
+/// directly in a flow's code (not in a nested block or a helper function),
+/// where `#[flows]` counts it.
 ///
 /// ```ignore
 /// near_flow::gas_hint!(Gas::from_tgas(MAX_ITEMS * 2));
@@ -94,17 +96,33 @@ macro_rules! join {
 #[macro_export]
 macro_rules! gas_hint {
     ($gas:expr $(,)?) => {
-        const _: $crate::__private::near_sdk::Gas = $gas;
+        ::core::compile_error!(
+            "near-flow: this `gas_hint!` isn't counted: write it as a statement directly in a flow's code, \
+             outside nested blocks, where `#[flows]` sees it"
+        );
     };
 }
 
 /// Reserves exactly this much gas for the current step's own receipt,
 /// ignoring `flow-gas.lock` and any [`gas_hint!`]: for when the profiled bound
 /// is wrong, or with `#[flows(gas = "manual")]`. Several overrides in one
-/// step add up. The value must be a constant.
+/// step add up. The value must be a constant, written where [`gas_hint!`]
+/// must be.
 #[macro_export]
 macro_rules! gas_override {
     ($gas:expr $(,)?) => {
+        ::core::compile_error!(
+            "near-flow: this `gas_override!` isn't counted: write it as a statement directly in a flow's code, \
+             outside nested blocks, where `#[flows]` sees it"
+        );
+    };
+}
+
+/// A `gas_hint!` or `gas_override!` that `#[flows]` counted.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __counted_gas {
+    ($gas:expr) => {
         const _: $crate::__private::near_sdk::Gas = $gas;
     };
 }

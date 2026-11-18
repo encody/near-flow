@@ -353,11 +353,17 @@ impl<'a> Lowerer<'a> {
 
     fn plain_stmt(&mut self, stmt: Stmt, scope: &mut Scope) -> TokenStream {
         let cur = self.current as usize;
-        match crate::hints::statement_gas(&stmt) {
-            Some(Ok(StepSetting::Hint(e))) => self.step_hints[cur].push(e),
-            Some(Ok(StepSetting::Exact(e))) => self.step_overrides[cur].push(e),
-            Some(Err(e)) => self.errors.push(e),
-            None => {}
+        let counted = match crate::hints::statement_gas(&stmt) {
+            Some(Ok(StepSetting::Hint(e))) => Some(e.clone()).inspect(|_| self.step_hints[cur].push(e)),
+            Some(Ok(StepSetting::Exact(e))) => Some(e.clone()).inspect(|_| self.step_overrides[cur].push(e)),
+            Some(Err(e)) => {
+                self.errors.push(e);
+                None
+            }
+            None => None,
+        };
+        if let Some(e) = counted {
+            return quote_spanned!(e.span()=> ::near_flow::__counted_gas!(#e););
         }
         let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
         self.detaches[cur].extend(detached);

@@ -263,6 +263,9 @@ pub struct FlowMeta {
     pub steps: &'static [&'static str],
     /// Exit points: (kind, `file:line`), indexed by `FlowOutcome`'s `exit`.
     pub exits: &'static [(&'static str, &'static str)],
+    /// A receipt using more than this percentage of its reservation is
+    /// reported (`#[flows(report_gas_above = ..)]`).
+    pub report_gas_above: u8,
 }
 
 impl FlowMeta {
@@ -625,7 +628,10 @@ fn build_forward(p: Pending) -> Promise {
             log_schedule(s, None, &[], Some(&p));
         }
     }
-    p.build_with_min_gas(forward_min_gas(step.as_ref()))
+    match &step {
+        Some(_) => p.build_planned(forward_min_gas(step.as_ref())),
+        None => p.build_with_min_gas(near_sdk::Gas::from_gas(0)),
+    }
 }
 
 /// Logs what the step that ended last created when it neither awaits nor
@@ -730,6 +736,9 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         log_step_tag(meta, "resume", cont.step);
     }
     if !TRACE {
+        if !cont.notes.is_empty() {
+            log_trace(format!("{}{}", flow_prefix(meta, "", cont.flow), cont.notes.join("; ")));
+        }
         return;
     }
     let at = meta.steps.get(cont.step as usize).copied().unwrap_or("");
@@ -763,11 +772,7 @@ thread_local! {
 }
 
 fn take_notes() -> Vec<String> {
-    if TRACE {
-        NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
-    } else {
-        Vec::new()
-    }
+    NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
 }
 
 /// Trace lines are written before user code, so they can never be the log
@@ -781,18 +786,68 @@ fn note(line: String) {
         crate::tester::note(line);
         return;
     }
+    NOTES.with(|n| n.borrow_mut().push(line));
+}
+
+/// A note in tracing builds only.
+fn trace_note(line: String) {
+    if TRACE || cfg!(all(feature = "tester", not(target_arch = "wasm32"))) {
+        note(line);
+    }
+}
+
+/// The prefix of a line about a flow: its trace id, or without the `trace`
+/// feature its flow id.
+fn flow_prefix(meta: &FlowMeta, trace: &str, flow: u64) -> String {
     if TRACE {
-        NOTES.with(|n| n.borrow_mut().push(line));
+        prefix(meta, trace)
+    } else {
+        format!("near-flow: {} {flow}: ", meta.name)
     }
 }
 
 /// Schedules `__flow_note` for notes still pending as the flow ends.
-fn send_notes(meta: &FlowMeta) {
+fn send_notes(meta: &FlowMeta, flow: u64) {
     let notes = take_notes();
     if !notes.is_empty() {
-        let line = format!("{}{}", prefix(meta, &current_trace()), notes.join("; "));
+        // The step has ended, so its trace id is the ended step's.
+        let trace = ended_step().map(|s| s.trace).unwrap_or_default();
+        let line = format!("{}{}", flow_prefix(meta, &trace, flow), notes.join("; "));
         own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
     }
+}
+
+/// The longest report line [`report_usage`] notes, for the bound on its cost.
+const MAX_REPORT_NOTE: u64 = 96;
+
+/// Notes this receipt when it used more than `report_gas_above` percent of
+/// its `reserve`: what it has used so far plus `still_charged`, a bound on
+/// what it is charged after this point. Not in tests, which have no real gas.
+fn report_usage(meta: &FlowMeta, step: u16, reserve: u64, still_charged: u64) {
+    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+    if crate::tester::active() {
+        return;
+    }
+    if reserve == 0 {
+        return;
+    }
+    let state = env::storage_read(b"STATE").map_or(0, |v| v.len() as u64);
+    // The state may grow in this step: ADR 0002's 25% headroom.
+    let state_write = config::fees::STATE_WRITE + config::fees::STATE_BYTE * 2 * (state + state / 4);
+    let used = env::used_gas().as_gas().saturating_add(still_charged).saturating_add(state_write);
+    let percent = u128::from(used) * 100 / u128::from(reserve);
+    if percent > u128::from(meta.report_gas_above) {
+        note(format!(
+            "step {step} used {percent}% of its reserved {}",
+            tgas(near_sdk::Gas::from_gas(reserve))
+        ));
+    }
+}
+
+/// What creating one function-call receipt with `args` bytes of arguments,
+/// and `deps` data dependencies, still costs the receipt creating it.
+fn receipt_fees(args: u64, deps: u64) -> u64 {
+    config::fees::RECEIPT + config::fees::ARG_BYTE * args + config::fees::DATA_RECEIPT * deps
 }
 
 /// Body of the contract-wide `__flow_note`: logs its argument, the receipt's
@@ -805,7 +860,7 @@ pub fn note_now() {
 /// A loop or `join_at_most` (`what`, with its location) reached its bound
 /// `n`: the trace says so, since anything past it is dropped silently.
 pub fn trace_bound(_meta: &FlowMeta, what: &str, n: u64) {
-    note(format!("{what} reached its bound ({n})"));
+    trace_note(format!("{what} reached its bound ({n})"));
 }
 
 pub fn trace_join_bound<A: Awaitable, const N: usize>(
@@ -839,7 +894,13 @@ fn own_call(method: &str, args: Vec<u8>, gas: near_sdk::Gas, weight: u64) -> Pro
 
 /// `calls` (joined), then resume with `next`, then a finalizer for it.
 /// Returns the finalizer, which the caller returns with `promise_return`.
-fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outermost: bool) -> Promise {
+fn schedule_step(
+    meta: &FlowMeta,
+    calls: Vec<Pending>,
+    mut next: Continuation,
+    reporting: Option<Reporting>,
+) -> Promise {
+    let outermost = reporting.is_none();
     if PROFILE {
         if let Some(s) = ended_step() {
             log_schedule(&s, Some(next.step), &calls, None);
@@ -849,11 +910,27 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
     let mut calls = calls
         .into_iter()
         .enumerate()
-        .map(|(i, p)| p.build_with_min_gas(near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0))));
+        .map(|(i, p)| p.build_planned(near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0))));
     // An empty `join_at_most` resumes at once.
     let joined = calls.next().map(|first| calls.fold(first, Promise::and));
     let finalize_args =
         FinalizeArgs { flow: next.flow, step: next.step, outermost, trace: next.trace.clone() };
+    // The outermost finalizer may create `__flow_reject`.
+    let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
+    let finalize_gas = gas.finalize + if outermost { reject } else { 0 };
+    if let Some(r) = reporting {
+        // The calls exist; the resume and finalizer receipts, their static
+        // gas, and returning the finalizer are still to come.
+        let resume_len = borsh::object_length(&next).unwrap_or(0) as u64 + MAX_REPORT_NOTE;
+        let deps = next.caps.len().max(1) as u64;
+        let still = receipt_fees(resume_len, deps)
+            + receipt_fees(64, 1)
+            + config::fees::RETURN
+            + next.reserve
+            + finalize_gas;
+        report_usage(meta, r.step, r.reserve, still);
+        next.notes.extend(take_notes());
+    }
     let resume_args = borsh::to_vec(&next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"));
     let resume = own_call(
         meta.resume_method,
@@ -861,9 +938,6 @@ fn schedule_step(meta: &FlowMeta, calls: Vec<Pending>, next: Continuation, outer
         near_sdk::Gas::from_gas(next.reserve),
         config::RESUME_WEIGHT,
     );
-    // The outermost finalizer may create `__flow_reject`.
-    let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
-    let finalize_gas = gas.finalize + if outermost { reject } else { 0 };
     let finalize = own_call(
         meta.finalize_method,
         borsh::to_vec(&finalize_args).unwrap(),
@@ -895,19 +969,19 @@ pub fn entry<C: 'static, T: serde::Serialize>(
     match outcome {
         Outcome::Done(v, _) => {
             log_ended_step();
-            send_notes(handle.meta);
+            send_notes(handle.meta, current_flow());
             PromiseOrValue::Value(v)
         }
         // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
         // does: nothing external has happened yet.
         Outcome::Fail(msg, _) => env::panic_str(&msg),
         Outcome::Await { calls, next } => {
-            PromiseOrValue::Promise(schedule_step(handle.meta, calls, next, true))
+            PromiseOrValue::Promise(schedule_step(handle.meta, calls, next, None))
         }
         // No finalizer above step 0: the caller receives the callee's result
         // directly. (The flow's locks were released when step 0 ended.)
         Outcome::Forward(p, _) => {
-            send_notes(handle.meta);
+            send_notes(handle.meta, current_flow());
             PromiseOrValue::Promise(build_forward(p))
         }
     }
@@ -962,29 +1036,63 @@ fn return_outcome(outcome: &FlowOutcome) {
     env::value_return(borsh::to_vec(outcome).unwrap());
 }
 
+/// The resume receipt being finished, for reports of its gas use.
+#[derive(Clone, Copy)]
+struct Reporting {
+    step: u16,
+    reserve: u64,
+}
+
+/// The `__flow_note` receipt a flow ending here may still create, with its
+/// static gas.
+fn note_fees() -> u64 {
+    receipt_fees(MAX_REPORT_NOTE * 2, 0) + config::NOTE_GAS.as_gas()
+}
+
 /// The end of a resume receipt: schedule the next call (returning its
-/// finalizer), or report how the flow ended.
-pub fn finish_resume(meta: &FlowMeta, result: StepResult) {
+/// finalizer), or report how the flow ended. `cont` is the receipt's own
+/// continuation's step, flow and reservation.
+pub fn finish_resume(meta: &FlowMeta, result: StepResult, step: u16, flow: u64, reserve: u64) {
+    let reporting = Reporting { step, reserve };
     match result {
-        StepResult::Await { calls, next } => schedule_step(meta, calls, next, false).as_return().detach(),
+        StepResult::Await { calls, next } => {
+            schedule_step(meta, calls, next, Some(reporting)).as_return().detach()
+        }
         StepResult::Forward(p, exit) => {
-            send_notes(meta);
             let trace = ended_step().map(|s| s.trace).unwrap_or_default();
             let trace_prefix = if TRACE { prefix(meta, &trace) } else { String::new() };
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
-            build_forward(p).then(own_call("__flow_wrap", args, config::WRAP_GAS, 0)).as_return().detach()
+            let forward = build_forward(p);
+            let still = receipt_fees(args.len() as u64, 1)
+                + config::WRAP_GAS.as_gas()
+                + config::fees::RETURN
+                + note_fees();
+            report_usage(meta, step, reserve, still);
+            send_notes(meta, flow);
+            forward.then(own_call("__flow_wrap", args, config::WRAP_GAS, 0)).as_return().detach()
         }
         StepResult::Done(value, exit) => {
             log_ended_step();
-            send_notes(meta);
-            return_outcome(&FlowOutcome::Done { value, exit })
+            let outcome = FlowOutcome::Done { value, exit };
+            report_end(meta, reporting, &outcome);
+            send_notes(meta, flow);
+            return_outcome(&outcome)
         }
         StepResult::Fail(msg, exit) => {
             log_ended_step();
-            send_notes(meta);
-            return_outcome(&FlowOutcome::Failed { error: msg.into_bytes(), exit })
+            let outcome = FlowOutcome::Failed { error: msg.into_bytes(), exit };
+            report_end(meta, reporting, &outcome);
+            send_notes(meta, flow);
+            return_outcome(&outcome)
         }
     }
+}
+
+/// Reports a resume receipt that ends its flow by returning `outcome`.
+fn report_end(meta: &FlowMeta, r: Reporting, outcome: &FlowOutcome) {
+    let len = borsh::object_length(outcome).unwrap_or(0) as u64;
+    let still = config::fees::RETURN + config::fees::DATA_BYTE * len + note_fees();
+    report_usage(meta, r.step, r.reserve, still);
 }
 
 /// A finalizer: reads its resume step's result (re-routed through any
@@ -1019,6 +1127,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
             }
         }
     };
+    report_finalizer(meta, &args, &outcome);
     if !args.outermost {
         return return_outcome(&outcome);
     }
@@ -1037,6 +1146,26 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
     match outcome {
         FlowOutcome::Done { value, .. } => env::value_return(&value),
         FlowOutcome::Failed { error, .. } => reject(&error).as_return().detach(),
+    }
+}
+
+/// Logs a finalizer that used more than `report_gas_above` percent of its
+/// gas. All its code is near-flow's, so it logs directly.
+fn report_finalizer(meta: &FlowMeta, args: &FinalizeArgs, outcome: &FlowOutcome) {
+    let len = borsh::object_length(outcome).unwrap_or(0) as u64;
+    let still = config::fees::RETURN
+        + config::fees::DATA_BYTE * len
+        + if args.outermost { receipt_fees(len, 0) + config::REJECT_GAS.as_gas() } else { 0 };
+    let used = env::used_gas().as_gas().saturating_add(still);
+    let reserve = env::prepaid_gas().as_gas().max(1);
+    let percent = u128::from(used) * 100 / u128::from(reserve);
+    if percent > u128::from(meta.report_gas_above) {
+        log_trace(format!(
+            "{}finalizer of step {} used {percent}% of its reserved {}",
+            flow_prefix(meta, &args.trace, args.flow),
+            args.step,
+            tgas(env::prepaid_gas())
+        ));
     }
 }
 
@@ -1078,9 +1207,12 @@ pub(crate) fn detach(p: Pending) {
         let s = s.as_mut()?;
         let index = s.detached_hints.len();
         s.detached_hints.push(hint);
-        s.meta.gas.get(s.step as usize).and_then(|g| g.detached.get(index).copied())
+        Some(s.meta.gas.get(s.step as usize).and_then(|g| g.detached.get(index).copied()).unwrap_or(0))
     });
-    let p = p.build_with_min_gas(near_sdk::Gas::from_gas(min.unwrap_or(0)));
+    let p = match min {
+        Some(min) => p.build_planned(near_sdk::Gas::from_gas(min)),
+        None => p.build_with_min_gas(near_sdk::Gas::from_gas(0)),
+    };
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {
         return crate::tester::record_detached(p);

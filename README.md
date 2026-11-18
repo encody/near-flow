@@ -138,11 +138,13 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   unused gas, which near-flow's own receipts don't take.
 
   The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
-  `cargo near-flow profile [--check] [--margin <percent>] [-- <cargo test arguments>]`. It runs
-  `cargo test` with profiling on and records, per receipt, the worst gas observed plus a
-  margin (20% by default), with a hash of each step's code. Bounds whose step has changed
-  since are ignored, and the flow gets a compile warning, as it does for receipts the tests
-  never reach (they use the defaults in `near_flow::config`). `--check` writes nothing and
+  `cargo near-flow profile [--check] [--margin <percent>] [--margin-floor <Tgas>] [-- <cargo test
+  arguments>]`. It runs `cargo test` with profiling on and records, per receipt and call, the
+  worst gas observed plus a margin: 20% by default, but at least 1 Tgas. Each step's bounds
+  carry a hash of its code. A wasm build fails if the lockfile has no bound for a receipt,
+  finalizer or call the flow creates, or if a step changed since it was profiled, unless a gas
+  setting (below) stands in for the measurement: defaults would only be guesses. Native builds
+  (unit tests) get a warning instead and use the defaults in `near_flow::config`. `--check` writes nothing and
   fails if a measurement exceeds its bound or a gas hint, for CI. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
@@ -162,7 +164,20 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` (overrides in a step add up) |
 
   A call's setting counts in the budget when it is written in the awaited, forwarded or
-  detached expression itself (in `join!(..)`, per argument).
+  detached expression itself (in `join!(..)`, per argument), as does near-sdk's `.gas(g)`.
+  A call that asks for more gas than its flow reserved for it, because its setting was
+  written elsewhere, panics when it is scheduled rather than taking gas the rest of the
+  flow needs. `gas_hint!` and `gas_override!` must be statements directly in a flow's code,
+  outside nested blocks; anywhere else they don't compile. An override below what the
+  lockfile measured for the same receipt or call gives a compile warning.
+
+  A budget above 500 Tgas gives a compile warning, since a contract calling the flow needs
+  room for its own receipts (`#[flows(warn_budget_above = <Tgas>)]`). In production, a
+  resume receipt or finalizer that uses more than 90% of its reserved gas
+  (`#[flows(report_gas_above = <percent>)]`) logs `near-flow: <flow> <id>: step 2 used 93% of
+  its reserved 4.1 Tgas`: a finalizer directly, a resume step in the next resume's first line
+  or, when the flow ends there, in a `__flow_note` receipt, whose gas every flow reserves on
+  its ending paths. It catches state, inputs or callees outgrowing what was profiled.
 
   `#[near_flow::flows(gas = "manual")]` opts a contract out of the lockfile: nothing is
   profiled or required, and gas comes from overrides, hints and `near_flow::config`'s

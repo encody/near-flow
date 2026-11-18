@@ -13,20 +13,32 @@ struct Args {
     cap: TokenStream,
     /// `gas = "manual"`: no `flow-gas.lock`.
     manual_gas: bool,
+    /// A budget above this (gas) gives a compile warning.
+    warn_budget_above: u64,
+    /// A receipt using more than this percentage of its reservation is
+    /// reported, in production too.
+    report_gas_above: u8,
     /// Every argument, as `key = value` sorted by key: all of them are part
     /// of `SCHEMA_HASH`, but not their order or how a number is written.
     text: String,
 }
 
-const ARGS_EXPECTED: &str =
-    "near-flow: expected `max_result_len = <bytes>`, `gas = \"manual\"` or `schema_version = <n>`";
+const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `gas = \"manual\"`, \
+                             `warn_budget_above = <Tgas>`, `report_gas_above = <percent>` or `schema_version = <n>`";
 
-/// `#[flows(max_result_len = N, gas = "manual", schema_version = N)]`, all
+/// `#[flows(max_result_len = N, gas = "manual", warn_budget_above = T,
+/// report_gas_above = P, schema_version = N)]`, all
 /// optional, each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
-    let mut args = Args { cap: quote!(::core::option::Option::None), manual_gas: false, text: String::new() };
-    let mut given = std::collections::BTreeMap::new();
+    let mut args = Args {
+        cap: quote!(::core::option::Option::None),
+        manual_gas: false,
+        warn_budget_above: 500 * crate::gas::TGAS,
+        report_gas_above: 90,
+        text: String::new(),
+    };
     let parser = syn::punctuated::Punctuated::<syn::MetaNameValue, syn::Token![,]>::parse_terminated;
+    let mut given = std::collections::BTreeMap::new();
     for nv in syn::parse::Parser::parse2(parser, attr)? {
         let key = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
         // A number counts by its value: `1`, `01` and `1u32` are one version.
@@ -44,6 +56,19 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                 return Err(syn::Error::new(lit.span(), "near-flow: expected `gas = \"manual\"`"));
             }
             args.manual_gas = true;
+        } else if key == "warn_budget_above" {
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            let tgas: u64 = lit.base10_parse()?;
+            args.warn_budget_above = tgas.saturating_mul(crate::gas::TGAS);
+        } else if key == "report_gas_above" {
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            args.report_gas_above = lit.base10_parse()?;
+            if !(1..=100).contains(&args.report_gas_above) {
+                return Err(syn::Error::new(
+                    lit.span(),
+                    "near-flow: `report_gas_above` is a percentage, 1 to 100",
+                ));
+            }
         } else if key == "schema_version" {
             // Only checked here: like every argument, it reaches
             // `SCHEMA_HASH` through `text`.
@@ -85,7 +110,6 @@ fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>>
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args = parse_args(attr)?;
-    let cap = args.cap;
     let lockfile = if args.manual_gas { None } else { load_lockfile()? };
     // What every step's `SCHEMA_HASH` shares: near-flow's format and the
     // `#[flows(..)]` arguments, `schema_version` included (ADR 0005).
@@ -114,7 +138,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     for it in std::mem::take(&mut item.items) {
         match it {
             ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
-                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas, &schema_base) {
+                match expand_flow(f, &args, lockfile.as_ref().map(|l| &l.0), &schema_base) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -294,11 +318,12 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
 
 fn expand_flow(
     mut f: ImplItemFn,
-    cap: &TokenStream,
+    args: &Args,
     lockfile: Option<&near_flow_profile::Lockfile>,
-    manual_gas: bool,
     schema_base: &str,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
+    let (cap, manual_gas, warn_budget_above) = (&args.cap, args.manual_gas, args.warn_budget_above);
+    let report_gas_above = args.report_gas_above;
     let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
         if a.path().is_ident("flow") {
@@ -356,20 +381,50 @@ fn expand_flow(
     let max_gas = crate::gas::MAX_PREPAID_GAS;
     let cap_panic = format!("near-flow: flow `{name}`: {cap_message}");
 
-    let mut notes = Vec::new();
-    if !gas.unprofiled.is_empty() {
-        notes.push(format!(
-            "has no {} bounds for {}, so it uses near-flow's default reservations there",
-            near_flow_profile::FILE_NAME,
-            gas.unprofiled.join(", ")
-        ));
+    let mut gaps = Vec::new();
+    if !gas.gaps.is_empty() {
+        gaps.push(format!("has no {} bounds for {}", near_flow_profile::FILE_NAME, gas.gaps.join(", ")));
     }
     if !gas.stale.is_empty() {
         let steps: Vec<String> = gas.stale.iter().map(u16::to_string).collect();
+        gaps.push(format!("changed since it was profiled at step(s) {}", steps.join(", ")));
+    }
+    // Defaults would be guesses: a wasm build fails unless it is the profiling
+    // build. The entry method evaluates the constant.
+    let gaps_const = format_ident!("__FLOW_{}_GAPS", upper);
+    let (gap_error, gap_check) = if gaps.is_empty() {
+        (TokenStream::new(), TokenStream::new())
+    } else {
+        let message = format!(
+            "near-flow: flow `{name}` {}. Add a test that reaches each one and run `cargo near-flow profile`, \
+             or write a `gas_hint!`/`.gas_hint(..)` there.",
+            gaps.join(", and it ")
+        );
+        (
+            quote! {
+                #[cfg(target_arch = "wasm32")]
+                const #gaps_const: () = ::core::assert!(::near_flow::__private::PROFILE, #message);
+            },
+            quote! {
+                #[cfg(target_arch = "wasm32")]
+                let () = Self::#gaps_const;
+            },
+        )
+    };
+    let mut notes = gaps;
+    if !gas.low_overrides.is_empty() {
         notes.push(format!(
-            "changed since it was profiled: the {} bounds for step(s) {} are ignored",
+            "overrides gas below what {} measured for {}",
             near_flow_profile::FILE_NAME,
-            steps.join(", ")
+            gas.low_overrides.join(", ")
+        ));
+    }
+    if gas.min_budget() > warn_budget_above {
+        notes.push(format!(
+            "needs at least {} of prepaid gas, above the {} that `warn_budget_above` allows, which leaves a \
+             calling contract little room",
+            crate::gas::tgas(gas.min_budget()),
+            crate::gas::tgas(warn_budget_above)
         ));
     }
     if manual_gas && gas.unset_calls > 0 {
@@ -383,7 +438,7 @@ fn expand_flow(
         TokenStream::new()
     } else {
         let mut note = format!("near-flow: flow `{name}` {}.", notes.join("; it "));
-        if !manual_gas {
+        if !manual_gas && !(gas.gaps.is_empty() && gas.stale.is_empty()) {
             note.push_str(" Run `cargo near-flow profile`.");
         }
         let warn_const = format_ident!("__FLOW_{}_GAS_WARNING", upper);
@@ -467,6 +522,7 @@ fn expand_flow(
             entry: #entry_location,
             steps: &[#(#step_locations),*],
             exits: &[#((#exit_kinds, #exit_locations)),*],
+            report_gas_above: #report_gas_above,
         };
 
         #cfgs
@@ -474,6 +530,9 @@ fn expand_flow(
 
         #cfgs
         #gas_warning
+
+        #cfgs
+        #gap_error
 
         #cfgs
         #cost_consts
@@ -551,6 +610,7 @@ fn expand_flow(
     let entry: ImplItem = syn::parse_quote_spanned! {span=>
         #(#attrs)*
         #vis fn #name(&mut self, #(#entry_params),*) -> ::near_flow::__private::near_sdk::PromiseOrValue<#ok_ty> {
+            #gap_check
             ::near_flow::__private::check_drain(&Self::#meta_const);
             ::near_flow::__private::check_budget(&Self::#meta_const);
             let __flow_outcome = self.#drive_fn(
@@ -576,8 +636,9 @@ fn expand_flow(
         ) {
             let results = ::near_flow::__private::read_results(&cont.caps);
             ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
+            let (step, flow, reserve) = (cont.step, cont.flow, cont.reserve);
             let result = self.#resume_core(cont, results);
-            ::near_flow::__private::finish_resume(&Self::#meta_const, result)
+            ::near_flow::__private::finish_resume(&Self::#meta_const, result, step, flow, reserve)
         }
     };
     let finalize_doc = format!(
@@ -712,7 +773,7 @@ mod tests {
         let err = expand_err(quote! { #(#awaits)* Ok(a) });
         assert!(
             err.contains("more than the 1000.0 Tgas prepaid gas limit")
-                && err.contains("it needs 1001.0 Tgas"),
+                && err.contains("it needs 1006.0 Tgas"),
             "{err}"
         );
         let awaits = (0..46).map(|_| quote! { let _ = X::at(&t).go().await; });

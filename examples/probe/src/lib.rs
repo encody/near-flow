@@ -155,3 +155,18 @@ impl Probe {
         return ext_token::ext_awaitable(forward_to).ft_balance_of(me).forward();
     }
 }
+
+/// Reports every receipt above 1% of its reservation, so that sandbox tests
+/// see production's near-reservation reports.
+#[near_flow::flows(report_gas_above = 1)]
+#[near]
+impl Probe {
+    /// Two reads: step 1's report arrives in step 2's first line, step 2's in
+    /// a `__flow_note` receipt as the flow ends there.
+    pub async fn reported_reads(&mut self, token: AccountId) -> U128 {
+        let me = env::current_account_id();
+        let a = ext_token::ext_awaitable(token.clone()).ft_balance_of(me.clone()).await;
+        let b = ext_token::ext_awaitable(token).ft_balance_of(me).await;
+        U128(a.ok().and_then(Result::ok).map_or(0, |v| v.0) + b.ok().and_then(Result::ok).map_or(0, |v| v.0))
+    }
+}

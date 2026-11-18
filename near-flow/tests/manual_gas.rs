@@ -46,9 +46,9 @@ fn overrides_set_the_call_gas() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 25.0 Tgas of prepaid gas (25000000000000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 30.0 Tgas of prepaid gas (30000000000000 gas), got 20.0 Tgas")]
 fn overrides_set_the_budget() {
-    // Entry 2 + call 5 + resume 3 + default finalizer 8 + reject 3, and 1 Tgas
-    // for each of the 4 receipts created.
+    // Entry 2 + call 5 + resume 3 + default finalizer 8 + reject 3 +
+    // `__flow_note` 3, and 1 Tgas for each of the 6 receipts created.
     tester(20).start(|c| c.read("svc.near".parse().unwrap()));
 }
