@@ -87,7 +87,7 @@ impl Probe {
         accounts: Vec<AccountId>,
     ) -> Result<U128, String> {
         let mut total = 0u128;
-        #[max_iterations(5, on_overrun = fail)]
+        #[max_iterations(5)]
         for account in accounts {
             let Ok(Ok(balance)) = ext_token::ext_awaitable(token.clone()).ft_balance_of(account).await else {
                 return Err("a read failed".into());
@@ -103,7 +103,7 @@ impl Probe {
         token: AccountId,
         accounts: Vec<AccountId>,
     ) -> Result<U128, String> {
-        let reads = join_all::<5, _>(
+        let reads = join_at_most::<5, _>(
             accounts.into_iter().map(|a| ext_token::ext_awaitable(token.clone()).ft_balance_of(a)),
         )
         .await;

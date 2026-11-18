@@ -49,7 +49,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
 | Path | What |
 | --- | --- |
-| `near-flow` | Runtime: `Call<R>`, `join!`, `join_all`, `Reverted` / `Unreadable`, `Locks`, `drain`, `FlowTester` |
+| `near-flow` | Runtime: `Call<R>`, `join!`, `join_at_most`, `Reverted` / `Unreadable`, `Locks`, `drain`, `FlowTester` |
 | `near-flow-macros` | `#[flows]` (lowering) and `#[ext]` (typed interfaces) |
 | `near-flow-profile` | The `flow-gas.lock` format, and `record` for sandbox tests (feature `sandbox`) |
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
@@ -77,30 +77,27 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
   call (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
-  **`join_all::<N, _>(calls).await`** to a `Vec` of up to `N` results, all in one step (`N`
-  times the receipts per call is at most 128). With more than `N` calls, none is sent and the
-  `Vec` holds `N + 1` `Err(Reverted)`, so the flow's compensation runs as usual.
+  **`join_at_most::<N, _>(calls).await`** to a `Vec` of the results of the first `N` calls,
+  all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
+  is not a concurrency limit. `N` times the receipts per call is at most 128.
   **`return call.forward()`** is a tail call (the flow's locks are released first).
   **`call.detach()`** is fire-and-forget.
-- **Loops.** A loop containing `.await` states its bound and what happens past it:
+- **Loops.** A loop containing `.await` states how many times it may run, and stops there:
 
   ```rust
-  #[max_iterations(10, on_overrun = fail)] // or `on_overrun = break`
+  if orders.len() > 10 { return Err(TooMany); } // refuse up front, if stopping early isn't fine
+  #[max_iterations(10)]
   for order in orders {
       let Ok(_) = ext_ft::ext_awaitable(order.token).ft_transfer(..).await else { /* compensate */ };
   }
   ```
 
-  The policy applies when iteration 11 would start, after iterations 1–10 committed:
-  `fail` fails the flow; `break` leaves the loop and runs the code after it. `for` loops take
-  at most `N + 1` items (which must be Borsh), so a flow that must not start on too many
-  checks the length before the loop; taking them consumes that much of the iterator, so a
-  `drain(..)` empties its collection. `while` and `while let` check the bound before their
-  condition, so an overrun never runs it (a `pop()` there loses nothing), and a loop whose
-  condition would have ended it after exactly `N` iterations counts as an overrun.
-  `while`, `while let`, `loop` (with `break value`),
-  `continue`, labels and nested loops work. Each iteration's `.await` costs a step, so
-  independent calls belong in `join_all`.
+  The bound works like `.take(10)` on a `for` loop's items (which must be Borsh) and like
+  `iter < 10 &&` before a `while` condition: after 10 iterations the loop ends, its condition
+  isn't evaluated again, and the code after it runs. `while`, `while let`, `loop`, `break`,
+  `continue`, labels and nested loops work; a bounded loop has no value (`break value`), since
+  it may stop at its bound. Each iteration's `.await` costs a step, so independent calls belong
+  in `join_at_most`.
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).
@@ -205,9 +202,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   that cargo rebuilds it whenever the lockfile changes.
 - These ADR items are not implemented yet: `#[flow(stored)]`, `flow::signal`, and NEP-297
   events.
-- Loop and `join_all` budgets cover their full bound. A `continue` that skips an iteration's
+- Loop and `join_at_most` budgets cover their full bound. A `continue` that skips an iteration's
   `.await` runs the next iteration in the same receipt, which profiling measures only as far
-  as the tests exercise it. A `join_all`'s calls share one bound: the most any of them used.
+  as the tests exercise it. A `join_at_most`'s calls share one bound: the most any of them used.
 - `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but
   not raw storage writes made through near-sdk collections.
 - `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id

@@ -506,7 +506,7 @@ fn expand_flow(
             &mut self,
             #[serializer(borsh)] cont: ::near_flow::__private::Continuation,
         ) {
-            let results = ::near_flow::__private::read_results(&cont);
+            let results = ::near_flow::__private::read_results(&cont.caps);
             ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
             let result = self.#resume_core(cont, results);
             ::near_flow::__private::finish_resume(&Self::#meta_const, result)
@@ -582,32 +582,41 @@ mod tests {
     fn loop_bounds_are_required_and_checked() {
         let err = expand_err(quote! { for x in v { X::at(&t).go().await; } Ok(a) });
         assert!(err.contains("a loop containing `.await` needs a bound"), "{err}");
-        let err = expand_err(quote! { #[max_iterations(3)] for x in v { X::at(&t).go().await; } Ok(a) });
-        assert!(err.contains("`on_overrun` is required"), "{err}");
         let err =
-            expand_err(quote! { #[max_iterations(3, on_overrun = skip)] loop { X::at(&t).go().await; } });
-        assert!(err.contains("`on_overrun` is `fail` or `break`"), "{err}");
+            expand_err(quote! { #[max_iterations(3, on_overrun = fail)] loop { X::at(&t).go().await; } });
+        assert!(err.contains("`max_iterations` takes one bound"), "{err}");
         let err = expand_err(quote! {
-            let x = #[max_iterations(3, on_overrun = break)] loop { X::at(&t).go().await; break 1; };
+            let x = #[max_iterations(3)] loop { X::at(&t).go().await; };
             Ok(x)
         });
-        assert!(err.contains("needs `on_overrun = fail`"), "{err}");
-        let err = expand_err(quote! { #[max_iterations(3, on_overrun = fail)] for x in v { f(x); } Ok(a) });
+        assert!(err.contains("has no value"), "{err}");
+        let err = expand_err(quote! {
+            #[max_iterations(3)] loop { X::at(&t).go().await; break 1; }
+            Ok(a)
+        });
+        assert!(err.contains("has no value"), "{err}");
+        let err = expand_err(quote! { #[max_iterations(3)] for x in v { f(x); } Ok(a) });
         assert!(err.contains("only applies to loops containing `.await`"), "{err}");
         let err = expand_err(quote! { while X::at(&t).ok().await { } Ok(a) });
         assert!(err.contains("`.await` in a loop condition"), "{err}");
-        let ok =
-            quote! { #[max_iterations(3, on_overrun = break)] while a > 0 { X::at(&t).go().await; } Ok(a) };
+        let ok = quote! {
+            #[max_iterations(3)]
+            'outer: while a > 0 {
+                X::at(&t).go().await;
+                loop { break 'outer; }
+            }
+            Ok(a)
+        };
         assert_eq!(expand_err(ok), "");
     }
 
     #[test]
-    fn join_all_bounds_are_written_and_at_most_128() {
-        let err = expand_err(quote! { let r = join_all(calls).await; Ok(a) });
-        assert!(err.contains("write `join_all`'s bound"), "{err}");
-        let err = expand_err(quote! { let r = join_all::<200, _>(calls).await; Ok(a) });
+    fn join_at_most_bounds_are_written_and_at_most_128() {
+        let err = expand_err(quote! { let r = join_at_most(calls).await; Ok(a) });
+        assert!(err.contains("write `join_at_most`'s bound"), "{err}");
+        let err = expand_err(quote! { let r = join_at_most::<200, _>(calls).await; Ok(a) });
         assert!(err.contains("at most 128 receipts"), "{err}");
-        assert_eq!(expand_err(quote! { let r = join_all::<MAX, _>(calls).await; Ok(a) }), "");
+        assert_eq!(expand_err(quote! { let r = join_at_most::<MAX, _>(calls).await; Ok(a) }), "");
     }
 
     #[test]

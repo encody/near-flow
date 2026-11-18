@@ -432,7 +432,7 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
         (&env.exchange, "holdings_untyped", json!({ "token": ft })),
         (&probe, "three_reads", json!({ "token": ft })),
         (&probe, "read_then_forward", json!({ "token": ft, "forward_to": ft })),
-        // Loops and `join_all` are budgeted for their full bound, so use it.
+        // Loops and `join_at_most` are budgeted for their full bound, so use it.
         (&probe, "balances_in_turn", json!({ "token": ft, "accounts": five })),
         (&probe, "balances_at_once", json!({ "token": ft, "accounts": five })),
     ];
@@ -469,7 +469,7 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
+async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
     let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
     let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
@@ -488,17 +488,13 @@ async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
             .transact()
     };
 
-    // Over its bound, `join_all` sends nothing and each read comes back reverted.
-    for (method, overrun) in
-        [("balances_in_turn", "exceeded max_iterations(5)"), ("balances_at_once", "a read failed")]
-    {
-        let res = record(run(method, 3).await?);
-        assert!(res.is_success(), "{method}: {res:#?}");
-        assert_eq!(res.json::<String>()?, "21", "{method}");
-        let res = record(run(method, 6).await?);
-        assert!(res.is_failure(), "{method}: {res:#?}");
-        let text = failure_text(&res);
-        assert!(text.contains(overrun), "{method}: {text}");
+    // Past its bound, each takes the first five accounts.
+    for method in ["balances_in_turn", "balances_at_once"] {
+        for (accounts, total) in [(3, "21"), (6, "35")] {
+            let res = record(run(method, accounts).await?);
+            assert!(res.is_success(), "{method}: {res:#?}");
+            assert_eq!(res.json::<String>()?, total, "{method} with {accounts} accounts");
+        }
     }
     Ok(())
 }

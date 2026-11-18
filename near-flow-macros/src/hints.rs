@@ -44,13 +44,13 @@ pub fn call_gas(call: &Expr) -> CallGas {
     }
 }
 
-/// The bound `N` of an awaited `join_all::<N, _>(..)`: `None` for other
+/// The bound `N` of an awaited `join_at_most::<N, _>(..)`: `None` for other
 /// operands, an error when `N` isn't written.
-pub fn join_all_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
+pub fn join_at_most_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
     let Expr::Call(call) = operand else { return None };
     let Expr::Path(path) = &*call.func else { return None };
     let last = path.path.segments.last()?;
-    if last.ident != "join_all" {
+    if last.ident != "join_at_most" {
         return None;
     }
     let bound = match &last.arguments {
@@ -68,7 +68,7 @@ pub fn join_all_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
     Some(bound.ok_or_else(|| {
         syn::Error::new_spanned(
             &call.func,
-            "near-flow: write `join_all`'s bound in the call: `join_all::<N, _>(..)`",
+            "near-flow: write `join_at_most`'s bound in the call: `join_at_most::<N, _>(..)`",
         )
     }))
 }

@@ -38,7 +38,7 @@ const RECEIPT_GAS: u64 = TGAS;
 /// The protocol's `max_total_prepaid_gas` (1 PGas since protocol version 83).
 pub const MAX_PREPAID_GAS: u64 = 1000 * TGAS;
 
-/// A loop's or `join_all`'s bound: a literal, or a constant expression only
+/// A loop's or `join_at_most`'s bound: a literal, or a constant expression only
 /// the compiler can evaluate.
 #[derive(Clone, Debug)]
 pub enum Count {
@@ -207,7 +207,7 @@ impl Names<'_> {
 #[derive(Clone)]
 struct StepPlan {
     finalize: G,
-    /// Per call; or, for `join_all`, one value repeated `N` times.
+    /// Per call; or, for `join_at_most`, one value repeated `N` times.
     calls: Vec<G>,
     repeated: Option<(Count, G)>,
     detached: Vec<G>,
@@ -403,7 +403,7 @@ impl<'a> Planner<'a> {
         let finalize = G::floor(there.and_then(|s| s.finalize), [], FINALIZE_GAS);
         let receipt = self.receipt(mode, a as u16);
         let mut path = vec![receipt, finalize.clone(), G::Lit(2 * RECEIPT_GAS)];
-        match self.edges[a].join_all.clone() {
+        match self.edges[a].join_at_most.clone() {
             Some(count) => {
                 // Calls of one type: each gets the worst any of them used.
                 let item = G::floor(there.and_then(|s| s.calls.iter().copied().max()), [], 0);

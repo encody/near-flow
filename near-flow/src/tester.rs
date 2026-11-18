@@ -487,8 +487,6 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
                         other => other,
                     })
                     .collect::<Vec<_>>();
-                let results =
-                    if next.unsent > 0 { vec![RawResult::Failed; next.unsent as usize] } else { results };
                 (next, results)
             }
             RunState::Finished(o) => {
