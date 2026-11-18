@@ -168,9 +168,13 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   profiled or required, and gas comes from overrides, hints and `near_flow::config`'s
   defaults. Each awaited, forwarded or detached call without a hint or override gets a
   compile warning, since it would only get leftover gas.
-- **Upgrades.** A continuation only resumes the exact flow code that created it: any edit to a
-  flow makes its in-flight continuations fail (locks released, the caller sees a failure)
-  instead of running different code. So upgrade a contract by draining its flows first, with
+- **Upgrades.** A continuation only resumes the exact build that created it. The schema hash
+  covers the crate's source (`.rs` files under `src/`, `build.rs`, the manifests, `Cargo.lock`
+  and `flow-gas.lock`, and the same for path dependencies), its enabled features, the
+  `#[flows(..)]` arguments and near-flow's encoding. Any change to them makes in-flight
+  continuations fail (locks released, the caller sees a failure) instead of running different
+  code. It is best-effort: files pulled in from elsewhere with `#[path]` or `include!` aren't
+  covered. So upgrade a contract by draining its flows first, with
   the primitives in `near_flow::drain`, exposed in the contract's own admin methods (see
   `examples/exchange`): `drain::start()` rejects new flows (other methods are unaffected), poll
   `drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS)` until true (normally seconds), deploy,

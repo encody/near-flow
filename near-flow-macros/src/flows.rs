@@ -13,11 +13,14 @@ struct Args {
     cap: TokenStream,
     /// `gas = "manual"`: no `flow-gas.lock`.
     manual_gas: bool,
+    /// Every argument as written; all of them are part of `SCHEMA_HASH`.
+    text: String,
 }
 
 /// `#[flows(max_result_len = N, gas = "manual")]`, both optional.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
-    let mut args = Args { cap: quote!(::core::option::Option::None), manual_gas: false };
+    let mut args =
+        Args { cap: quote!(::core::option::Option::None), manual_gas: false, text: attr.to_string() };
     let parser = syn::punctuated::Punctuated::<syn::MetaNameValue, syn::Token![,]>::parse_terminated;
     for nv in syn::parse::Parser::parse2(parser, attr)? {
         if nv.path.is_ident("max_result_len") {
@@ -60,10 +63,35 @@ fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>>
     Ok(Some((lock, path.display().to_string())))
 }
 
+/// What every step's `SCHEMA_HASH` shares: near-flow's format, the crate's
+/// source and the `#[flows(..)]` arguments.
+struct Schema {
+    base: String,
+    features: Vec<String>,
+}
+
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args = parse_args(attr)?;
     let cap = args.cap;
     let lockfile = if args.manual_gas { None } else { load_lockfile()? };
+    let source = match std::env::var("CARGO_MANIFEST_DIR") {
+        Ok(dir) => Some(crate::source::hash_crate(std::path::Path::new(&dir)).map_err(|e| {
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!("near-flow: hashing the crate's source: {e}"),
+            )
+        })?),
+        Err(_) => None,
+    };
+    let schema = Schema {
+        base: format!(
+            "near-flow/{}/{:?}/{}",
+            crate::FORMAT_VERSION,
+            source.as_ref().map(|s| s.hash),
+            args.text
+        ),
+        features: source.as_ref().map(|s| s.features.clone()).unwrap_or_default(),
+    };
     let mut item: ItemImpl = syn::parse2(item)?;
     if item.trait_.is_some() {
         return Err(syn::Error::new(
@@ -88,7 +116,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     for it in std::mem::take(&mut item.items) {
         match it {
             ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
-                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas) {
+                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas, &schema) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -104,11 +132,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
     let self_ty = &item.self_ty;
+    // Rebuilds the contract when a hashed file changes.
+    let sources = source.iter().flat_map(|s| &s.files).map(|f| f.display().to_string());
+    let sources = quote!(#(const _: &[u8] = ::core::include_bytes!(#sources);)*);
     let track = match lockfile {
-        // Rebuilds the contract when the lockfile changes.
-        Some((_, path)) => quote!(
-            const _: &[u8] = ::core::include_bytes!(#path);
-        ),
+        Some(_) => TokenStream::new(),
         None if args.manual_gas => TokenStream::new(),
         None => quote! {
             #[cfg(target_arch = "wasm32")]
@@ -123,6 +151,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     Ok(quote! {
         #item
 
+        #sources
         #track
 
         #[doc(hidden)]
@@ -231,6 +260,7 @@ fn expand_flow(
     cap: &TokenStream,
     lockfile: Option<&near_flow_profile::Lockfile>,
     manual_gas: bool,
+    schema: &Schema,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
     let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
@@ -336,9 +366,10 @@ fn expand_flow(
     let exits = rw.exits.borrow().clone();
     let exit_kinds = exits.iter().map(|(k, _)| k.clone());
     let exit_locations = exits.iter().map(|(_, l)| l.clone());
+    let features = &schema.features;
     let schemas = (0..lowered.segments.len()).map(|n| {
-        let h = fnv64(&format!("near-flow/{name_str}/{n}/{flow_code}"));
-        quote!([#(#h),*])
+        let h = fnv64(&format!("{}/{name_str}/{n}/{flow_code}", schema.base));
+        quote!(::near_flow::__private::with_features([#(#h),*], &[#(::core::cfg!(feature = #features)),*]))
     });
     let resume_str = resume_method.to_string();
     let finalize_str = finalize_method.to_string();
@@ -664,6 +695,27 @@ mod tests {
         let a = schemas(quote! { let amount = 5u64; });
         let b = schemas(quote! { let amount = 5u128; });
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn flows_arguments_and_features_are_in_every_step_hash() {
+        let schemas = |attr: proc_macro2::TokenStream| {
+            let item = quote! {
+                #[near]
+                impl C {
+                    pub async fn f(&mut self, t: AccountId) -> u64 {
+                        let _ = X::at(&t).go().await;
+                        1
+                    }
+                }
+            };
+            let out = super::expand(attr, item).unwrap().to_string();
+            let (start, end) = (out.find("schemas :").unwrap(), out.find("entry :").unwrap());
+            out[start..end].to_owned()
+        };
+        let plain = schemas(quote!(gas = "manual"));
+        assert_ne!(plain, schemas(quote!(gas = "manual", max_result_len = 64)));
+        assert!(plain.contains("with_features"), "{plain}");
     }
 
     #[test]

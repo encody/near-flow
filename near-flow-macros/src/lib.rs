@@ -6,6 +6,7 @@ mod flows;
 mod gas;
 mod hints;
 mod lower;
+mod source;
 
 use proc_macro::TokenStream;
 
@@ -33,4 +34,15 @@ pub fn flows(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
     ext::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Bumped whenever a message near-flow encodes (continuations, finalizer and
+/// wrapper arguments, outcomes) changes layout or bounds; part of every
+/// `SCHEMA_HASH`, and checked by near-flow's golden test.
+const FORMAT_VERSION: u32 = 1;
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn format_version(_: TokenStream) -> TokenStream {
+    quote::quote!(#FORMAT_VERSION).into()
 }

@@ -930,6 +930,19 @@ pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
 
 /// Checks that a continuation was created by this code before resuming step
 /// `step`. A mismatch panics, so the finalizer sees a failed step.
+/// Mixes the contract's enabled features, which the macro can't see, into a
+/// step's `SCHEMA_HASH`.
+pub const fn with_features(schema: [u8; 8], enabled: &[bool]) -> [u8; 8] {
+    let mut h = u64::from_le_bytes(schema);
+    let mut i = 0;
+    while i < enabled.len() {
+        h ^= enabled[i] as u64 + 1;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h.to_le_bytes()
+}
+
 pub fn check_layout(meta: &FlowMeta, step: u16, schema: &[u8; 8]) {
     if meta.schemas.get(step as usize) != Some(schema) {
         env::panic_str(&format!(

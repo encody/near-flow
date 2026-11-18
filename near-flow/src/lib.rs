@@ -57,6 +57,11 @@ pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
 
 pub use near_flow_macros::{ext, flows};
 
+/// The version of the encoding near-flow uses for continuations and its other
+/// messages. Part of every flow's schema hash, so a near-flow upgrade that
+/// changes it rejects continuations written before.
+pub const FORMAT_VERSION: u32 = near_flow_macros::format_version!();
+
 /// Gas, deposit and size defaults used by generated code.
 pub mod config;
 
