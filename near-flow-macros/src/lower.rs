@@ -486,33 +486,18 @@ impl<'a> Lowerer<'a> {
 
         let operand_span = operand.span();
         let await_location = crate::analysis::location(operand_span);
-        let overrun_check = match crate::hints::join_all_bound(&operand) {
-            Some(Err(e)) => {
-                self.errors.push(e);
-                TokenStream::new()
-            }
-            Some(Ok(bound)) => {
-                if matches!(Count::new(&bound), Count::Lit(n) if n > 128) {
+        if let Some(bound) = crate::hints::join_all_bound(&operand) {
+            match bound {
+                Err(e) => self.errors.push(e),
+                Ok(bound) if matches!(Count::new(&bound), Count::Lit(n) if n > 128) => {
                     self.errors.push(syn::Error::new_spanned(
                         &bound,
-                        "near-flow: `join_all` can wait for at most 128 calls (the receipts a callback can wait for)",
+                        "near-flow: `join_all` can wait for at most 128 receipts (the most a callback can wait for)",
                     ));
                 }
-                let exit = self.rw.exit_index("overrun", operand_span);
-                let at = &await_location;
-                quote! {
-                    if let ::core::option::Option::Some(__flow_bound) =
-                        ::near_flow::__private::awaitable_overrun(&__flow_call)
-                    {
-                        return ::near_flow::__private::overrunning(
-                            ::std::format!("near-flow: join_all at {} got more than {} calls", #at, __flow_bound),
-                            #exit,
-                        );
-                    }
-                }
+                Ok(_) => {}
             }
-            None => TokenStream::new(),
-        };
+        }
         let operand = self.rw.rewrite_expr(operand);
         let step_cost = format_ident!("{}STEP{}", self.prefix, next);
         let loop_terms = self.loop_stack.iter().map(|&l| {
@@ -528,9 +513,9 @@ impl<'a> Lowerer<'a> {
         let cap = self.cap;
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
-            #overrun_check
             #w.bind(&__flow_call);
-            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
+            let (__flow_calls, __flow_meta) =
+                ::near_flow::__private::await_calls(__flow_call, #cap, #await_location);
             return ::near_flow::__private::Exit::Await {
                 calls: __flow_calls,
                 next: #meta.continuation(#next, #stash, __flow_meta, #reserve),
@@ -715,6 +700,8 @@ impl<'a> Lowerer<'a> {
             }
             LoopKind::While(cond) => {
                 self.edges[head as usize].1.push(exit_label);
+                // Before the condition, so that an overrun never runs its side effects (`pop()`).
+                code.extend(check_count);
                 match cond {
                     Expr::Let(l) => {
                         let pat = &l.pat;
@@ -728,7 +715,6 @@ impl<'a> Lowerer<'a> {
                         code.extend(quote!(if !(#cond) { #to_exit }));
                     }
                 }
-                code.extend(check_count);
             }
             LoopKind::Loop => code.extend(check_count),
         }

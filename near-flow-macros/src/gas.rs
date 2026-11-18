@@ -157,7 +157,7 @@ impl G {
             G::Sum(v) if v.is_empty() => quote!(0u64),
             G::Sum(v) => {
                 let v = v.iter().map(|g| g.tokens(names));
-                quote!((0u64 #(+ #v)*))
+                quote!(0u64 #(.saturating_add(#v))*)
             }
             G::Max(v) => v.iter().fold(quote!(0u64), |acc, g| {
                 let g = g.tokens(names);
@@ -165,7 +165,7 @@ impl G {
             }),
             G::Times(c, g) => {
                 let (c, g) = (c.tokens(), g.tokens(names));
-                quote!((#c * #g))
+                quote!((#c).saturating_mul(#g))
             }
             G::Receipt(mode, s) => {
                 let c = names.receipt(*mode, *s);
@@ -270,7 +270,7 @@ impl Plan {
     pub fn budget(&self, names: &Names) -> TokenStream {
         let entry = names.receipt(Mode::Flow, 0);
         let reject = REJECT_GAS + RECEIPT_GAS;
-        quote!(Self::#entry + #reject)
+        quote!(Self::#entry.saturating_add(#reject))
     }
 
     /// `StepGas` values, per segment.

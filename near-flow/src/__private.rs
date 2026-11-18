@@ -32,6 +32,9 @@ pub struct Continuation {
     pub vars: Vec<Vec<u8>>,
     /// Length cap for each awaited call's result, in order.
     pub caps: Vec<u32>,
+    /// Calls the `.await` didn't send (a `join_all` over its bound): the
+    /// resume reads this many `Reverted` results instead of promise results.
+    pub unsent: u32,
     /// Trace id (`trace` feature only; empty otherwise).
     pub trace: String,
     /// Callee and method of each awaited call, for the trace (`trace`
@@ -296,6 +299,7 @@ impl FlowMeta {
             schema: self.schemas.get(step as usize).copied().unwrap_or_default(),
             vars,
             caps: calls.caps,
+            unsent: calls.unsent,
             trace: current_trace(),
             labels: calls.labels,
         }
@@ -364,10 +368,6 @@ pub fn into_awaitable<A: Awaitable>(a: A) -> A {
 }
 
 /// The bound `a` would exceed if awaited, if any.
-pub fn awaitable_overrun<A: Awaitable>(a: &A) -> Option<usize> {
-    a.overrun()
-}
-
 pub fn resume_awaitable<A: Awaitable>(
     _witness: &Witness<A>,
     results: &mut dyn Iterator<Item = RawResult>,
@@ -382,11 +382,22 @@ pub fn resume_awaitable<A: Awaitable>(
 pub struct CallsMeta {
     pub caps: Vec<u32>,
     pub labels: Vec<String>,
+    pub unsent: u32,
 }
 
-pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>) -> (Vec<Pending>, CallsMeta) {
+/// The calls to schedule for `a`, awaited at `at`. A `join_all` over its bound
+/// sends none of them: each resolves as `Reverted`, so compensation runs.
+pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>, at: &str) -> (Vec<Pending>, CallsMeta) {
+    let overrun = a.overrun();
     let mut calls = Vec::new();
     a.into_pending(&mut calls);
+    if let Some(bound) = overrun {
+        env::log_str(&format!(
+            "near-flow: join_all at {at} got more than {bound} calls: none were sent, each resolves as Reverted"
+        ));
+        let unsent = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+        return (Vec::new(), CallsMeta { caps: Vec::new(), labels: Vec::new(), unsent });
+    }
     let caps = calls
         .iter()
         .map(|p| {
@@ -395,7 +406,7 @@ pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>) -> (Vec<Pend
         })
         .collect();
     let labels = if TRACE { calls.iter().map(Pending::label).collect() } else { Vec::new() };
-    (calls, CallsMeta { caps, labels })
+    (calls, CallsMeta { caps, labels, unsent: 0 })
 }
 
 pub fn forward_pending<T>(f: Forwarded<T>) -> Pending {
@@ -854,7 +865,11 @@ pub fn entry<C: 'static, T: serde::Serialize>(
 
 /// Reads the results of the awaited calls in a resume receipt, each with its
 /// length cap.
-pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
+pub fn read_results(cont: &Continuation) -> Vec<RawResult> {
+    if cont.unsent > 0 {
+        return vec![RawResult::Failed; cont.unsent as usize];
+    }
+    let caps = &cont.caps;
     (0..env::promise_results_count())
         .map(|i| {
             let cap = caps.get(i as usize).map(|&c| c as usize).unwrap_or(config::MAX_RESULT_LEN);

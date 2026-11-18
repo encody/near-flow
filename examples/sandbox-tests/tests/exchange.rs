@@ -488,14 +488,17 @@ async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
             .transact()
     };
 
-    for method in ["balances_in_turn", "balances_at_once"] {
+    // Over its bound, `join_all` sends nothing and each read comes back reverted.
+    for (method, overrun) in
+        [("balances_in_turn", "exceeded max_iterations(5)"), ("balances_at_once", "a read failed")]
+    {
         let res = record(run(method, 3).await?);
         assert!(res.is_success(), "{method}: {res:#?}");
         assert_eq!(res.json::<String>()?, "21", "{method}");
         let res = record(run(method, 6).await?);
         assert!(res.is_failure(), "{method}: {res:#?}");
         let text = failure_text(&res);
-        assert!(text.contains("exceeded max_iterations(5)") || text.contains("more than 5 calls"), "{text}");
+        assert!(text.contains(overrun), "{method}: {text}");
     }
     Ok(())
 }

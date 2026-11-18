@@ -15,6 +15,7 @@ pub trait Svc {
 #[derive(PanicOnDefault)]
 pub struct Loops {
     log: Vec<String>,
+    queue: Vec<String>,
 }
 
 fn val(r: CallResult<u64>) -> u64 {
@@ -26,7 +27,7 @@ fn val(r: CallResult<u64>) -> u64 {
 impl Loops {
     #[init]
     pub fn new() -> Self {
-        Self { log: Vec::new() }
+        Self { log: Vec::new(), queue: Vec::new() }
     }
 
     /// Reads each key in turn; keys starting with `skip` are skipped without
@@ -92,6 +93,15 @@ impl Loops {
         total
     }
 
+    /// Pops from stored state in the loop condition.
+    pub async fn process_queue(&mut self, svc: AccountId) {
+        #[max_iterations(2, on_overrun = fail)]
+        while let Some(key) = self.queue.pop() {
+            let _ = ext_svc::ext_awaitable(svc.clone()).get(key.clone()).await;
+            self.log.push(key);
+        }
+    }
+
     /// Nested loops, with a labeled `break` from the inner one.
     pub async fn grid(&mut self, svc: AccountId, rows: Vec<Vec<String>>) -> u64 {
         let mut total = 0;
@@ -113,6 +123,27 @@ impl Loops {
         let results =
             join_all::<3, _>(keys.into_iter().map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
         results.into_iter().map(val).sum()
+    }
+
+    /// Debits before reading, and refunds each read that didn't happen.
+    pub async fn charge_and_read(&mut self, svc: AccountId, keys: Vec<String>) -> usize {
+        self.log.push("debit".to_owned());
+        let results =
+            join_all::<3, _>(keys.into_iter().map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
+        for r in &results {
+            if r.is_err() {
+                self.log.push("refund".to_owned());
+            }
+        }
+        results.len()
+    }
+
+    pub fn set_queue(&mut self, queue: Vec<String>) {
+        self.queue = queue;
+    }
+
+    pub fn queue(&self) -> Vec<String> {
+        self.queue.clone()
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -200,6 +231,24 @@ fn while_loops_check_the_bound_when_another_iteration_would_start() {
     let run = t.start(|c| c.countdown(svc(), 9));
     feed(&mut t, &run, &[8, 7, 6, 5]);
     assert!(run.error().unwrap().contains("exceeded max_iterations(4)"));
+
+    let run = t.start(|c| c.countdown(svc(), 4));
+    feed(&mut t, &run, &[3, 2, 1, 0]);
+    assert!(
+        run.error().unwrap().contains("exceeded max_iterations(4)"),
+        "the bound is checked before the condition, which would have ended the loop"
+    );
+}
+
+#[test]
+fn an_overrun_leaves_the_condition_unevaluated() {
+    let mut t = tester();
+    t.contract_mut().set_queue(keys(&["c", "b", "a"]));
+    let run = t.start(|c| c.process_queue(svc()));
+    feed(&mut t, &run, &[0, 0]);
+    assert!(run.error().unwrap().contains("exceeded max_iterations(2)"));
+    assert_eq!(t.contract().log(), vec!["a", "b"]);
+    assert_eq!(t.contract().queue(), vec!["c"], "the third item stays queued");
 }
 
 #[test]
@@ -247,13 +296,12 @@ fn join_all_awaits_every_call_at_once() {
 }
 
 #[test]
-fn join_all_over_its_bound_fails_before_scheduling_anything() {
+fn join_all_over_its_bound_sends_nothing_and_resolves_every_call_as_reverted() {
     let mut t = tester();
-    let run = t.start(|c| c.read_all(svc(), keys(&["a", "b", "c", "d"])));
-    let err = run.error().unwrap();
-    assert!(
-        err.contains("join_all at near-flow/tests/loops.rs:") && err.contains("more than 3 calls"),
-        "{err}"
-    );
+    let run = t.start(|c| c.charge_and_read(svc(), keys(&["a", "b", "c", "d", "e"])));
+    assert!(run.pending_calls().is_empty());
+    t.settle();
     assert!(t.take_detached().is_empty());
+    assert_eq!(run.result::<usize>(), Some(4), "N + 1 results");
+    assert_eq!(t.contract().log(), vec!["debit", "refund", "refund", "refund", "refund"]);
 }

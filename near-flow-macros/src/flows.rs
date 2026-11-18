@@ -506,7 +506,7 @@ fn expand_flow(
             &mut self,
             #[serializer(borsh)] cont: ::near_flow::__private::Continuation,
         ) {
-            let results = ::near_flow::__private::read_results(&cont.caps);
+            let results = ::near_flow::__private::read_results(&cont);
             ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
             let result = self.#resume_core(cont, results);
             ::near_flow::__private::finish_resume(&Self::#meta_const, result)
@@ -606,7 +606,7 @@ mod tests {
         let err = expand_err(quote! { let r = join_all(calls).await; Ok(a) });
         assert!(err.contains("write `join_all`'s bound"), "{err}");
         let err = expand_err(quote! { let r = join_all::<200, _>(calls).await; Ok(a) });
-        assert!(err.contains("at most 128 calls"), "{err}");
+        assert!(err.contains("at most 128 receipts"), "{err}");
         assert_eq!(expand_err(quote! { let r = join_all::<MAX, _>(calls).await; Ok(a) }), "");
     }
 

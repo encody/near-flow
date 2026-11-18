@@ -493,14 +493,15 @@ pub struct JoinAll<A, const N: usize> {
 }
 
 /// Awaits up to `N` calls in parallel: `join_all::<N, _>(calls).await` resumes
-/// with a `Vec` of their results, in order, after one receipt boundary. More
-/// than `N` calls fails the flow at the `.await`, before any is scheduled.
-/// `N` is at most 128, the receipts a callback can wait for.
+/// with a `Vec` of their results, in order, after one receipt boundary. With
+/// more than `N` calls, none is sent and the `Vec` holds `N + 1`
+/// `Err(Reverted)`, so compensation for unsent calls runs as for reverted ones.
+/// `N` times the receipts per call is at most 128, the most a callback can
+/// wait for.
 pub fn join_all<const N: usize, A: Awaitable>(calls: impl IntoIterator<Item = A>) -> JoinAll<A, N> {
-    const { assert!(N <= 128, "near-flow: `join_all` can wait for at most 128 calls") };
-    let mut calls: Vec<A> = calls.into_iter().take(N + 1).collect();
+    const { assert!(N * A::CALLS <= 128, "near-flow: `join_all` can wait for at most 128 receipts") };
+    let calls: Vec<A> = calls.into_iter().take(N + 1).collect();
     let overrun = calls.len() > N;
-    calls.truncate(N);
     JoinAll { calls, overrun }
 }
 

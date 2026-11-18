@@ -77,8 +77,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
   call (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
-  **`join_all::<N, _>(calls).await`** to a `Vec` of up to `N` (at most 128) results, all in
-  one step; more than `N` calls fails the flow at that `.await`, before any is scheduled.
+  **`join_all::<N, _>(calls).await`** to a `Vec` of up to `N` results, all in one step (`N`
+  times the receipts per call is at most 128). With more than `N` calls, none is sent and the
+  `Vec` holds `N + 1` `Err(Reverted)`, so the flow's compensation runs as usual.
   **`return call.forward()`** is a tail call (the flow's locks are released first).
   **`call.detach()`** is fire-and-forget.
 - **Loops.** A loop containing `.await` states its bound and what happens past it:
@@ -93,7 +94,11 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   The policy applies when iteration 11 would start, after iterations 1–10 committed:
   `fail` fails the flow; `break` leaves the loop and runs the code after it. `for` loops take
   at most `N + 1` items (which must be Borsh), so a flow that must not start on too many
-  checks the length before the loop. `while`, `while let`, `loop` (with `break value`),
+  checks the length before the loop; taking them consumes that much of the iterator, so a
+  `drain(..)` empties its collection. `while` and `while let` check the bound before their
+  condition, so an overrun never runs it (a `pop()` there loses nothing), and a loop whose
+  condition would have ended it after exactly `N` iterations counts as an overrun.
+  `while`, `while let`, `loop` (with `break value`),
   `continue`, labels and nested loops work. Each iteration's `.await` costs a step, so
   independent calls belong in `join_all`.
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
