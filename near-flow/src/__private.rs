@@ -359,7 +359,6 @@ pub fn into_awaitable<A: Awaitable>(a: A) -> A {
     a
 }
 
-/// The bound `a` would exceed if awaited, if any.
 pub fn resume_awaitable<A: Awaitable>(
     _witness: &Witness<A>,
     results: &mut dyn Iterator<Item = RawResult>,
@@ -751,6 +750,28 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         calls.join("; "),
         tgas(env::prepaid_gas())
     ));
+}
+
+/// A loop or `join_at_most` (`what`, with its location) reached its bound
+/// `n`: the trace says so, since anything past it is dropped silently.
+pub fn trace_bound(meta: &FlowMeta, what: &str, n: u64) {
+    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+    if crate::tester::active() {
+        crate::tester::note(format!("{what} reached its bound ({n})"));
+    }
+    if TRACE {
+        log_trace(format!("{}{what} reached its bound ({n})", prefix(meta, &current_trace())));
+    }
+}
+
+pub fn trace_join_bound<A: Awaitable, const N: usize>(
+    meta: &FlowMeta,
+    what: &str,
+    join: &crate::JoinAtMost<A, N>,
+) {
+    if join.len() == N {
+        trace_bound(meta, what, N as u64);
+    }
 }
 
 // ---------------------------------------------------------------------------

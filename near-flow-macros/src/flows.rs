@@ -617,6 +617,8 @@ mod tests {
         let err = expand_err(quote! { let r = join_at_most::<200, _>(calls).await; Ok(a) });
         assert!(err.contains("at most 128 receipts"), "{err}");
         assert_eq!(expand_err(quote! { let r = join_at_most::<MAX, _>(calls).await; Ok(a) }), "");
+        let err = expand_err(quote! { let j = join_at_most::<3, _>(calls); let r = j.await; Ok(a) });
+        assert!(err.contains("await a `join!` or `join_at_most` where it's built"), "{err}");
     }
 
     #[test]

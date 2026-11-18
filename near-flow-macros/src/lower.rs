@@ -148,6 +148,9 @@ struct Lowerer<'a> {
     meta: &'a TokenStream,
     /// The contract's default result length cap (`Option<usize>` tokens).
     cap: &'a TokenStream,
+    /// Locals initialized with a `join!` or `join_at_most`, which must be
+    /// awaited where they're built.
+    stored_joins: HashSet<String>,
 }
 
 fn witness(id: usize) -> Ident {
@@ -479,6 +482,16 @@ impl<'a> Lowerer<'a> {
 
         let operand_span = operand.span();
         let await_location = crate::analysis::location(operand_span);
+        if let Expr::Path(p) = &operand {
+            if p.path.get_ident().is_some_and(|i| self.stored_joins.contains(&i.to_string())) {
+                self.errors.push(syn::Error::new_spanned(
+                    &operand,
+                    "near-flow: await a `join!` or `join_at_most` where it's built, \
+                     `join_at_most::<N, _>(calls).await`, so the gas plan sees its calls",
+                ));
+            }
+        }
+        let meta = self.meta;
         let calls_check = match crate::hints::join_at_most_bound(&operand) {
             Some(Err(e)) => {
                 self.errors.push(e);
@@ -491,7 +504,8 @@ impl<'a> Lowerer<'a> {
                         "near-flow: `join_at_most` can wait for at most 128 receipts (the most a callback can wait for)",
                     ));
                 }
-                TokenStream::new()
+                let at = format!("join_at_most at {await_location}");
+                quote!(::near_flow::__private::trace_join_bound(&#meta, #at, &__flow_call);)
             }
             None => {
                 let planned = crate::hints::awaited_calls(&operand).len();
@@ -648,12 +662,18 @@ impl<'a> Lowerer<'a> {
 
         let mut body_scope = Scope { vars: head_inputs.clone() };
         let mut code = self.restore(&head_inputs);
+        let meta = self.meta;
+        let at = format!("loop at {}", crate::analysis::location(span));
+        let reached = quote!(::near_flow::__private::trace_bound(&#meta, #at, #count_tokens););
         // First, so that a loop at its bound never evaluates its condition.
-        let check_count = quote!(if #iter >= #count_tokens { #to_exit });
+        let check_count = quote!(if #iter >= #count_tokens { #reached #to_exit });
         match &kind {
             LoopKind::For(pat, _) => {
                 code.extend(quote! {
-                    let ::core::option::Option::Some(#pat) = #items.pop() else { #to_exit };
+                    let ::core::option::Option::Some(#pat) = #items.pop() else {
+                        if #iter >= #count_tokens { #reached }
+                        #to_exit
+                    };
                 });
                 let ids = self.declare_all(&pattern_bindings(pat), &mut body_scope);
                 code.extend(self.binds(&ids));
@@ -849,6 +869,29 @@ fn take_bound(attrs: &mut Vec<syn::Attribute>, loop_span: Span) -> syn::Result<B
     Ok(Bound { count })
 }
 
+/// Locals bound directly to a `join!(..)` or `join_at_most(..)`.
+fn stored_joins(body: &syn::Block) -> HashSet<String> {
+    struct Finder(HashSet<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_local(&mut self, l: &'ast syn::Local) {
+            if let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &l.init) {
+                let join = match &*init.expr {
+                    Expr::Macro(m) => m.mac.path.segments.last().is_some_and(|s| s.ident == "join"),
+                    e => crate::hints::join_at_most_bound(e).is_some(),
+                };
+                if join {
+                    self.0.insert(p.ident.to_string());
+                }
+            }
+            syn::visit::visit_local(self, l);
+        }
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut f = Finder(HashSet::new());
+    syn::visit::visit_block(&mut f, body);
+    f.0
+}
+
 /// The span of a `break value` that leaves the loop labeled `label` (or the
 /// unlabeled loop whose body is `body`).
 fn break_value(body: &syn::Block, label: Option<&syn::Label>) -> Option<Span> {
@@ -982,6 +1025,7 @@ fn run_pass<'a>(
         rw,
         meta,
         cap,
+        stored_joins: stored_joins(body),
     };
     let entry = l.alloc_segment();
     rw.segment.set(entry);

@@ -215,6 +215,9 @@ fn a_for_loop_runs_its_first_n_items() {
         Some("total 6"),
         "the code after the loop runs"
     );
+    let bound =
+        |l: &String| l.contains("loop at near-flow/tests/loops.rs:") && l.contains("reached its bound (3)");
+    assert!(t.trace().iter().any(bound), "{:#?}", t.trace());
 }
 
 #[test]
@@ -296,4 +299,13 @@ fn join_at_most_sends_only_the_first_n_calls() {
     t.settle();
     assert_eq!(run.result::<usize>(), Some(3));
     assert_eq!(t.contract().log(), vec!["debit", "refund"]);
+    let bound = |l: &&String| l.contains("join_at_most at") && l.contains("reached its bound (3)");
+    assert_eq!(t.trace().iter().filter(bound).count(), 1, "{:#?}", t.trace());
+
+    let run = t.start(|c| c.read_all(svc(), keys(&["a", "b"])));
+    run.resolve(0, Ok(json!(1)));
+    run.resolve(1, Ok(json!(1)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(2));
+    assert_eq!(t.trace().iter().filter(bound).count(), 1, "two calls are under the bound");
 }

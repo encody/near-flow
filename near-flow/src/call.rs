@@ -505,6 +505,17 @@ pub fn join_at_most<const N: usize, A: Awaitable>(calls: impl IntoIterator<Item 
     JoinAtMost { calls: calls.into_iter().take(N).collect() }
 }
 
+impl<A, const N: usize> JoinAtMost<A, N> {
+    /// How many calls it sends.
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+}
+
 impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
     type Output = Vec<A::Output>;
     const CALLS: usize = 0;

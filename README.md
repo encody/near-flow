@@ -79,7 +79,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
   **`join_at_most::<N, _>(calls).await`** to a `Vec` of the results of the first `N` calls,
   all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
-  is not a concurrency limit. `N` times the receipts per call is at most 128.
+  is not a concurrency limit. `N` times the receipts per call is at most 128, and the budget
+  covers all `N` calls however many are sent. Write it in the `.await` itself.
   **`return call.forward()`** is a tail call (the flow's locks are released first).
   **`call.detach()`** is fire-and-forget.
 - **Loops.** A loop containing `.await` states how many times it may run, and stops there:
@@ -98,6 +99,11 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `continue`, labels and nested loops work; a bounded loop has no value (`break value`), since
   it may stop at its bound. Each iteration's `.await` costs a step, so independent calls belong
   in `join_at_most`.
+
+  Stopping at a bound is silent, and a `for` loop or `join_at_most` drops what's past it
+  (`drain(..)` empties its collection), so check the length first wherever dropping would be
+  wrong. Reaching a bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`,
+  with the `trace` feature and in `FlowTester::trace`).
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).
