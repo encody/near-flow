@@ -20,6 +20,8 @@ A flow carrying an `Order` across an `.await` hashes the same before and after t
 
 The rule from ADR 0001 is that a code change is never assumed compatible. Deciding which changes outside a flow can affect it would need exactly the judgement that rule avoids.
 
+The hash is a backstop, not the upgrade mechanism: draining before a deploy is (ADR 0001, Upgrades). It decides what happens when a continuation meets other code anyway: a deploy that skipped the drain, a flow that outlasted it (a stuck flow ages out of `is_complete` but its receipt may still run), or v0.3's long waits. Without it, new code runs on old bytes and may commit state from wrong values; with it, the resume fails and the finalizer releases the flow's locks. Because it only matters when a drain was bypassed, a best-effort hash is enough.
+
 ## Prior art
 
 - **Durable execution pins runs to a whole build, not a function.** Temporal's worker versioning routes each workflow run to workers with the build ID it started on, and recommends a git commit SHA as that ID ([Temporal versioning](https://mintlify.com/temporalio/temporal/advanced/versioning)). ADR 0001 already follows this family. Its identity is the build, which is what this ADR adopts.
@@ -41,8 +43,10 @@ The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`)
 
 - every `.rs` file under `src/`, skipping hidden files and directories, and `build.rs` if present;
 - `Cargo.toml` and `flow-gas.lock`;
-- the `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit;
-- for each path dependency, found through `Cargo.toml` and the workspace's `Cargo.toml`, the same files: `.rs` sources under its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
+- the workspace root's `Cargo.toml`, whose profiles change behaviour (`overflow-checks` decides whether arithmetic panics or wraps) and whose `[patch]` sections redirect dependencies;
+- `.cargo/config.toml` in the package and in each directory above it up to the workspace root, which can also set profiles, `[patch]` and `rustflags`. It is named explicitly, so the rule that skips hidden directories doesn't apply;
+- the whole `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit. A workspace shares one lockfile, so a dependency change in any member, a test crate's included, changes the hash; trimming it to the contract's own dependency graph would mean parsing and walking the lockfile, for no more than fewer needless rejections at a deploy that drains anyway;
+- for each path dependency, and each `[patch]` that points to a path, found through the manifests above, the same files: `.rs` sources under its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
 
 It also hashes which of the crate's own features are enabled. Features are passed on the command line, not in files, so the generated code combines the macro's hash with one `cfg!(feature = "..")` per feature declared in `Cargo.toml`, in a `const` expression.
 
@@ -56,7 +60,7 @@ The hash is compiled into the Wasm, so a reproducible build (cargo-near's, verif
 - **Line endings are normalized** to LF before hashing, since git's `autocrlf` checks the same commit out differently per platform. This is the only normalization.
 - **Paths are relative and use `/`**: each file is named relative to its package, and each path dependency relative to the workspace root, so where and on which OS the repository is checked out doesn't matter.
 
-A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked file in `src/`, and asserts the two `SCHEMA_HASH`es are equal.
+A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked editor backup (`src/lib.rs~`) and `.DS_Store` in `src/`, and asserts the two `SCHEMA_HASH`es are equal.
 
 Each flow's `SCHEMA_HASH` is then the hash of the crate hash, the `#[flows(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
 
@@ -70,16 +74,24 @@ const _: &[u8] = include_bytes!("/abs/path/to/src/orders.rs");
 
 which makes Cargo track the file. An unused `const` is not emitted into the Wasm, so this costs nothing in the contract. (`proc_macro::tracked_path` would do this directly once it is stable.)
 
+Cargo can only track files the macro already read. Adding a `.rs` file that no `mod` refers to, or deleting one, therefore leaves an incremental build with the old hash while a clean build gets a new one. That can't miss a code change: a file only becomes code through a `mod` line in a file that is already tracked, and editing that file re-runs the macro, which then reads the new one. So the difference is limited to files that aren't part of the build, and release builds should be clean, as cargo-near's reproducible builds are.
+
 ### What is not hashed
 
 - **The toolchain.** As ADR 0001 decided, a compiler upgrade alone rejects nothing: Borsh encodings don't depend on it.
-- **Files outside the source closure**: tests, examples, benches, documentation. They don't reach the contract's Wasm.
+- **Files outside the source closure**: tests, examples, benches, documentation. They don't reach the contract's Wasm. Their dependencies do reach the shared `Cargo.lock`, which is hashed whole.
 - **The contract's Cargo version.** Most contracts don't bump it between deploys, and when it does change it says nothing the sources don't.
 
 ### What it misses
 
 - **Files pulled in from outside the hashed directories** by `#[path = ".."]` modules, `include!`, `include_str!` or `include_bytes!`. Finding them would mean parsing every source file.
 - **Sources generated into `OUT_DIR`** are not read, but they come from `build.rs` and its inputs, which are hashed when they are inside the package.
+- **Build settings from the command line or environment**: dependency features (`--features near-sdk/..`), `RUSTFLAGS` and `CARGO_PROFILE_*` variables. Only the crate's own features are hashed.
+- **Per-machine Cargo config**: `$CARGO_HOME/config.toml` and config files above the workspace root. Hashing them would make the hash differ between machines building the same commit.
+
+### The gas lockfile keeps its own keys
+
+`flow-gas.lock` is hashed into `SCHEMA_HASH`, and its entries are keyed by each step's `layout_hash`, which covers only that step's own code. Writing the lockfile therefore doesn't change the keys it was written under. Keying entries by `SCHEMA_HASH` instead would make every profiling run change the keys it writes, so profiling would never settle.
 
 ## Consequences
 
