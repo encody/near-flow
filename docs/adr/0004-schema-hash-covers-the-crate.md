@@ -39,14 +39,24 @@ The hash is **best-effort**: it covers the source as Cargo's files lay it out, f
 
 The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`):
 
-- every file under `src/`, and `build.rs` if present;
+- every `.rs` file under `src/`, skipping hidden files and directories, and `build.rs` if present;
 - `Cargo.toml` and `flow-gas.lock`;
 - the `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit;
 - for each path dependency, found through `Cargo.toml` and the workspace's `Cargo.toml`, its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
 
 It also hashes which of the crate's own features are enabled. Features are passed on the command line, not in files, so the generated code combines the macro's hash with one `cfg!(feature = "..")` per feature declared in `Cargo.toml`, in a `const` expression.
 
-Files are hashed as bytes, sorted by path relative to their package. Nothing is normalized: a changed comment changes the hash. That is the cost of not judging which changes matter.
+Files are hashed as bytes, sorted by path. A changed comment changes the hash: that is the cost of not judging which changes matter.
+
+### Reproducibility
+
+The hash is compiled into the Wasm, so a reproducible build (cargo-near's, verified through NEP-330) only reproduces if the hash depends on nothing but the build's committed inputs. Two checkouts of the same commit must hash the same. Three rules ensure it:
+
+- **Only files the build can read are hashed**: `.rs` sources and the named manifests, not editor backups, `.DS_Store` or other clutter. An untracked `.rs` file in a developer's `src/` still counts; a verified deploy is built from the committed snapshot, which doesn't have it.
+- **Line endings are normalized** to LF before hashing, since git's `autocrlf` checks the same commit out differently per platform. This is the only normalization.
+- **Paths are relative and use `/`**: each file is named relative to its package, and each path dependency relative to the workspace root, so where and on which OS the repository is checked out doesn't matter.
+
+A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked file in `src/`, and asserts the two `SCHEMA_HASH`es are equal.
 
 Each flow's `SCHEMA_HASH` is then the hash of the crate hash, the `#[flows(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
 
@@ -82,7 +92,8 @@ which makes Cargo track the file. An unused `const` is not emitted into the Wasm
 
 - **Hash only the flow's code (ADR 0001).** Misses carried types and everything else defined outside the flow.
 - **A layout hash from `#[derive(MaxBorshSize)]`.** Precise: only changes to carried types would reject flows. It misses hand-written `BorshSerialize` impls whose logic changes while their fields don't, helper functions, constants and dependencies.
-- **A git commit SHA** (as `vergen` or `built` embed, and Temporal recommends for build IDs). It misses uncommitted changes and isn't available when building outside a checkout, such as from a source archive.
+- **A git commit SHA** (as `vergen` or `built` embed, and Temporal recommends for build IDs). It changes with every commit, including ones that touch nothing the contract builds from, misses uncommitted changes, and isn't available outside a checkout, such as from a source archive.
+- **Git tree hashes** for the crate and its path dependencies. They would handle untracked files, line endings and paths for free, but still need a dirty-tree fallback, a fallback when there's no checkout, and either a `git` binary or a git library in the proc macro. The file walk with three reproducibility rules is simpler.
 - **The contract's Cargo version.** Not bumped reliably, so it misses most of what it would be for.
 - **The deployed Wasm's hash.** Complete, but a contract can't read its own code hash, so it would need a post-build step that patches the hash into the Wasm. It would also make a compiler upgrade, or a non-reproducible rebuild, reject flows.
 - **Parsing the sources to follow `#[path]` modules and `include!`s.** Complete where this ADR is best-effort, at the cost of a Rust parser and a parse of every file on every build, to catch layouts that mostly arise from deliberately working around the hash.
@@ -98,3 +109,4 @@ which makes Cargo track the file. An unused `const` is not emitted into the Wasm
 1. The source-closure walk, the feature hash and the `include_bytes!` tracking in `#[flows]`.
 2. `SCHEMA_HASH` combines them with ADR 0003's parts.
 3. A test that changing a file outside the flow, such as a carried type, makes a continuation from the old build fail with "started by other code".
+4. The two-checkout reproducibility test.
