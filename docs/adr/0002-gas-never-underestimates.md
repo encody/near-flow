@@ -44,9 +44,18 @@ The profiler stops treating a receipt as one number. In profile builds, the macr
 - each early exit: `?`, `return`, and a failing loop overrun;
 - each bounded loop's head, and the path of an iteration that reaches `continue` without an `.await`.
 
-Regions nest. The lockfile records, per region, the worst cost observed for the region's own code, excluding its child regions, plus each receipt's **overhead**: its `gas_burnt` minus the regions it ran, which covers function call fees, contract loading, `#[near]`'s wrapper and scheduling.
+Regions nest. The lockfile records, per region, the worst cost observed for the region's own code, excluding its child regions.
 
-The planner already composes segments across `.await`s. It now composes inside receipts too: a sequence adds up, a branch takes its costliest arm, an exit counts the code before it plus the exit, and a skip path counts once per remaining iteration. A receipt's bound is its worst overhead plus its worst composed path.
+`used_gas()` counts gas attached to the promises a region creates, which `gas_burnt` doesn't. near-flow knows what it attaches to its own calls and subtracts it; gas attached by near-sdk builder calls inside step code stays in the region's figure, which overestimates (the planner also reserves that call's gas separately) but never underestimates.
+
+A receipt's **overhead**, its cost outside the regions, is not one number and is not derived by subtracting regions from `gas_burnt`: with attached gas in the regions, that difference comes out low or negative. It is built from parts instead:
+
+- the fees the protocol charges before and around execution (the function call base, per byte of arguments, contract loading per byte of Wasm) are computed from the protocol's cost config, at the sizes C bounds;
+- near-flow's own work in the receipt (`#[near]`'s wrapper, loading and storing the continuation, scheduling each call, returning a value) is a set of regions like the user's, and the ones that depend on size are charged by size against C's caps.
+
+The planner already composes segments across `.await`s. It now composes inside receipts too: a sequence adds up, a branch takes its costliest arm, an exit counts the code before it plus the exit, and a skip path counts once per remaining iteration. A receipt's bound is its overhead plus its worst composed path.
+
+**Self-check.** For every receipt the tests ran, the profiler composes the bound for the path that receipt took and compares it with the receipt's `gas_burnt`. A bound below an observation means the model is missing a cost; profiling fails and names the receipt.
 
 So the tests no longer have to take the worst path, only to **reach every region once**. Three arms each reached once by a different test bound the step as well as a test that took the costliest one.
 
@@ -64,6 +73,8 @@ These become errors in a wasm build that reads a lockfile (they were warnings, o
 
 Each error names the region and gives two fixes: a test that reaches it, or a `gas_hint!`/`gas_override!` inside it, which then stands in for the measurement. Regions that diverge (`panic!`, `unreachable!`, `env::panic_str`) need neither: their receipt reverts.
 
+An override is the user's to set, including below the measurement. One below the lockfile's bound for the same site gives a compile warning naming both figures, so the underestimate is stated rather than hidden.
+
 The `near_flow::config` defaults remain only for `#[flows(gas = "manual")]`, where every call already needs a hint or override.
 
 ### C. Size-dependent costs are bounded by caps
@@ -73,11 +84,18 @@ Every cost that grows with a byte count gets a cap that makes it bounded, and th
 | Size | Cap | When exceeded |
 | --- | --- | --- |
 | Result | `max_result_len` (exists; 16 KiB default) | `Unreadable::TooLong` (exists) |
-| Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails at that `.await`, before scheduling anything, like a `join_all` overrun |
-| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default, overridable per call | As for continuations |
+| Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails at that `.await` (below) |
+| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default, overridable per call | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`, as a `join_all` overrun does (ADR 0001, Loops) |
 | Contract state (`STATE`) | none: see below | — |
 
-The cost of a size is its per-byte host costs, from the protocol's cost config, plus decoding and encoding. Decoding has no protocol price, so the profiler measures it as a region (A) and records the **largest gas per byte it observed**, never a fitted line that passes below an observation. For linear decoders like Borsh and JSON, the largest ratio is an upper bound at any size.
+**Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. Failing at the `.await` commits what the step did before it, so the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. Otherwise the flow fails at the `.await`, after the step's work has committed; the compile-time check gives a warning naming the unbounded locals, so the risk is visible where the flow is written.
+
+The cost of a size is its per-byte host costs, from the protocol's cost config, plus decoding and encoding. Decoding has no protocol price, so it is a region (A) with two recorded parts, chosen so that the line they give lies above every observation:
+
+- a **fixed** part: the largest cost observed at small sizes;
+- a **per-byte** part: the largest marginal cost between observations at different sizes, and never below near-flow's calibrated ceiling for the codec (Borsh, JSON), measured in near-flow's own CI on shapes that are costly per byte, such as arrays of one-digit numbers.
+
+A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byte result is 0.05 Tgas per byte, about 800 Tgas at the 16 KiB cap. Decoders like Borsh and JSON are linear in their input, so the line is an upper bound at any size up to the cap.
 
 The budget and the compile-time 1 PGas check use the caps. Each resume's reservation uses the actual sizes, known when it is scheduled, so the gas a receipt actually holds stays close to what it needs.
 
@@ -95,8 +113,10 @@ The budget and the compile-time 1 PGas check use the caps. Each resume's reserva
 After each step and finalizer, near-flow compares `env::used_gas()` with that receipt's reservation. Above 90% (configurable), it logs one line:
 
 ```text
-near-flow: flow 17 (`withdraw`) step 2 used 93% of its reserved 4.1 Tgas
+near-flow: withdraw 7f3a…: step 2 used 93% of its reserved 4.1 Tgas
 ```
+
+The prefix is the debug trace's (`near-flow: <flow> <trace id>:`), so both are found by one search; without the `trace` feature, the flow id stands in for the trace id.
 
 This is the only check that sees mainnet's data. It costs one host call per receipt and one log line only when triggered, and it catches growth (state, callee changes, inputs larger than tested) before it becomes an out-of-gas failure.
 
@@ -124,14 +144,16 @@ These remain empirical: tests plus hints, with E as the safety net. The README l
 
 - **Static worst-case analysis of the Wasm.** It would bound instruction counts without tests, but loops and host calls whose cost depends on data (storage, decoding) have no static bound without the same caps and hints, and it would have to be redone for each compiler output. A–C get the same guarantee for the code near-flow controls, with far less machinery.
 - **Branch coverage instead of regions.** Requiring coverage of every branch still leaves the worst path untested; regions turn coverage into a bound.
-- **Fitting a line to sizes.** A least-squares line passes below some observations. The largest observed ratio does not.
+- **Fitting a line to sizes.** A least-squares line passes below some observations. A fixed part and a per-byte part, each the worst observed, give a line above all of them.
+- **The largest observed cost per byte.** Never below an observation, but small inputs give huge ratios: one 10-byte decode can make the bound at the cap hundreds of Tgas.
 - **Attaching the protocol maximum.** It guarantees nothing about a single receipt's share and makes flows uncallable from other contracts.
 
 ## Open questions
 
 - [ ] Should a loop without `.await` in step code need a bound (`#[max_iterations]` or a hint) when it iterates a carried or stored collection? It is the commonest remaining unbounded cost.
+- [ ] Should carried locals of unbounded size be an error instead of a warning, given that an oversized continuation fails after its step has committed?
 - [ ] Is 25% the right default headroom for `STATE`, or should the contract declare a maximum state size instead?
-- [ ] Does `env::used_gas()` include contract loading and the function call's fees? A's overhead term covers them either way; the answer decides whether it can be computed per receipt or must be measured separately.
+- [ ] What exactly does `env::used_gas()` count: contract loading, the function call's fees, gas attached to created promises, their send fees? A computes overhead from protocol fees and subtracts near-flow's own attachments, so the answer decides which terms are counted twice (an overestimate) and which the self-check must catch.
 
 ## Rollout
 
