@@ -70,29 +70,32 @@ The continuation's size is derived from its type, not listed field by field, so 
 
 ```rust
 #[derive(BorshSerialize, MaxBorshSize)]
-pub struct Continuation<V, const CALLS: usize> {
+pub struct Continuation<V, const CALLS: usize, const LABELS: usize, const NOTES: usize> {
     pub flow: u64,
     pub step: u16,
     pub schema: [u8; 8],
     pub reserve: u64,
-    pub vars: V,                               // the carried locals
-    pub caps: BoundedVec<u32, CALLS>,          // a result cap per awaited call
-    pub trace: Traced<TraceId>,
-    pub labels: Traced<BoundedVec<Label, CALLS>>,
-    pub notes: Traced<BoundedVec<Note, MAX_NOTES>>,
+    pub vars: V,                          // the carried locals
+    pub caps: BoundedVec<u32, CALLS>,     // a result cap per awaited call
+    pub trace: BoundedString<TRACE_ID_LEN>,
+    pub labels: BoundedVec<Label, LABELS>,
+    pub unlabelled: u16,                  // calls past the first LABELS
+    pub notes: BoundedVec<Note, NOTES>,
+    pub dropped_notes: u16,
 }
 ```
 
 - **`V` is `Carried<(A, B, ..)>`**, which encodes the locals as they are stored today, one length-prefixed blob each. Its bound is the count's prefix plus `4 + T::MAX_BORSH_SIZE` per local.
 - **`CALLS`** is the call count the macro plans for that `.await`, the same figure it gives `check_calls`, so each `.await` pays only for its own calls.
-- **`Traced<T>`** is `T` with the `trace` feature and `()` without it, so plain builds' bound doesn't include trace data.
-- **Labels and notes are bounded types**: a `Label` is the callee's account id and a method name truncated to 64 bytes, and a `Note` is at most a trace line (512 bytes). At most `MAX_NOTES` notes are carried; the rest are dropped and counted in the next one.
+- **The trace fields are present in every build**, empty without the `trace` feature (4 bytes each). Both builds therefore encode the same layout, so toggling `trace` on a redeploy changes nothing a flow in flight reads, and the bound reserves the trace fields' maximum in every build, as `__flow_note`'s gas is: a flow that fits without `trace` fits with it.
+- **Trace data is small, since every build pays for its bound.** A `Label` is the callee's account id and a method name truncated to 64 bytes, about 140 bytes. Only the first `LABELS` calls of an `.await` are labelled, `min(CALLS, trace_labels)`, and the trace line names the rest as a count (`+120 more`). A `Note` is at most a trace line (512 bytes); at most `trace_notes` are carried, and the next trace line reports how many were dropped.
+- **Both limits are the contract's to set:** `#[flows(trace_labels = 8, trace_notes = 4)]` are the defaults, which reserve about 1.1 KiB and 2 KiB of the continuation in every build.
 
 Each `.await` then checks one expression:
 
 ```rust
 fn __flow_fits<A: MaxBorshSize, B: MaxBorshSize>(_: &A, _: &B) {
-    const { assert!(Continuation::<Carried<(A, B)>, PLANNED>::MAX_BORSH_SIZE <= MAX_CONTINUATION_LEN, "..") };
+    const { assert!(Continuation::<Carried<(A, B)>, PLANNED, LABELS, NOTES>::MAX_BORSH_SIZE <= MAX_CONTINUATION_LEN, "..") };
 }
 ```
 
@@ -102,7 +105,7 @@ Like ADR 0001's `check_calls`, the `const` assertion fires only on a full build.
 - the typed and raw forms encode the same value to identical bytes;
 - a continuation filled to every bound encodes to exactly `MAX_BORSH_SIZE` bytes, so the derive can't underestimate.
 
-**The derived bound is a real constraint.** In a trace build, a `join_at_most::<128, _>` carries 128 labels of about 140 bytes, more than the 16 KiB default cap, so it doesn't compile. Reaching the error is the check working: the fix is a smaller join, a larger `max_continuation_len`, or a build without `trace`.
+**The derived bound is a real constraint, and the same in every build.** With the defaults, a `join_at_most::<128, _>` reserves 128 result caps and 8 labels, well under the 16 KiB cap. Raising `trace_labels` to 128 would reserve about 18 KiB and fail to compile with or without `trace`; the fix is a lower limit or a larger `max_continuation_len`.
 
 **The same rule applies to every message near-flow encodes**: resume and finalizer arguments, `FlowOutcome` and `__flow_note`'s arguments each derive their bound, which ADR 0002's argument caps then use instead of a figure kept by hand. Where a message embeds a user value, such as a flow's return value, its bound comes from that type when it implements the trait, and from ADR 0002's cap otherwise.
 
@@ -128,6 +131,8 @@ A flow taking `orders: Vec<Order>` and carrying it can take `orders: BoundedVec<
 - **Keep the warning (ADR 0002 as written).** It leaves the commit-then-fail case reachable with nothing more than a warning.
 - **Borsh's `max_serialized_size::<T>()`.** It exists, built on `BorshSchema`, but it is a runtime function behind an unstable feature, it can't be used in a const assertion, and it reports `Vec` and `String` as unbounded, so wrappers would be needed anyway.
 - **Parity's `MaxEncodedLen` and `bounded-collections`.** The same design for SCALE, which Substrate uses to bound storage and proof size, and the precedent for this ADR. Its bounds are SCALE's and its collections carry type-level `Get<u32>` bounds; a Borsh crate with const generics fits NEAR better.
+- **Trace fields typed `()` in plain builds.** Plain builds would reserve nothing for trace data, but turning on `trace` could then stop a flow compiling, exactly when someone wants to debug it, and toggling it on a redeploy would change the encoding without changing the schema hash.
+- **Labelling every call.** 128 labels are about 18 KiB, over the default cap, and every build reserves for them.
 - **Adding a hand-kept overhead figure for near-flow's own fields.** Every new field would need remembering in a separate sum, and one forgotten field makes the bound an underestimate. Deriving the bound from `Continuation`'s type makes an unbounded field a compile error in near-flow itself.
 - **Checking sizes at run time before the step's first side effect.** The values don't exist yet when the step starts.
 - **Panicking at the `.await` instead of failing the flow.** That reverts the step's own work, but earlier steps stay committed and their compensation still doesn't run.
@@ -143,5 +148,5 @@ A flow taking `orders: Vec<Order>` and carrying it can take `orders: BoundedVec<
 
 1. The crate: trait, derive, impls for std and near-sdk types, the four wrappers.
 2. near-flow: implement the trait for its own types, `Undecodable { len }`, bounded `for` buffers and `join_at_most` results, `stash`'s bound, the opt-out.
-3. `Continuation<V, CALLS>` and near-flow's other messages derive their bounds, with bounded labels and notes and `Traced` fields; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion.
+3. `Continuation<V, CALLS, LABELS, NOTES>` and near-flow's other messages derive their bounds; trace fields in every build, with `trace_labels` and `trace_notes`; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion.
 4. ADR 0002's C charges decoding at the continuation's bound when every local is bounded.
