@@ -20,6 +20,10 @@ struct Args {
     /// A receipt using more than this percentage of its reservation is
     /// reported, in production too.
     report_gas_above_percent: u8,
+    /// The most calls an `.await` labels in traces, and notes a continuation
+    /// carries. Every build reserves room for them.
+    trace_labels: u8,
+    trace_notes: u8,
     /// Every argument but [`UNHASHED_ARGS`], as `key = value` sorted by
     /// key: they are part of `SCHEMA_HASH`, but not their order or how a
     /// number is written.
@@ -27,7 +31,8 @@ struct Args {
 }
 
 const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `unprofiled`, \
-                             `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>` or `schema_version = <n>`";
+                             `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>`, \
+                             `trace_labels = <n>`, `trace_notes = <n>` or `schema_version = <n>`";
 
 /// `#[flows(max_result_len = N, unprofiled, warn_prepaid_gas_above = T,
 /// report_gas_above_percent = P, schema_version = N)]`, all
@@ -41,6 +46,8 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             crate::gas::tgas(500 * crate::gas::TGAS),
         ),
         report_gas_above_percent: 90,
+        trace_labels: 8,
+        trace_notes: 4,
         text: String::new(),
     };
     let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
@@ -87,6 +94,14 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                     lit.span(),
                     "near-flow: `report_gas_above_percent` is a percentage, 1 to 100",
                 ));
+            }
+        } else if key == "trace_labels" || key == "trace_notes" {
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            let n: u8 = lit.base10_parse()?;
+            if key == "trace_labels" {
+                args.trace_labels = n;
+            } else {
+                args.trace_notes = n;
             }
         } else if key == "schema_version" {
             // Only checked here: like the other arguments, it reaches
@@ -308,6 +323,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
 struct FlowSig {
     params: Vec<Param>,
+    /// Parameters marked `#[flow::unbounded]`.
+    unbounded: Vec<String>,
     /// Parameters as written for the entry method (minus `mut`).
     entry_params: Vec<TokenStream>,
     ret: Type,
@@ -325,6 +342,7 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
     }
     let mut params = Vec::new();
     let mut entry_params = Vec::new();
+    let mut unbounded = Vec::new();
     let mut inputs = sig.inputs.iter();
     match inputs.next() {
         Some(FnArg::Receiver(r)) if r.reference.is_some() && r.mutability.is_some() => {}
@@ -357,7 +375,11 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
             mutable: pi.mutability.is_some(),
             ty: (*pt.ty).clone(),
         });
-        let attrs = &pt.attrs;
+        let (marks, attrs): (Vec<&syn::Attribute>, Vec<&syn::Attribute>) =
+            pt.attrs.iter().partition(|a| is_unbounded(a));
+        if !marks.is_empty() {
+            unbounded.push(pi.ident.to_string());
+        }
         let ident = &pi.ident;
         let ty = &pt.ty;
         entry_params.push(quote!(#(#attrs)* #ident: #ty));
@@ -370,7 +392,41 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
         Some((ok, err)) => (ok, Some(err)),
         None => (ret.clone(), None),
     };
-    Ok(FlowSig { params, entry_params, ret, ok_ty, err_ty })
+    Ok(FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty })
+}
+
+/// `#[flow::unbounded]`.
+fn is_unbounded(a: &syn::Attribute) -> bool {
+    let segs: Vec<String> = a.path().segments.iter().map(|s| s.ident.to_string()).collect();
+    segs == ["flow", "unbounded"]
+}
+
+/// Removes `#[flow::unbounded]` from the body's `let`s, returning the names
+/// they bind.
+fn take_unbounded_lets(block: &mut syn::Block) -> Vec<String> {
+    struct Strip(Vec<String>);
+    impl syn::visit_mut::VisitMut for Strip {
+        fn visit_local_mut(&mut self, local: &mut syn::Local) {
+            let before = local.attrs.len();
+            local.attrs.retain(|a| !is_unbounded(a));
+            if local.attrs.len() != before {
+                let mut names = Names(Vec::new());
+                syn::visit::Visit::visit_pat(&mut names, &local.pat);
+                self.0.extend(names.0);
+            }
+            syn::visit_mut::visit_local_mut(self, local);
+        }
+    }
+    struct Names(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+            self.0.push(p.ident.to_string());
+            syn::visit::visit_pat_ident(self, p);
+        }
+    }
+    let mut strip = Strip(Vec::new());
+    syn::visit_mut::VisitMut::visit_block_mut(&mut strip, block);
+    strip.0
 }
 
 /// `Result<T, E>` (by last path segment) → `(T, E)`.
@@ -475,13 +531,13 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
 fn expand_flow(
     mut f: ImplItemFn,
     args: &Args,
-    opts: &FlowOpts,
+    flow_opts: &FlowOpts,
     lockfile: Option<&near_flow_profile::Lockfile>,
     schema_base: &str,
     self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
-    let (cap, unprofiled) = (&args.cap, opts.unprofiled);
-    let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
+    let (cap, unprofiled) = (&args.cap, flow_opts.unprofiled);
+    let FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
         if a.path().is_ident("result_serializer") {
             return Err(syn::Error::new(
@@ -509,7 +565,18 @@ fn expand_flow(
     let meta_path = quote!(Self::#meta_const);
     let rw = Rewriter::new(ok_ty.to_token_stream());
     let prefix = format!("__FLOW_{upper}_");
-    let lowered = lower(&params, &f.block, &rw, &meta_path, cap, &prefix)?;
+    let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
+    let mut block = f.block.clone();
+    unbounded.extend(take_unbounded_lets(&mut block));
+    let opts = crate::lower::Options {
+        meta: &meta_path,
+        cap,
+        prefix: &prefix,
+        trace_labels: args.trace_labels,
+        trace_notes: args.trace_notes,
+        unbounded: &unbounded,
+    };
+    let lowered = lower(&params, &block, &rw, &opts)?;
     let name_str = name.to_string();
     // Without a lockfile, every site is a gap, as with an empty one. An
     // unprofiled flow has no gaps: it is planned from the defaults.
@@ -535,7 +602,7 @@ fn expand_flow(
     let step_gas = gas.step_gas(&names);
     let budget = gas.budget(&names);
     // An unprofiled flow's declared minimum raises its budget, never lowers it.
-    let budget = match &opts.min_prepaid_gas {
+    let budget = match &flow_opts.min_prepaid_gas {
         Some(min) => {
             let min = as_gas(&min.to_token_stream());
             quote!(::near_flow::__private::gas_max(#budget, #min))
@@ -618,7 +685,8 @@ fn expand_flow(
         )
     };
 
-    let report_gas_above_percent = args.report_gas_above_percent;
+    let (report_gas_above_percent, trace_labels, trace_notes) =
+        (args.report_gas_above_percent, args.trace_labels, args.trace_notes);
     let entry_location = crate::analysis::location(f.sig.ident.span());
     let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
     let exits = rw.exits.borrow().clone();
@@ -693,6 +761,8 @@ fn expand_flow(
             bounds: &[#(#bound_labels),*],
             report_gas_above_percent: #report_gas_above_percent,
             unprofiled: #unprofiled,
+            trace_labels: #trace_labels,
+            trace_notes: #trace_notes,
         };
 
         #return_check

@@ -4,10 +4,14 @@
 //! the records old code wrote when `drain::assert_drained()` checks an
 //! upgrade.
 
+use std::marker::PhantomData;
+
+use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, NOTE_LEN, TRACE_ID_LEN};
 use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapArgs};
 use near_flow::drain::InFlight;
+use near_flow::{BoundedString, BoundedVec, Call, MaxBorshSize};
 
-const RECORDED_FOR: u32 = 1;
+const RECORDED_FOR: u32 = 2;
 
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let cont = Continuation {
@@ -19,7 +23,9 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         caps: vec![11, 12],
         trace: "t".into(),
         labels: vec!["a.b".into()],
+        unlabelled: 3,
         notes: vec!["n".into()],
+        dropped_notes: 4,
     };
     let finalize = FinalizeArgs { flow: 7, step: 2, outermost: true, trace: "t".into() };
     let wrap = WrapArgs { exit: 3, trace_prefix: "p".into() };
@@ -40,7 +46,7 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
 const RECORDED: &[(&str, &str)] = &[
     (
         "Continuation",
-        "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e6201000000010000006e",
+        "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e62030001000000010000006e0400",
     ),
     ("FinalizeArgs", "07000000000000000200010100000074"),
     ("WrapArgs", "03000100000070"),
@@ -63,4 +69,61 @@ fn encodings_match_the_format_version() {
         (RECORDED_FOR, &recorded),
         "an encoding changed: bump FORMAT_VERSION in near-flow-macros, then record these fixtures for it"
     );
+}
+
+type Awaited = Call<u64>;
+type Typed<'a> = bound::Continuation<Carried<(&'a u64, (&'a BoundedString<3>, ()))>, Awaited, 2, 1>;
+
+/// A continuation carrying `a` and `b`, with every other field as given, in
+/// both the typed form the bound is derived from and the raw form that is
+/// written and read.
+fn both<'a>(
+    a: &'a u64,
+    b: &'a BoundedString<3>,
+    trace: &str,
+    label: &str,
+    note: &str,
+) -> (Typed<'a>, Continuation) {
+    let typed = bound::Continuation {
+        flow: u64::MAX,
+        step: 2,
+        schema: [9; 8],
+        reserve: 7,
+        vars: Carried((a, (b, ()))),
+        caps: Caps(vec![5], PhantomData),
+        trace: BoundedString::truncating(trace),
+        labels: Labels(vec![label.to_owned()], PhantomData),
+        unlabelled: 1,
+        notes: BoundedVec::try_from(vec![BoundedString::truncating(note)]).unwrap(),
+        dropped_notes: 2,
+    };
+    let raw = Continuation {
+        flow: u64::MAX,
+        step: 2,
+        schema: [9; 8],
+        reserve: 7,
+        vars: vec![borsh::to_vec(a).unwrap(), borsh::to_vec(b).unwrap()],
+        caps: vec![5],
+        trace: trace.to_owned(),
+        labels: vec![label.to_owned()],
+        unlabelled: 1,
+        notes: vec![note.to_owned()],
+        dropped_notes: 2,
+    };
+    (typed, raw)
+}
+
+#[test]
+fn the_typed_and_raw_continuations_encode_the_same() {
+    let b = BoundedString::try_from("ab").unwrap();
+    let (typed, raw) = both(&3, &b, "t", "a.near m", "n");
+    assert_eq!(borsh::to_vec(&typed).unwrap(), borsh::to_vec(&raw).unwrap());
+}
+
+#[test]
+fn a_continuation_filled_to_every_bound_is_exactly_its_bound() {
+    let b = BoundedString::try_from("abc").unwrap();
+    let (trace, label, note) = ("t".repeat(TRACE_ID_LEN), "l".repeat(LABEL_LEN), "n".repeat(NOTE_LEN));
+    let (typed, _) = both(&3, &b, &trace, &label, &note);
+    assert_eq!(borsh::to_vec(&typed).unwrap().len(), Typed::MAX_BORSH_SIZE);
 }

@@ -253,6 +253,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "borsh-bounded"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "borsh-bounded-derive",
+ "near-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "borsh-bounded-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "borsh-derive"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1938,6 +1958,7 @@ name = "near-flow"
 version = "0.1.0"
 dependencies = [
  "borsh",
+ "borsh-bounded",
  "near-flow",
  "near-flow-macros",
  "near-sdk",

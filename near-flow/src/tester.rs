@@ -565,7 +565,8 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
     /// Call `index` committed but its result is unreadable.
     pub fn resolve_unreadable(&self, index: usize, unreadable: Unreadable) {
         let raw = match unreadable {
-            Unreadable::Undecodable { raw } => RawResult::Successful(raw),
+            // Not JSON, nor UTF-8; use `resolve_raw` for a Borsh result.
+            Unreadable::Undecodable { len } => RawResult::Successful(vec![0xff; len.max(1)]),
             Unreadable::TooLong(n) => RawResult::TooLong(n),
         };
         self.resolve_raw(index, raw);

@@ -77,7 +77,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
   call (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
-  **`join_at_most::<N, _>(calls).await`** to a `Vec` of the results of the first `N` calls,
+  **`join_at_most::<N, _>(calls).await`** to a `BoundedVec<_, N>` of the results of the first `N` calls,
   all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
   is not a concurrency limit. `N` times the receipts per call is at most 128, and the budget
   covers all `N` calls however many are sent. Write it in the `.await` itself.
@@ -93,7 +93,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   }
   ```
 
-  The bound works like `.take(10)` on a `for` loop's items (which must be Borsh) and like
+  The bound works like `.take(10)` on a `for` loop's items (carried in a `BoundedVec<_, 10>`,
+  so they need a size bound) and like
   `iter < 10 &&` before a `while` condition: after 10 iterations the loop ends, its condition
   isn't evaluated again, and the code after it runs. `while`, `while let`, `loop`, `break`,
   `continue`, labels and nested loops work; a bounded loop has no value (`break value`), since
@@ -248,8 +249,18 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `match` / block (including `let x = if ..`), and in the body of a loop with
   `#[max_iterations(..)]`. Not in a loop's condition or iterable, closures, match guards,
   `let ... else` blocks, or on the right of `&&` / `||`.
-- Locals that live across an `.await` must implement `BorshSerialize` and
-  `BorshDeserialize`. Borrows cannot cross an `.await`.
+- Locals that live across an `.await` must implement `BorshSerialize`, `BorshDeserialize` and
+  `MaxBorshSize`, a bound on their encoded size, so that every `.await` checks at compile time
+  that its continuation fits (16 KiB, with room reserved for trace labels and notes). Integers,
+  `AccountId`, `NearToken`, `Gas`, `U128` and the like, tuples, arrays, `Option`, `Result`
+  and call results have one; `Vec`, `String` and maps don't. Use `BoundedVec<T, N>`,
+  `BoundedString<N>`, `BoundedBTreeMap<K, V, N>` or `BoundedBTreeSet<T, N>`, which encode
+  exactly like the unbounded types and refuse more than `N` when decoded, so they work as
+  method arguments too, or `#[derive(MaxBorshSize)]` (from the `borsh-bounded` crate) on your
+  own types. `#[flow::unbounded]` on a parameter or `let` carries that local without a bound,
+  at the risk of a continuation over the cap. `#[flows(trace_labels = 8, trace_notes = 4)]`
+  set how many calls an `.await` labels and notes it carries. Borrows cannot cross an
+  `.await`.
 - Liveness is syntactic: a local is carried across an `.await` if its name is used
   afterwards.
 - In a statement with an `.await`, only the call builder may be evaluated before it (plus

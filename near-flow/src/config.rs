@@ -73,6 +73,10 @@ pub(crate) mod fees {
 /// 2.2 Mgas per argument byte, covered up to about 50 KB.
 pub const RECEIPT_GAS: Gas = Gas::from_tgas(1);
 
+/// The most bytes a continuation may encode to. Every `.await` checks at
+/// compile time that what it carries fits (ADR 0003).
+pub const MAX_CONTINUATION_LEN: usize = 16 * 1024;
+
 /// Default cap on the length of a call result. Longer results are
 /// [`crate::Unreadable::TooLong`]. Override it per contract
 /// (`#[flows(max_result_len = ..)]`), per interface method

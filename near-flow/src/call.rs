@@ -48,8 +48,9 @@ impl std::error::Error for Reverted {}
     serde::Deserialize,
 )]
 pub enum Unreadable {
-    /// The bytes did not decode as the expected type.
-    Undecodable { raw: Vec<u8> },
+    /// The bytes did not decode as the expected type. Only their length is
+    /// kept: the result itself is in the callee's execution outcome.
+    Undecodable { len: usize },
     /// The result exceeded the length cap ([`crate::config::MAX_RESULT_LEN`] by default); the payload length is
     /// given.
     TooLong(usize),
@@ -58,8 +59,8 @@ pub enum Unreadable {
 impl std::fmt::Display for Unreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unreadable::Undecodable { raw } => {
-                write!(f, "the call committed but its {}-byte result could not be decoded", raw.len())
+            Unreadable::Undecodable { len } => {
+                write!(f, "the call committed but its {len}-byte result could not be decoded")
             }
             Unreadable::TooLong(len) => {
                 write!(f, "the call committed but its result was too long ({len} bytes)")
@@ -69,6 +70,15 @@ impl std::fmt::Display for Unreadable {
 }
 
 impl std::error::Error for Unreadable {}
+
+impl borsh_bounded::MaxBorshSize for Reverted {
+    const MAX_BORSH_SIZE: usize = 0;
+}
+
+impl borsh_bounded::MaxBorshSize for Unreadable {
+    // A tag and one `usize` (8 bytes in Borsh) in either variant.
+    const MAX_BORSH_SIZE: usize = 1 + 8;
+}
 
 /// What an awaited `Call<T>` resolves to, for every `T` including `()`. The
 /// outer `Err` means the callee reverted; the inner `Err` means it committed
@@ -473,6 +483,9 @@ pub trait Awaitable {
     /// which rules it out inside [`Join`] and [`JoinAtMost`].
     #[doc(hidden)]
     const CALLS: usize;
+    /// The most calls it schedules.
+    #[doc(hidden)]
+    const MAX_CALLS: usize = Self::CALLS;
 }
 
 impl<R: DecodeWith<F>, F, S> Awaitable for Call<R, F, S> {
@@ -487,7 +500,7 @@ impl<R: DecodeWith<F>, F, S> Awaitable for Call<R, F, S> {
         match results.next().unwrap_or_else(|| near_sdk::env::panic_str("near-flow: missing promise result"))
         {
             RawResult::Successful(bytes) => {
-                Ok(R::decode_result(bytes).map_err(|raw| Unreadable::Undecodable { raw }))
+                Ok(R::decode_result(bytes).map_err(|raw| Unreadable::Undecodable { len: raw.len() }))
             }
             RawResult::TooLong(len) => Ok(Err(Unreadable::TooLong(len))),
             RawResult::Failed => Err(Reverted),
@@ -534,8 +547,9 @@ pub struct JoinAtMost<A, const N: usize> {
     calls: Vec<A>,
 }
 
-/// Awaits the first `N` of `calls` in parallel, resuming with a `Vec` of their
-/// results, in order, after one receipt boundary. Calls past `N` are never
+/// Awaits the first `N` of `calls` in parallel, resuming with a
+/// [`BoundedVec`](crate::BoundedVec) of their results, in order, after one
+/// receipt boundary. Calls past `N` are never
 /// created or sent; check the count first if they matter. `N` caps how many
 /// calls are made, not how many run at once: all of them run together.
 ///
@@ -565,8 +579,9 @@ impl<A, const N: usize> JoinAtMost<A, N> {
 }
 
 impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
-    type Output = Vec<A::Output>;
+    type Output = borsh_bounded::BoundedVec<A::Output, N>;
     const CALLS: usize = 0;
+    const MAX_CALLS: usize = N * A::CALLS;
 
     fn into_pending(self, out: &mut Vec<Pending>) {
         const { assert!(A::CALLS > 0, "near-flow: `join_at_most` can't be nested in `join_at_most`") };
@@ -579,7 +594,7 @@ impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
         let results: Vec<RawResult> = results.collect();
         let count = results.len() / A::CALLS;
         let mut results = results.into_iter();
-        (0..count).map(|_| A::resume(&mut results)).collect()
+        borsh_bounded::BoundedVec::truncating((0..count).map(|_| A::resume(&mut results)))
     }
 }
 

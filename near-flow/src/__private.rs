@@ -37,9 +37,130 @@ pub struct Continuation {
     /// Callee and method of each awaited call, for the trace (`trace`
     /// feature only).
     pub labels: Vec<String>,
+    /// Labels for the first calls only; how many calls past them.
+    pub unlabelled: u16,
     /// What the previous step learned after its own code ran, for the
-    /// resume's first trace line (`trace` feature only).
+    /// resume's first line.
     pub notes: Vec<String>,
+    /// Notes past the most a continuation carries.
+    pub dropped_notes: u16,
+}
+
+/// The continuation's largest encoding, derived from its type (ADR 0003):
+/// [`Continuation`]'s layout, with every field bounded. `V` is the carried
+/// locals, `W` what the step awaits; `LABELS` and `NOTES` are the contract's
+/// `trace_labels` and `trace_notes`.
+pub mod bound {
+    use std::marker::PhantomData;
+
+    use borsh::BorshSerialize;
+    use borsh_bounded::{BoundedString, BoundedVec, MaxBorshSize};
+
+    use crate::call::Awaitable;
+
+    /// The longest trace id: a 32-byte seed in base58.
+    pub const TRACE_ID_LEN: usize = 44;
+    /// A label: the callee's account id, a space, its method cut to 64 bytes.
+    pub const LABEL_LEN: usize = 64 + 1 + 64;
+    /// A note: at most one trace line.
+    pub const NOTE_LEN: usize = super::MAX_TRACE_LINE;
+
+    #[derive(BorshSerialize, MaxBorshSize)]
+    pub struct Continuation<V, W, const LABELS: usize, const NOTES: usize> {
+        pub flow: u64,
+        pub step: u16,
+        pub schema: [u8; 8],
+        pub reserve: u64,
+        pub vars: V,
+        #[borsh(bound(serialize = ""))]
+        pub caps: Caps<W>,
+        pub trace: BoundedString<TRACE_ID_LEN>,
+        #[borsh(bound(serialize = ""))]
+        pub labels: Labels<W, LABELS>,
+        pub unlabelled: u16,
+        pub notes: BoundedVec<BoundedString<NOTE_LEN>, NOTES>,
+        pub dropped_notes: u16,
+    }
+
+    /// One result cap per call `W` makes.
+    pub struct Caps<W>(pub Vec<u32>, pub PhantomData<W>);
+
+    impl<W: Awaitable> MaxBorshSize for Caps<W> {
+        const MAX_BORSH_SIZE: usize = 4 + 4 * W::MAX_CALLS;
+    }
+
+    impl<W> BorshSerialize for Caps<W> {
+        fn serialize<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            self.0.serialize(w)
+        }
+    }
+
+    /// Labels for the first `LABELS` of the calls `W` makes.
+    pub struct Labels<W, const LABELS: usize>(pub Vec<String>, pub PhantomData<W>);
+
+    impl<W: Awaitable, const LABELS: usize> MaxBorshSize for Labels<W, LABELS> {
+        const MAX_BORSH_SIZE: usize = {
+            let n = if W::MAX_CALLS < LABELS { W::MAX_CALLS } else { LABELS };
+            4 + n * (4 + LABEL_LEN)
+        };
+    }
+
+    impl<W, const LABELS: usize> BorshSerialize for Labels<W, LABELS> {
+        fn serialize<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            self.0.serialize(w)
+        }
+    }
+
+    /// Carried locals as the continuation stores them: their count, then one
+    /// length-prefixed Borsh blob each. `L` is `(&A, (&B, ()))`.
+    pub struct Carried<L>(pub L);
+
+    pub trait CarriedList {
+        const COUNT: usize;
+        const MAX: usize;
+        fn write_blobs<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()>;
+    }
+
+    impl CarriedList for () {
+        const COUNT: usize = 0;
+        const MAX: usize = 0;
+        fn write_blobs<Wr: borsh::io::Write>(&self, _: &mut Wr) -> borsh::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<H: MaxBorshSize + BorshSerialize, T: CarriedList> CarriedList for (&H, T) {
+        const COUNT: usize = 1 + T::COUNT;
+        const MAX: usize = (4usize + H::MAX_BORSH_SIZE).saturating_add(T::MAX);
+        fn write_blobs<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            borsh::to_vec(self.0)?.serialize(w)?;
+            self.1.write_blobs(w)
+        }
+    }
+
+    impl<L: CarriedList> MaxBorshSize for Carried<L> {
+        const MAX_BORSH_SIZE: usize = 4usize.saturating_add(L::MAX);
+    }
+
+    impl<L: CarriedList> BorshSerialize for Carried<L> {
+        fn serialize<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            (L::COUNT as u32).serialize(w)?;
+            self.0.write_blobs(w)
+        }
+    }
+
+    /// Fails the build when the continuation an `.await` writes could be
+    /// longer than the cap.
+    pub fn fits<W: Awaitable, L: CarriedList, const LABELS: usize, const NOTES: usize>(_: &W, _: &L) {
+        const {
+            assert!(
+                <Continuation<Carried<L>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE
+                    <= crate::config::MAX_CONTINUATION_LEN,
+                "near-flow: what this `.await` carries can be longer than the continuation's cap \
+                 (`near_flow::config::MAX_CONTINUATION_LEN`): carry smaller values, or lower the bounds in their types"
+            )
+        };
+    }
 }
 
 /// Arguments of a finalizer.
@@ -121,9 +242,9 @@ pub fn forwarding<R>(call: Pending, exit: u16) -> Exit<R> {
 }
 
 /// The first `n` items in reverse, so `pop` yields them in order.
-pub fn bounded_items<I: IntoIterator>(items: I, n: u64) -> Vec<I::Item> {
-    let mut items: Vec<I::Item> = items.into_iter().take(usize::try_from(n).unwrap_or(usize::MAX)).collect();
-    items.reverse();
+pub fn bounded_items<I: IntoIterator, const N: usize>(items: I) -> borsh_bounded::BoundedVec<I::Item, N> {
+    let mut items = borsh_bounded::BoundedVec::truncating(items);
+    items.as_mut_slice().reverse();
     items
 }
 
@@ -356,6 +477,10 @@ pub struct FlowMeta {
     /// are built with their own settings, unchecked, resume receipts share
     /// unused gas with them, and nothing is logged for profiling.
     pub unprofiled: bool,
+    /// The most calls an `.await` labels, and notes a continuation carries
+    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
+    pub trace_labels: u8,
+    pub trace_notes: u8,
 }
 
 impl FlowMeta {
@@ -404,6 +529,13 @@ impl FlowMeta {
     ) -> Continuation {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
+        let mut labels = calls.labels;
+        let unlabelled = labels.len().saturating_sub(self.trace_labels as usize);
+        labels.truncate(self.trace_labels as usize);
+        for l in &mut labels {
+            *l = borsh_bounded::BoundedString::<{ bound::LABEL_LEN }>::truncating(l).into_inner();
+        }
+        let (notes, dropped_notes) = self.cap_notes(take_notes());
         Continuation {
             flow,
             step,
@@ -412,9 +544,22 @@ impl FlowMeta {
             vars,
             caps: calls.caps,
             trace: current_trace(),
-            labels: calls.labels,
-            notes: take_notes(),
+            labels,
+            unlabelled: unlabelled as u16,
+            notes,
+            dropped_notes,
         }
+    }
+
+    /// At most `trace_notes` notes, each at most a trace line; how many were
+    /// dropped.
+    fn cap_notes(&self, mut notes: Vec<String>) -> (Vec<String>, u16) {
+        let dropped = notes.len().saturating_sub(self.trace_notes as usize);
+        notes.truncate(self.trace_notes as usize);
+        for n in &mut notes {
+            *n = borsh_bounded::BoundedString::<{ bound::NOTE_LEN }>::truncating(n).into_inner();
+        }
+        (notes, dropped as u16)
     }
 
     /// The exit at `index`, as `kind at file:line`.
@@ -469,6 +614,16 @@ impl<T: BorshDeserialize> Witness<T> {
 /// Serializes a captured local and forgets it: it continues to exist only in
 /// the continuation (and is dropped when the next step restores and ends it).
 pub fn stash<T: BorshSerialize>(value: T) -> Vec<u8> {
+    stash_unbounded(value)
+}
+
+/// [`stash`] for a local carried across an `.await`, which needs a bound.
+pub fn stash_carried<T: BorshSerialize + borsh_bounded::MaxBorshSize>(value: T) -> Vec<u8> {
+    stash_unbounded(value)
+}
+
+/// A local marked `#[flow::unbounded]`.
+pub fn stash_unbounded<T: BorshSerialize>(value: T) -> Vec<u8> {
     let bytes = borsh::to_vec(&value)
         .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize captured local"));
     std::mem::forget(value);
@@ -896,11 +1051,12 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         return;
     }
     let at = meta.steps.get(cont.step as usize).copied().unwrap_or("");
-    let calls: Vec<String> = results
+    // Only the first calls are labelled; the rest are counted.
+    let shown = cont.labels.len().min(results.len());
+    let mut calls: Vec<String> = results[..shown]
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let label = cont.labels.get(i).map(String::as_str).unwrap_or("call");
+        .zip(&cont.labels)
+        .map(|(r, label)| {
             let status = match r {
                 RawResult::Successful(_) => "committed",
                 RawResult::Failed => "reverted",
@@ -909,8 +1065,14 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
             format!("{label} {status}")
         })
         .collect();
+    if results.len() > shown {
+        calls.push(format!("+{} more", results.len() - shown));
+    }
     // Notes before the call list, so that the line's length cap cuts labels first.
-    let notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
+    let mut notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
+    if cont.dropped_notes > 0 {
+        notes.push_str(&format!("{} more notes dropped; ", cont.dropped_notes));
+    }
     log_trace(format!(
         "{}step {} at {}, {notes}{}, {}",
         prefix(meta, &cont.trace),
@@ -1134,9 +1296,13 @@ fn schedule_step(
             + next.reserve
             + finalize_gas;
         report_usage(meta, r, children, config::fees::RETURN);
-        let notes = take_notes();
-        if !notes.is_empty() {
-            next.notes.extend(notes);
+        let added = take_notes();
+        if !added.is_empty() {
+            let mut notes = std::mem::take(&mut next.notes);
+            notes.extend(added);
+            let (notes, dropped) = meta.cap_notes(notes);
+            next.notes = notes;
+            next.dropped_notes = next.dropped_notes.saturating_add(dropped);
             resume_args = encode(&next);
         }
     }
