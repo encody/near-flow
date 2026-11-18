@@ -44,7 +44,7 @@ The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`)
 - every `.rs` file under `src/`, skipping hidden files and directories, and `build.rs` if present;
 - `Cargo.toml` and `flow-gas.lock`;
 - the workspace root's `Cargo.toml`, whose profiles change behaviour (`overflow-checks` decides whether arithmetic panics or wraps) and whose `[patch]` sections redirect dependencies;
-- `.cargo/config.toml` in the package and in each directory above it up to the workspace root, which can also set profiles, `[patch]` and `rustflags`. It is named explicitly, so the rule that skips hidden directories doesn't apply;
+- `.cargo/config.toml`, or the legacy `.cargo/config` that Cargo reads in its absence, in the package and in each directory above it up to the workspace root, which can also set profiles, `[patch]` and `rustflags`. It is named explicitly, so the rule that skips hidden directories doesn't apply;
 - the whole `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit. A workspace shares one lockfile, so a dependency change in any member, a test crate's included, changes the hash; trimming it to the contract's own dependency graph would mean parsing and walking the lockfile, for no more than fewer needless rejections at a deploy that drains anyway;
 - for each path dependency, and each `[patch]` that points to a path, found through the manifests above, the same files: `.rs` sources under its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
 
