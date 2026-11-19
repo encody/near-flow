@@ -82,10 +82,18 @@ pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Bumped whenever a message near-flow encodes (continuations, finalizer and
 /// wrapper arguments, outcomes) changes layout or bounds; part of every
 /// `SCHEMA_HASH`, and checked by near-flow's golden test.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 #[doc(hidden)]
 #[proc_macro]
 pub fn format_version(_: TokenStream) -> TokenStream {
     quote::quote!(#FORMAT_VERSION).into()
+}
+
+/// near-flow's cost model, `near_flow_profile::costs`, as items: one source
+/// for the planner, the runtime and the profiler.
+#[doc(hidden)]
+#[proc_macro]
+pub fn costs(_: TokenStream) -> TokenStream {
+    near_flow_profile::COSTS_SOURCE.parse().expect("near-flow-profile's costs.rs parses")
 }

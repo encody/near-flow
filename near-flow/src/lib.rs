@@ -14,7 +14,7 @@
 //! ```ignore
 //! #[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
 //! trait FungibleToken {
-//!     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+//!     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
 //!     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 //! }
 //!
@@ -60,8 +60,11 @@ pub use near_flow_macros::{ext, flows};
 #[doc(hidden)]
 pub use borsh_bounded;
 /// Types with a maximum Borsh size, which locals carried across an `.await`
-/// need (ADR 0003).
-pub use borsh_bounded::{BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, TooLong};
+/// need (ADR 0003), and a maximum JSON length, which keeps the budget for a
+/// call's arguments and result to their bound.
+pub use borsh_bounded::{
+    BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong,
+};
 
 /// The version of the encoding near-flow uses for continuations and its other
 /// messages. Part of every flow's schema hash, so a near-flow upgrade that
@@ -120,8 +123,8 @@ macro_rules! gas_override {
 pub mod prelude {
     pub use crate::{
         ext, flows, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
-        CallResult, Join, JoinAtMost, Locked, Locks, MaxBorshSize, PromiseExt, Reverted, Unreadable,
-        ONE_YOCTO,
+        CallResult, Join, JoinAtMost, Locked, Locks, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted,
+        Unreadable, ONE_YOCTO,
     };
 }
 

@@ -14,8 +14,10 @@
 //! }
 //! ```
 //!
-//! Each typed method returns a `Call<R>` whose builder calls near-sdk's
-//! generated method, so argument encoding stays near-sdk's.
+//! Each typed method returns a `Call<R>` with its arguments encoded as
+//! near-sdk's generated method encodes them, and builds the promise as it
+//! does. `ext_ft::__flow_bounds::<method>()` gives the bounds of the method's
+//! argument and result types, for the gas plan.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -77,6 +79,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let builder = format_ident!("{}Awaitable", name);
 
     let mut methods = Vec::new();
+    let mut bounds = Vec::new();
     for item in &mut input.items {
         let TraitItem::Fn(m) = item else { continue };
         let cap = take_max_result_len(&mut m.attrs)?;
@@ -93,8 +96,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
         let mut arg_names = Vec::new();
         let mut arg_tys = Vec::new();
+        let mut borsh_args = false;
         for arg in &m.sig.inputs {
             if let FnArg::Typed(pt) = arg {
+                borsh_args |= pt.attrs.iter().any(|a| {
+                    a.path().is_ident("serializer") && a.parse_args::<Ident>().is_ok_and(|i| i == "borsh")
+                });
                 let Pat::Ident(pi) = &*pt.pat else {
                     return Err(syn::Error::new(pt.pat.span(), "near-flow: arguments must be identifiers"));
                 };
@@ -106,24 +113,73 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             ReturnType::Default => syn::parse_quote!(()),
             ReturnType::Type(_, t) => unwrap_promise_or_value(t),
         };
-        let format =
-            if is_borsh_result(&m.attrs) { quote!(::near_flow::Borsh) } else { quote!(::near_flow::Json) };
-        let cap = cap.map(|lit| quote!(.max_result_len(#lit)));
+        let borsh_result = is_borsh_result(&m.attrs);
+        let format = if borsh_result { quote!(::near_flow::Borsh) } else { quote!(::near_flow::Json) };
+        let result_cap = match &cap {
+            Some(lit) => quote!(::core::option::Option::Some(#lit)),
+            None => quote!(::core::option::Option::None),
+        };
+        // Encoded as near-sdk's `#[ext_contract]` encodes them, once.
+        let args = if arg_names.is_empty() {
+            quote!(::std::vec::Vec::new())
+        } else if borsh_args {
+            quote!(::near_flow::__private::borsh::to_vec(&(#(&#arg_names,)*)).unwrap_or_else(|_| {
+                ::near_flow::__private::near_sdk::env::panic_str("Failed to serialize the cross contract args using Borsh.")
+            }))
+        } else {
+            quote!({
+                #[derive(::near_flow::__private::serde::Serialize)]
+                #[serde(crate = "::near_flow::__private::serde")]
+                struct __FlowArgs<'a> { #(#arg_names: &'a #arg_tys),* }
+                ::near_flow::__private::serde_json::to_vec(&__FlowArgs { #(#arg_names: &#arg_names),* })
+                    .unwrap_or_else(|_| {
+                        ::near_flow::__private::near_sdk::env::panic_str(
+                            "Failed to serialize the cross contract args using JSON.",
+                        )
+                    })
+            })
+        };
+        let args_bound = if arg_names.is_empty() {
+            quote!(::core::option::Option::Some(0))
+        } else if borsh_args {
+            quote!(::near_flow::__private::bound::borsh_fields(&[
+                #((&::near_flow::__private::bound::Probe::<#arg_tys>::NEW).borsh_bound()),*
+            ]))
+        } else {
+            // `"name":` before each value.
+            let keys = arg_names.iter().map(|n| {
+                let name = n.to_string();
+                name.strip_prefix("r#").unwrap_or(&name).len() + 3
+            });
+            quote!(::near_flow::__private::bound::json_object(&[
+                #((&::near_flow::__private::bound::Probe::<#arg_tys>::NEW).json_bound().map(|b| b + #keys)),*
+            ]))
+        };
+        let result_bound = if borsh_result {
+            quote!((&::near_flow::__private::bound::Probe::<#ret>::NEW).borsh_bound())
+        } else {
+            quote!((&::near_flow::__private::bound::Probe::<#ret>::NEW).json_bound())
+        };
 
+        bounds.push(quote! {
+            #(#cfgs)*
+            pub fn #method() -> ::near_flow::__private::bound::CallBounds {
+                #[allow(unused_imports)]
+                use ::near_flow::__private::bound::{BorshBound as _, JsonBound as _, NoBorshBound as _, NoJsonBound as _};
+                ::near_flow::__private::bound::CallBounds {
+                    args: #args_bound,
+                    borsh_args: #borsh_args,
+                    result: #result_bound,
+                    borsh_result: #borsh_result,
+                    result_cap: #result_cap,
+                }
+            }
+        });
         methods.push(quote! {
             #(#cfgs)*
             #(#docs)*
             pub fn #method(&self, #(#arg_names: #arg_tys),*) -> ::near_flow::Call<#ret, #format> {
-                let __flow_account_id = self.account_id.clone();
-                ::near_flow::Call::__lazy(move |__flow_config: ::near_flow::CallConfig| {
-                    super::#sdk_module::ext(__flow_account_id)
-                        .with_attached_deposit(__flow_config.deposit)
-                        .with_static_gas(__flow_config.static_gas)
-                        .with_unused_gas_weight(__flow_config.gas_weight)
-                        .#method(#(#arg_names),*)
-                })
-                .__label(self.account_id.clone(), #method_str)
-                #cap
+                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())
             }
         });
     }
@@ -161,6 +217,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 }
 
                 #(#methods)*
+            }
+
+            /// What each method's signature bounds, for `#[flows]`'s gas plan.
+            #[doc(hidden)]
+            pub mod __flow_bounds {
+                #[allow(unused_imports)]
+                use super::*;
+
+                #(#bounds)*
             }
         }
     })

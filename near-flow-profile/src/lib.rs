@@ -15,13 +15,13 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "flow-gas.lock";
 
 /// Lockfile format version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
 
-/// The least margin added to any bound, in gas: 1 Tgas.
-pub const DEFAULT_MARGIN_FLOOR: u64 = 1_000_000_000_000;
+/// The least margin added to any bound, in gas: 0.25 Tgas.
+pub const DEFAULT_MARGIN_FLOOR: u64 = 250_000_000_000;
 
 /// What a bound adds to the worst observation: `percent` of it, but at least
 /// `floor` gas, so small receipts get real slack.
@@ -66,6 +66,18 @@ pub fn layout_hex(layout: u64) -> String {
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct Lockfile {
     pub version: u32,
+    /// The size of the profiled Wasm, in bytes. Contract loading is charged
+    /// per byte, so a release build larger than this can exceed the bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_size: Option<u64>,
+    /// The contract-wide receipts every flow can create: `__flow_note`,
+    /// `__flow_reject` and `__flow_wrap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub flows: BTreeMap<String, FlowGas>,
 }
@@ -85,13 +97,15 @@ pub struct StepGas {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
     /// The step's own receipt: the entry for step 0, else its resume receipt.
+    /// Like every receipt's bound, its code only: what creating the receipts
+    /// it creates costs is the protocol's, in [`fees`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<u64>,
     /// The finalizer after the resume receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalize: Option<u64>,
-    /// The awaited calls this step resumes from, in order: each call's
-    /// receipt and every receipt it causes.
+    /// The awaited calls this step resumes from, in order: what each call's
+    /// static gas pays for, its receipt and every receipt it causes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<u64>,
     /// Indices into `calls` of calls built with near-sdk's builder
@@ -126,7 +140,7 @@ const HEADER: &str =
 
 impl Lockfile {
     pub fn new() -> Self {
-        Lockfile { version: VERSION, flows: BTreeMap::new() }
+        Lockfile { version: VERSION, ..Lockfile::default() }
     }
 
     pub fn parse(text: &str) -> Result<Self, ParseError> {
@@ -167,6 +181,10 @@ impl Lockfile {
     }
 
     fn update(&mut self, observations: &[Observation], margin: Margin, raise_only: bool) {
+        if let Some(size) = observations.iter().filter(|o| o.measured == Measured::Code).map(|o| o.gas).max()
+        {
+            self.code_size = Some(if raise_only { self.code_size.unwrap_or(0).max(size) } else { size });
+        }
         for o in observations {
             let Some(layout) = &o.layout else { continue };
             let step =
@@ -175,9 +193,19 @@ impl Lockfile {
                 *step = StepGas { layout: Some(layout.clone()), ..Default::default() };
             }
         }
-        for (key, worst) in worst(observations) {
+        for (key, worst) in worst(observations).into_iter().filter(|(k, _)| k.measured != Measured::Code) {
             let new = worst.bound(margin);
             let bound = |old: Option<u64>| if raise_only { old.unwrap_or(0).max(new) } else { new };
+            let shared = match key.measured {
+                Measured::Note => Some(&mut self.note),
+                Measured::Reject => Some(&mut self.reject),
+                Measured::Wrap => Some(&mut self.wrap),
+                _ => None,
+            };
+            if let Some(slot) = shared {
+                *slot = Some(bound(*slot));
+                continue;
+            }
             let step = self
                 .flows
                 .entry(key.flow.clone())
@@ -207,14 +235,27 @@ impl Lockfile {
                     let b = bound(step.detached.get(index).copied());
                     set_index(&mut step.detached, index, b)
                 }
+                Measured::Code | Measured::Note | Measured::Reject | Measured::Wrap => {}
             }
+        }
+    }
+
+    /// A release build of `bytes` bytes, compared with the profiled Wasm.
+    pub fn code_violation(&self, bytes: u64) -> Option<String> {
+        match self.code_size {
+            Some(profiled) if bytes <= profiled => None,
+            Some(profiled) => Some(format!(
+                "the release Wasm is {bytes} bytes, larger than the {profiled} bytes profiled: contract loading \
+                 is charged per byte, so profile the build you deploy"
+            )),
+            None => Some(format!("{FILE_NAME} records no profiled Wasm size")),
         }
     }
 
     /// Observations above their locked bound, or with no bound at all.
     pub fn violations(&self, observations: &[Observation]) -> Vec<String> {
         let mut out = Vec::new();
-        for (key, worst) in worst(observations) {
+        for (key, worst) in worst(observations).into_iter().filter(|(k, _)| k.measured != Measured::Code) {
             let step = self.step(&key.flow, key.step);
             let bound = match key.measured {
                 Measured::Receipt => step.and_then(|s| s.receipt),
@@ -222,6 +263,10 @@ impl Lockfile {
                 Measured::Forward => step.and_then(|s| s.forward),
                 Measured::Call { index } => step.and_then(|s| s.calls.get(index).copied()),
                 Measured::Detached { index } => step.and_then(|s| s.detached.get(index).copied()),
+                Measured::Note => self.note,
+                Measured::Reject => self.reject,
+                Measured::Wrap => self.wrap,
+                Measured::Code => None,
             };
             let gas = worst.gas;
             match (bound, worst.setting) {
@@ -290,6 +335,10 @@ impl fmt::Display for Key {
             Measured::Forward => write!(f, "flow `{flow}` step {step} forwarded call"),
             Measured::Call { index } => write!(f, "flow `{flow}` step {step} call {index}"),
             Measured::Detached { index } => write!(f, "flow `{flow}` step {step} detached call {index}"),
+            Measured::Code => f.write_str("the contract's Wasm"),
+            Measured::Note => f.write_str("`__flow_note`"),
+            Measured::Reject => f.write_str("`__flow_reject`"),
+            Measured::Wrap => f.write_str("`__flow_wrap`"),
         }
     }
 }
@@ -372,9 +421,19 @@ pub struct Observation {
 pub enum Measured {
     Receipt,
     Finalize,
-    Call { index: usize },
-    Detached { index: usize },
+    Call {
+        index: usize,
+    },
+    Detached {
+        index: usize,
+    },
     Forward,
+    /// The deployed Wasm's size in bytes (in `gas`).
+    Code,
+    /// The contract-wide receipts, any flow's (`flow` is empty).
+    Note,
+    Reject,
+    Wrap,
 }
 
 /// One tag line: `near-flow-profile: <package> <flow> <kind> <step>
@@ -403,6 +462,8 @@ pub enum TagKind {
     /// `detached_settings`, `forward_setting` (0: nothing), and which are
     /// overrides, `call_overridden`, `detached_overridden` (indices), `forward_overridden`.
     Schedule,
+    Note,
+    Reject,
     Wrap,
 }
 
@@ -416,6 +477,8 @@ impl Tag {
             "resume" => TagKind::Resume,
             "finalize" => TagKind::Finalize,
             "schedule" => TagKind::Schedule,
+            "note" => TagKind::Note,
+            "reject" => TagKind::Reject,
             "wrap" => TagKind::Wrap,
             _ => return None,
         };
@@ -445,14 +508,32 @@ fn setting(value: u64) -> Option<u64> {
 /// One receipt's execution outcome, as far as profiling needs it.
 #[derive(Clone, Debug)]
 pub struct Receipt {
-    pub id: [u8; 32],
+    pub id: String,
     pub logs: Vec<String>,
     /// Receipts this one created, in creation order.
-    pub children: Vec<[u8; 32]>,
+    pub children: Vec<String>,
     pub gas_burnt: u64,
+    /// Its gas profile's total: what it spent from its prepaid gas, without
+    /// its own execution fee, which its creator prepaid.
+    pub spent: u64,
+    /// Of `spent`, the fees for creating the receipts it created.
+    pub creating: u64,
+    /// A gas refund, which the protocol creates and nobody's gas pays for.
+    pub refund: bool,
 }
 
-/// Measures every generated receipt among one transaction's receipts.
+impl Receipt {
+    /// Its own code: what it spent other than creating receipts.
+    fn code(&self) -> u64 {
+        self.spent.saturating_sub(self.creating)
+    }
+
+    /// Its execution fee, which its creator prepaid.
+    fn own_fee(&self) -> u64 {
+        self.gas_burnt.saturating_sub(self.spent)
+    }
+}
+
 /// Pairs each entry or resume tag with the schedule tag its step ends with,
 /// by index into `tags`. A flow entered from another flow's step runs inside
 /// it, so its tags nest: a schedule tag ends the innermost open step of the
@@ -474,19 +555,32 @@ fn schedule_tags(tags: &[Tag]) -> HashMap<usize, usize> {
     ends
 }
 
-pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
-    let by_id: HashMap<[u8; 32], &Receipt> = receipts.iter().map(|r| (r.id, r)).collect();
-    let subtree = |id: &[u8; 32]| -> u64 {
+/// Measures every generated receipt among one transaction's receipts.
+/// `package` names the contract of receipts whose tags don't, the
+/// contract-wide ones, when no receipt with a tag created them.
+pub fn observe(receipts: &[Receipt], package: Option<&str>) -> Vec<Observation> {
+    let by_id: HashMap<&str, &Receipt> = receipts.iter().map(|r| (r.id.as_str(), r)).collect();
+    // What a call's static gas pays for: everything its receipt and every
+    // receipt it causes burn, but its own execution fee.
+    let subtree = |id: &str| -> u64 {
         let mut total = 0u64;
-        let mut stack = vec![*id];
+        let mut stack = vec![id];
         while let Some(id) = stack.pop() {
-            if let Some(r) = by_id.get(&id) {
+            if let Some(r) = by_id.get(id).filter(|r| !r.refund) {
                 total = total.saturating_add(r.gas_burnt);
-                stack.extend(r.children.iter().copied());
+                stack.extend(r.children.iter().map(String::as_str));
             }
         }
-        total
+        total.saturating_sub(by_id.get(id).map_or(0, |r| r.own_fee()))
     };
+    let mut parent_package: HashMap<&str, String> = HashMap::new();
+    for r in receipts {
+        if let Some(tag) = r.logs.iter().filter_map(|l| Tag::parse(l)).find(|t| t.package != "-") {
+            for child in &r.children {
+                parent_package.insert(child, tag.package.clone());
+            }
+        }
+    }
 
     let mut out = Vec::new();
     for r in receipts {
@@ -516,13 +610,30 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                         setting: end.and_then(|t| setting(t.number("setting"))),
                         overridden: end.is_some_and(|t| t.number("overridden") == 1),
                         settings_unknown: end.is_none(),
-                        ..observation(tag.step, Measured::Receipt, r.gas_burnt)
+                        ..observation(tag.step, Measured::Receipt, r.code())
                     })
                 }
-                TagKind::Finalize => out.push(observation(tag.step, Measured::Finalize, r.gas_burnt)),
-                TagKind::Wrap => {}
+                TagKind::Finalize => out.push(observation(tag.step, Measured::Finalize, r.code())),
+                TagKind::Note | TagKind::Reject | TagKind::Wrap => {
+                    let Some(package) =
+                        parent_package.get(r.id.as_str()).cloned().or(package.map(str::to_owned))
+                    else {
+                        continue;
+                    };
+                    let measured = match tag.kind {
+                        TagKind::Note => Measured::Note,
+                        TagKind::Reject => Measured::Reject,
+                        _ => Measured::Wrap,
+                    };
+                    out.push(Observation {
+                        package,
+                        flow: String::new(),
+                        ..observation(0, measured, r.code())
+                    });
+                }
                 TagKind::Schedule => {
-                    let mut children = r.children.iter();
+                    let mut children =
+                        r.children.iter().filter(|c| by_id.get(c.as_str()).is_some_and(|c| !c.refund));
                     let detached_settings = tag.numbers("detached_settings");
                     let detached_overridden = tag.numbers("detached_overridden");
                     for index in 0..tag.number("detached") as usize {
@@ -564,23 +675,308 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
     out
 }
 
+/// near-flow's cost model: protocol fees, calibrated prices and the
+/// defaults unprofiled flows get. `near-flow` embeds this same source ([`COSTS_SOURCE`]).
+pub mod costs;
+pub use costs::fees;
+
+/// The source of [`costs`], for `near_flow_macros::costs!()`.
+pub const COSTS_SOURCE: &str = include_str!("costs.rs");
+
+pub use costs::messages::MAX_LINE;
+
+#[cfg(feature = "sandbox")]
+mod rpc {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize)]
+    struct Request<'a, P> {
+        jsonrpc: &'a str,
+        id: &'a str,
+        method: &'a str,
+        params: P,
+    }
+
+    #[derive(Serialize)]
+    struct TxStatus<'a> {
+        tx_hash: String,
+        sender_account_id: &'a str,
+        wait_until: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct Finality<'a> {
+        finality: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    struct Response<T> {
+        result: Option<T>,
+        error: Option<serde_json::Value>,
+    }
+
+    #[derive(Deserialize)]
+    struct TxResult {
+        receipts_outcome: Vec<OutcomeWithId>,
+        receipts: Vec<ReceiptView>,
+    }
+
+    #[derive(Deserialize)]
+    struct OutcomeWithId {
+        id: String,
+        outcome: Outcome,
+    }
+
+    #[derive(Deserialize)]
+    struct Outcome {
+        logs: Vec<String>,
+        receipt_ids: Vec<String>,
+        gas_burnt: u64,
+        metadata: Metadata,
+    }
+
+    #[derive(Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        gas_profile: Option<Vec<Cost>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Cost {
+        cost_category: String,
+        cost: String,
+        gas_used: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ReceiptView {
+        receipt_id: String,
+        predecessor_id: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ProtocolConfig {
+        protocol_version: u32,
+        runtime_config: RuntimeConfig,
+    }
+
+    #[derive(Deserialize)]
+    struct RuntimeConfig {
+        transaction_costs: TransactionCosts,
+        wasm_config: WasmConfig,
+    }
+
+    #[derive(Deserialize)]
+    struct WasmConfig {
+        ext_costs: std::collections::HashMap<String, u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct TransactionCosts {
+        action_receipt_creation_config: Fee,
+        data_receipt_creation_config: DataFees,
+        action_creation_config: ActionFees,
+    }
+
+    #[derive(Deserialize)]
+    struct DataFees {
+        base_cost: Fee,
+        cost_per_byte: Fee,
+    }
+
+    #[derive(Deserialize)]
+    struct ActionFees {
+        function_call_cost: Fee,
+        function_call_cost_per_byte: Fee,
+    }
+
+    #[derive(Deserialize, Debug, PartialEq, Eq)]
+    struct Fee {
+        send_sir: u64,
+        send_not_sir: u64,
+        execution: u64,
+    }
+
+    async fn call<P: Serialize, T: serde::de::DeserializeOwned>(addr: &str, method: &str, params: P) -> T {
+        let request = Request { jsonrpc: "2.0", id: "near-flow-profile", method, params };
+        let response: Response<T> = reqwest::Client::new()
+            .post(addr)
+            .json(&request)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .unwrap_or_else(|e| panic!("near-flow-profile: {method}: {e}"))
+            .json()
+            .await
+            .unwrap_or_else(|e| panic!("near-flow-profile: {method}: {e}"));
+        match response {
+            Response { result: Some(r), .. } => r,
+            Response { error, .. } => panic!("near-flow-profile: {method}: {error:?}"),
+        }
+    }
+
+    /// Fails unless the node charges [`super::fees`] for the receipts
+    /// near-flow creates.
+    pub async fn check_fees(addr: &str) {
+        use super::fees::*;
+        let config: ProtocolConfig =
+            call(addr, "EXPERIMENTAL_protocol_config", Finality { finality: "final" }).await;
+        let costs = config.runtime_config.transaction_costs;
+        let fee = |send: u64, execution: u64| Fee { send_sir: send, send_not_sir: send, execution };
+        let expected = [
+            (costs.action_receipt_creation_config, fee(ACTION_RECEIPT, ACTION_RECEIPT)),
+            (costs.data_receipt_creation_config.base_cost, fee(DATA_RECEIPT, DATA_RECEIPT)),
+            (
+                costs.data_receipt_creation_config.cost_per_byte,
+                Fee {
+                    send_sir: DATA_RECEIPT_BYTE_EXEC,
+                    send_not_sir: DATA_RECEIPT_BYTE_SEND,
+                    execution: DATA_RECEIPT_BYTE_EXEC,
+                },
+            ),
+            (costs.action_creation_config.function_call_cost, fee(FUNCTION_CALL_SEND, FUNCTION_CALL_EXEC)),
+            (
+                costs.action_creation_config.function_call_cost_per_byte,
+                Fee {
+                    send_sir: FUNCTION_CALL_BYTE_SEND_SIR,
+                    send_not_sir: FUNCTION_CALL_BYTE_SEND,
+                    execution: FUNCTION_CALL_BYTE_EXEC,
+                },
+            ),
+        ];
+        for (charged, known) in expected {
+            assert_eq!(
+                charged, known,
+                "near-flow-profile: the sandbox (protocol version {}) charges other receipt fees than near-flow \
+                 knows (protocol version 88): update `near_flow_profile::fees`",
+                config.protocol_version
+            );
+        }
+        let ext = &config.runtime_config.wasm_config.ext_costs;
+        for (name, known) in [
+            ("storage_read_base", STORAGE_READ_BASE),
+            ("storage_read_key_byte", STORAGE_READ_KEY_BYTE),
+            ("storage_read_value_byte", STORAGE_READ_VALUE_BYTE),
+            ("storage_write_value_byte", STORAGE_WRITE_VALUE_BYTE),
+            ("storage_write_evicted_byte", STORAGE_WRITE_EVICTED_BYTE),
+            ("read_register_byte", READ_REGISTER_BYTE),
+            ("write_register_byte", WRITE_REGISTER_BYTE),
+            ("read_memory_byte", READ_MEMORY_BYTE),
+            ("write_memory_byte", WRITE_MEMORY_BYTE),
+        ] {
+            assert_eq!(
+                ext.get(name).copied(),
+                Some(known),
+                "near-flow-profile: the sandbox (protocol version {}) charges another `{name}` than near-flow \
+                 knows (protocol version 88): update `near_flow_profile::fees`",
+                config.protocol_version
+            );
+        }
+    }
+
+    /// One transaction's receipts, with their gas profiles.
+    pub async fn receipts(addr: &str, tx_hash: String, signer: &str) -> Vec<super::Receipt> {
+        let params = TxStatus { tx_hash, sender_account_id: signer, wait_until: "FINAL" };
+        let tx: TxResult = call(addr, "EXPERIMENTAL_tx_status", params).await;
+        let refunds: std::collections::HashSet<String> =
+            tx.receipts.into_iter().filter(|r| r.predecessor_id == "system").map(|r| r.receipt_id).collect();
+        tx.receipts_outcome
+            .into_iter()
+            .map(|o| {
+                let costs = o.outcome.metadata.gas_profile.unwrap_or_default();
+                let gas = |c: &Cost| c.gas_used.parse::<u64>().unwrap_or(0);
+                // Every action cost a receipt pays is for receipts it creates,
+                // but the data it returns to the receipts waiting for it.
+                let creating = costs
+                    .iter()
+                    .filter(|c| c.cost_category == "ACTION_COST" && c.cost != "NEW_DATA_RECEIPT_BYTE")
+                    .map(gas)
+                    .sum();
+                super::Receipt {
+                    refund: refunds.contains(&o.id),
+                    id: o.id,
+                    logs: o.outcome.logs,
+                    children: o.outcome.receipt_ids,
+                    gas_burnt: o.outcome.gas_burnt,
+                    spent: costs.iter().map(gas).sum(),
+                    creating,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Appends the observations of one transaction to the file named by
 /// [`OUT_ENV`]. Does nothing when not profiling.
 #[cfg(feature = "sandbox")]
-pub fn record(result: &near_workspaces::result::ExecutionFinalResult) {
+pub async fn record(
+    worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
+    result: &near_workspaces::result::ExecutionFinalResult,
+) {
+    record_as(worker, result, None).await
+}
+
+#[cfg(feature = "sandbox")]
+async fn record_as(
+    worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
+    result: &near_workspaces::result::ExecutionFinalResult,
+    package: Option<&str>,
+) {
+    use std::sync::Mutex;
+    static CHECKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let Some(path) = std::env::var_os(OUT_ENV) else { return };
-    let receipts: Vec<Receipt> = result
-        .receipt_outcomes()
-        .iter()
-        .map(|o| Receipt {
-            id: o.transaction_hash.0,
-            logs: o.logs.clone(),
-            children: o.receipt_ids.iter().map(|h| h.0).collect(),
-            gas_burnt: o.gas_burnt.as_gas(),
-        })
-        .collect();
-    append(std::path::Path::new(&path), &observe(&receipts))
+    let addr = worker.rpc_addr();
+    if !CHECKED.lock().unwrap().contains(&addr) {
+        rpc::check_fees(&addr).await;
+        CHECKED.lock().unwrap().push(addr.clone());
+    }
+    let tx = result.outcome();
+    let receipts = rpc::receipts(&addr, tx.transaction_hash.to_string(), tx.executor_id.as_str()).await;
+    append(std::path::Path::new(&path), &observe(&receipts, package))
         .expect("near-flow-profile: writing observations");
+}
+
+/// Exercises a profiled contract's `__flow_note` and `__flow_reject` with
+/// the longest input near-flow sends them, and records their gas: every
+/// flow can create both. Does nothing when not profiling.
+#[cfg(feature = "sandbox")]
+pub async fn record_own_receipts(
+    worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
+    contract: &near_workspaces::Contract,
+    package: &str,
+) {
+    if !profiling() {
+        return;
+    }
+    for method in ["__flow_note", "__flow_reject"] {
+        let result = contract
+            .call(method)
+            .args(vec![b'x'; MAX_LINE])
+            .max_gas()
+            .transact()
+            .await
+            .unwrap_or_else(|e| panic!("near-flow-profile: calling {method}: {e}"));
+        record_as(worker, &result, Some(package)).await;
+    }
+}
+
+/// Records the size of a contract's Wasm as it is deployed in sandbox tests.
+/// Does nothing when not profiling.
+pub fn record_code(package: &str, wasm: &[u8]) {
+    let Some(path) = std::env::var_os(OUT_ENV) else { return };
+    let o = Observation {
+        package: package.to_owned(),
+        flow: String::new(),
+        step: 0,
+        measured: Measured::Code,
+        gas: wasm.len() as u64,
+        layout: None,
+        setting: None,
+        overridden: false,
+        prebuilt: false,
+        settings_unknown: false,
+    };
+    append(std::path::Path::new(&path), &[o]).expect("near-flow-profile: writing observations");
 }
 
 /// Appends observations to a JSON-lines file.
@@ -612,12 +1008,16 @@ pub fn read(path: &std::path::Path) -> std::io::Result<Vec<Observation>> {
 mod tests {
     use super::*;
 
+    /// A receipt whose execution fee is zero and that creates nothing.
     fn receipt(id: u8, logs: &[&str], children: &[u8], gas: u64) -> Receipt {
         Receipt {
-            id: [id; 32],
+            id: id.to_string(),
             logs: logs.iter().map(|l| (*l).to_owned()).collect(),
-            children: children.iter().map(|&c| [c; 32]).collect(),
+            children: children.iter().map(u8::to_string).collect(),
             gas_burnt: gas,
+            spent: gas,
+            creating: 0,
+            refund: false,
         }
     }
 
@@ -667,7 +1067,7 @@ mod tests {
             receipt(8, &[], &[], 60),
             receipt(9, &["near-flow-profile: - - wrap 0"], &[], 3),
         ];
-        let mut got = observe(&receipts);
+        let mut got = observe(&receipts, None);
         got.sort_by_key(|o| (o.step, o.measured));
         let mut entry = obs("f", 0, Measured::Receipt, 10);
         entry.layout = Some("00000000000000aa".into());
@@ -686,6 +1086,7 @@ mod tests {
             vec![
                 entry,
                 obs("f", 0, Measured::Detached { index: 0 }, 1000),
+                obs("", 0, Measured::Wrap, 3),
                 resume,
                 obs("f", 1, Measured::Finalize, 50),
                 obs("f", 1, Measured::Call { index: 0 }, 25),
@@ -693,6 +1094,58 @@ mod tests {
                 forward,
             ]
         );
+    }
+
+    #[test]
+    fn receipts_are_their_code_and_calls_what_their_static_gas_pays() {
+        // entry(1) -> [call(2) -> callee child(3), refund(4), note(5)]
+        let fee = |mut r: Receipt, burnt: u64, creating: u64| {
+            r.gas_burnt = burnt;
+            r.creating = creating;
+            r
+        };
+        let mut refund = receipt(4, &[], &[], 50);
+        refund.refund = true;
+        let receipts = vec![
+            fee(
+                receipt(
+                    1,
+                    &[
+                        "near-flow-profile: pkg f entry 0 layout=00",
+                        "near-flow-profile: pkg f schedule 0 next=1 calls=1 detached=0",
+                    ],
+                    &[2, 4, 5],
+                    700,
+                ),
+                1500,
+                200,
+            ),
+            fee(receipt(2, &[], &[3], 100), 900, 0),
+            receipt(3, &[], &[], 300),
+            refund,
+            fee(receipt(5, &["near-flow-profile: - - note 0"], &[], 40), 900, 0),
+        ];
+        let got = observe(&receipts, None);
+        let gas = |m: Measured| got.iter().find(|o| o.measured == m).map(|o| (o.package.as_str(), o.gas));
+        // What it spent (700), less creating receipts (200); its own fee isn't its gas.
+        assert_eq!(gas(Measured::Receipt), Some(("pkg", 500)));
+        // The call and its child burn 1200, of which 800 is the call's own fee.
+        assert_eq!(gas(Measured::Call { index: 0 }), Some(("pkg", 400)));
+        assert_eq!(gas(Measured::Note), Some(("pkg", 40)), "its creator names the contract");
+        assert!(observe(&receipts[4..], None).is_empty());
+        assert_eq!(observe(&receipts[4..], Some("other"))[0].package, "other");
+    }
+
+    #[test]
+    fn contract_wide_receipts_have_one_bound() {
+        let mut lock = Lockfile::new();
+        lock.apply(
+            &[obs("", 0, Measured::Reject, 10), obs("", 0, Measured::Reject, 30)],
+            Margin { percent: 0, floor: 5 },
+        );
+        assert_eq!((lock.reject, lock.note), (Some(35), None));
+        assert!(lock.violations(&[obs("", 0, Measured::Note, 1)])[0].contains("`__flow_note`"));
+        assert_eq!(Lockfile::parse(&lock.render()).unwrap(), lock);
     }
 
     #[test]
@@ -777,7 +1230,7 @@ mod tests {
             receipt(2, &["near-flow-profile: pkg f resume 1 layout=00000000000000aa"], &[], 10),
         ];
         let mut lock = Lockfile::new();
-        lock.apply(&observe(&receipts), Margin { percent: 20, floor: 0 });
+        lock.apply(&observe(&receipts, None), Margin { percent: 20, floor: 0 });
         assert_eq!(lock.step("f", 1).unwrap().receipt, Some(3));
     }
 
@@ -796,7 +1249,7 @@ mod tests {
             &[],
             10,
         )];
-        let got: Vec<_> = observe(&receipts).into_iter().map(|o| (o.setting, o.overridden)).collect();
+        let got: Vec<_> = observe(&receipts, None).into_iter().map(|o| (o.setting, o.overridden)).collect();
         assert_eq!(got, vec![(Some(9), false), (Some(2), true)], "outer first, as logged");
     }
 
@@ -845,7 +1298,7 @@ mod tests {
             &[],
             10,
         )];
-        let got = observe(&receipts);
+        let got = observe(&receipts, None);
         let setting = |flow: &str| {
             let o = got.iter().find(|o| o.flow == flow && o.measured == Measured::Receipt).unwrap();
             (o.setting, o.overridden)
@@ -859,6 +1312,19 @@ mod tests {
         let m = Margin { percent: 20, floor: 1_000 };
         assert_eq!(m.bound(2_000), 3_000, "20% of 2000 is below the floor");
         assert_eq!(m.bound(10_000), 12_000);
+    }
+
+    #[test]
+    fn the_profiled_code_size_is_recorded_and_checked() {
+        let mut lock = Lockfile::new();
+        lock.apply(
+            &[obs("", 0, Measured::Code, 900), obs("", 0, Measured::Code, 1000)],
+            Margin { percent: DEFAULT_MARGIN_PERCENT, floor: DEFAULT_MARGIN_FLOOR },
+        );
+        assert_eq!(lock.code_size, Some(1000));
+        assert!(lock.flows.is_empty());
+        assert_eq!(lock.code_violation(1000), None);
+        assert!(lock.code_violation(1001).unwrap().contains("larger than the 1000 bytes profiled"));
     }
 
     #[test]
@@ -885,7 +1351,7 @@ mod tests {
 
     #[test]
     fn rejects_other_versions() {
-        assert!(Lockfile::parse("version = 1\n").is_err());
-        assert!(Lockfile::parse("version = 2\n").is_ok());
+        assert!(Lockfile::parse("version = 2\n").is_err());
+        assert!(Lockfile::parse("version = 3\n").is_ok());
     }
 }

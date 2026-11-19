@@ -160,8 +160,8 @@ fn capture(p: Promise) -> CallInfo {
 
 /// As `schedule_step` builds them on chain: with the gas reserved for them,
 /// panicking for a setting above it that `#[flows]` didn't see.
-fn capture_all(meta: &FlowMeta, next_step: u16, calls: Vec<Pending>) -> Vec<CallInfo> {
-    calls.into_iter().enumerate().map(|(i, p)| capture(p.build_in(meta.planned_call(next_step, i)))).collect()
+fn capture_all(meta: &FlowMeta, next: &Continuation, calls: Vec<Pending>) -> Vec<CallInfo> {
+    calls.into_iter().enumerate().map(|(i, p)| capture(p.build_in(meta.planned_call(next, i)))).collect()
 }
 
 pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
@@ -174,8 +174,9 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
             (RunState::Finished(RunOutcome::Done(bytes)), Some(v), exit)
         }
         Outcome::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), None, exit),
-        Outcome::Await { calls, next } => {
-            let calls = capture_all(handle.meta, next.step, calls);
+        Outcome::Await { calls, mut next } => {
+            crate::__private::finish_next(handle.meta, &mut next);
+            let calls = capture_all(handle.meta, &next, calls);
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, None, 0)
         }
@@ -437,8 +438,9 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
 
 fn state_from_result(meta: &FlowMeta, step: u16, result: StepResult) -> (RunState, u16) {
     match result {
-        StepResult::Await { calls, next } => {
-            let calls = capture_all(meta, next.step, calls);
+        StepResult::Await { calls, mut next } => {
+            crate::__private::finish_next(meta, &mut next);
+            let calls = capture_all(meta, &next, calls);
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, 0)
         }
@@ -505,8 +507,13 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
         let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
         let _active = Activate::new();
         let outer = crate::__private::outer_flow();
-        let res =
-            catch_unwind(AssertUnwindSafe(|| (handle.resume)(&mut inner.contract, next.clone(), results)));
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            (handle.resume)(
+                &mut crate::__private::State::Borrowed(&mut inner.contract),
+                next.clone(),
+                results,
+            )
+        }));
         match res {
             Ok(result) => {
                 let (state, exit) = state_from_result(handle.meta, step, result);

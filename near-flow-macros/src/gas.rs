@@ -1,11 +1,18 @@
 //! Gas reservations and the upfront budget, from the step graph and
 //! `flow-gas.lock`. Gas settings written in the flow are runtime values:
-//! profiling records them in the lockfile's bounds (ADR 0002 B).
+//! profiling records them in the lockfile's bounds (ADR 0007).
 //!
 //! Loop bounds can be constant expressions only the compiler can evaluate, so
 //! costs are built as [`G`] trees: rendered into `const` items for the
 //! generated code, and evaluated here (constant bounds as 1) for compile-time
 //! checks and messages.
+//!
+//! Sizes the budget charges (ADR 0002, C: arguments, results,
+//! continuations) are bounds of types only the compiler knows, so each is a
+//! [`G::Send`] or [`G::Recv`] into a table the step function computes with
+//! `near_flow::__private::bound`: every reservation is evaluated at run time,
+//! from the table, by a generated function. The `const` items count sizes as
+//! zero.
 //!
 //! A receipt inside loops reserves `A + Σ I_L × remaining_L` over its
 //! enclosing loops: `A` is the cost of the rest of the flow if each enclosing
@@ -18,23 +25,126 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use near_flow_profile::{layout_hex, FlowGas, StepGas};
+use near_flow_profile::costs::messages::{FINALIZE_ARGS_LEN, MAX_LINE, WRAP_ARGS_LEN};
+use near_flow_profile::{fees, layout_hex, FlowGas, Lockfile, StepGas};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use syn::Expr;
 
+use crate::hints::CallGas;
 use crate::lower::{Edges, LoopInfo};
 
 pub const TGAS: u64 = 1_000_000_000_000;
 
-// Mirrors `near_flow::config`; keep them in sync.
-const ENTRY_GAS: u64 = 10 * TGAS;
-const RESUME_GAS: u64 = 10 * TGAS;
-const FINALIZE_GAS: u64 = 8 * TGAS;
-const WRAP_GAS: u64 = 3 * TGAS;
-const REJECT_GAS: u64 = 3 * TGAS;
-const NOTE_GAS: u64 = 3 * TGAS;
-const RECEIPT_GAS: u64 = TGAS;
+use near_flow_profile::costs::defaults::{
+    ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, NOTE as NOTE_GAS, REJECT as REJECT_GAS,
+    RESUME as RESUME_GAS, WRAP as WRAP_GAS,
+};
+
+/// Method name and argument bytes of the receipts near-flow creates, for
+/// their fees (`costs::messages`); an external method's name at NEAR's
+/// longest. A resume receipt's arguments, the continuation, are charged by
+/// size.
+const FINALIZE_ARGS: u64 = FINALIZE_ARGS_LEN as u64;
+const NOTE_BYTES: u64 = "__flow_note".len() as u64 + MAX_LINE as u64;
+const REJECT_BYTES: u64 = "__flow_reject".len() as u64 + MAX_LINE as u64;
+const WRAP_BYTES: u64 = "__flow_wrap".len() as u64 + WRAP_ARGS_LEN as u64;
+const METHOD_BYTES: u64 = fees::METHOD_BYTES;
+
+/// Creating a call to another contract.
+const CALL_FEE: u64 = fees::receipt(false, METHOD_BYTES);
+
+/// The contract-wide receipts' static gas: profiled (`flow-gas.lock`'s
+/// `note`, `reject` and `wrap`), or near-flow's defaults when no flow in the
+/// impl block is profiled.
+#[derive(Clone, Copy, Debug)]
+pub struct Shared {
+    pub note: u64,
+    pub reject: u64,
+    pub wrap: u64,
+}
+
+impl Shared {
+    pub const DEFAULT: Shared = Shared { note: NOTE_GAS, reject: REJECT_GAS, wrap: WRAP_GAS };
+
+    /// From the contract's lockfile, with what it lacks.
+    pub fn from_lock(lock: &Lockfile) -> (Shared, Vec<&'static str>) {
+        let mut missing = Vec::new();
+        let mut get = |v: Option<u64>, default: u64, what: &'static str| {
+            v.unwrap_or_else(|| {
+                missing.push(what);
+                default
+            })
+        };
+        let shared = Shared {
+            note: get(lock.note, NOTE_GAS, "`__flow_note`"),
+            reject: get(lock.reject, REJECT_GAS, "`__flow_reject`"),
+            wrap: get(lock.wrap, WRAP_GAS, "`__flow_wrap`"),
+        };
+        (shared, missing)
+    }
+
+    /// `__flow_note`, which a flow ending may create: its static gas and
+    /// creating it.
+    fn note_cost(&self) -> u64 {
+        self.note + fees::receipt(true, NOTE_BYTES)
+    }
+
+    /// `__flow_reject`, which the outermost finalizer may create.
+    pub fn reject_cost(&self) -> u64 {
+        self.reject + fees::receipt(true, REJECT_BYTES)
+    }
+
+    /// `__flow_wrap` after a forwarded call: its static gas, creating it and
+    /// its wait for the call.
+    fn wrap_cost(&self) -> u64 {
+        self.wrap + fees::receipt(true, WRAP_BYTES) + fees::DEPENDENCY
+    }
+}
+
+/// The contract's size caps (ADR 0002, C), in bytes, for sizes whose types
+/// have no bound.
+#[derive(Clone)]
+pub struct Caps {
+    /// `#[flows(max_result_len = ..)]`; a call's own is in its `CallGas`.
+    pub result: Option<u64>,
+    pub args: u64,
+    pub continuation: u64,
+}
+
+impl Caps {
+    fn args_size(&self, call: &CallGas) -> TokenStream {
+        let ext = ext_bounds(call);
+        let cap = self.args as usize;
+        quote!(::near_flow::__private::bound::args(#ext, #cap))
+    }
+
+    fn result_size(&self, call: &CallGas) -> TokenStream {
+        let ext = if call.raw { quote!(::core::option::Option::None) } else { ext_bounds(call) };
+        let literal = match &call.result_cap {
+            Some(e) => quote!(::core::option::Option::Some((#e) as usize)),
+            None => quote!(::core::option::Option::None),
+        };
+        let contract = match self.result {
+            Some(n) => {
+                let n = n as usize;
+                quote!(::core::option::Option::Some(#n))
+            }
+            None => quote!(::core::option::Option::None),
+        };
+        quote!(::near_flow::__private::bound::result(#ext, #literal, #contract))
+    }
+}
+
+fn ext_bounds(call: &CallGas) -> TokenStream {
+    match &call.ext {
+        Some(m) => {
+            let b = m.bounds();
+            quote!(::core::option::Option::Some(#b))
+        }
+        None => quote!(::core::option::Option::None),
+    }
+}
 
 /// The protocol's `max_total_prepaid_gas` (1 PGas since protocol version 83).
 pub const MAX_PREPAID_GAS: u64 = 1000 * TGAS;
@@ -93,6 +203,27 @@ enum G {
     Receipt(Mode, u16),
     /// The cost of one iteration of this loop.
     Loop(usize),
+    /// A receipt's own work, which includes loading the contract's state.
+    Burn(Box<G>),
+    /// What entry `n` of the sizes table costs the receipt sending it, and
+    /// the one receiving it.
+    Send(usize),
+    Recv(usize),
+}
+
+/// How [`G::tokens`] renders references: to the `const` items (sizes as
+/// zero), or inside the generated costs function.
+#[derive(Clone, Copy)]
+enum Render<'a> {
+    Const,
+    Runtime(&'a HashMap<Key, usize>),
+}
+
+/// A receipt's or a loop iteration's cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Receipt(Mode, u16),
+    Loop(usize),
 }
 
 impl G {
@@ -114,34 +245,68 @@ impl G {
             G::Times(c, g) => c.lower_bound().saturating_mul(g.eval(n)),
             G::Receipt(mode, s) => n.receipts[&(*mode, *s)],
             G::Loop(l) => n.loops[l],
+            G::Burn(g) => g.eval(n),
+            G::Send(_) | G::Recv(_) => 0,
         }
     }
 
-    fn tokens(&self, names: &Names) -> TokenStream {
+    /// The same tree counting receipts that load the contract's state instead
+    /// of gas, for `STATE`'s per-byte reservation.
+    fn loads(&self) -> G {
+        match self {
+            G::Burn(_) => G::Lit(1),
+            G::Lit(_) | G::Send(_) | G::Recv(_) => G::Lit(0),
+            G::Sum(v) => G::Sum(v.iter().map(G::loads).collect()),
+            G::Max(v) => G::Max(v.iter().map(G::loads).collect()),
+            G::Times(c, g) => G::Times(c.clone(), Box::new(g.loads())),
+            G::Receipt(mode, s) => G::Receipt(*mode, *s),
+            G::Loop(l) => G::Loop(*l),
+        }
+    }
+
+    fn tokens(&self, names: &Names, render: Render) -> TokenStream {
         let p = quote!(::near_flow::__private);
         match self {
             G::Lit(v) => quote!(#v),
             G::Sum(v) if v.is_empty() => quote!(0u64),
             G::Sum(v) => {
-                let v = v.iter().map(|g| g.tokens(names));
+                let v = v.iter().map(|g| g.tokens(names, render));
                 quote!(0u64 #(.saturating_add(#v))*)
             }
             G::Max(v) => v.iter().fold(quote!(0u64), |acc, g| {
-                let g = g.tokens(names);
+                let g = g.tokens(names, render);
                 quote!(#p::gas_max(#acc, #g))
             }),
             G::Times(c, g) => {
-                let (c, g) = (c.tokens(), g.tokens(names));
+                let (c, g) = (c.tokens(), g.tokens(names, render));
                 quote!((#c).saturating_mul(#g))
             }
-            G::Receipt(mode, s) => {
-                let c = names.receipt(*mode, *s);
-                quote!(Self::#c)
-            }
-            G::Loop(l) => {
-                let c = names.iteration(*l);
-                quote!(Self::#c)
-            }
+            G::Receipt(mode, s) => match render {
+                Render::Const => {
+                    let c = names.receipt(*mode, *s);
+                    quote!(Self::#c)
+                }
+                Render::Runtime(at) => {
+                    let i = at[&Key::Receipt(*mode, *s)];
+                    quote!(c[#i])
+                }
+            },
+            G::Loop(l) => match render {
+                Render::Const => {
+                    let c = names.iteration(*l);
+                    quote!(Self::#c)
+                }
+                Render::Runtime(at) => {
+                    let i = at[&Key::Loop(*l)];
+                    quote!(c[#i])
+                }
+            },
+            G::Burn(g) => g.tokens(names, render),
+            G::Send(i) | G::Recv(i) => match render {
+                Render::Const => quote!(0u64),
+                Render::Runtime(_) if matches!(self, G::Send(_)) => quote!(s[#i].send),
+                Render::Runtime(_) => quote!(s[#i].recv),
+            },
         }
     }
 }
@@ -168,6 +333,26 @@ impl Names<'_> {
 
     fn iteration(&self, l: usize) -> Ident {
         format_ident!("{}LOOP{}", self.prefix, l)
+    }
+
+    /// The index of a receipt's or loop iteration's cost in the costs
+    /// function's result.
+    pub fn receipt_at(&self, s: u16) -> Ident {
+        format_ident!("{}STEP{}_AT", self.prefix, s)
+    }
+
+    pub fn iteration_at(&self, l: usize) -> Ident {
+        format_ident!("{}LOOP{}_AT", self.prefix, l)
+    }
+
+    /// Where an `.await` into step `s` finds its sizes in the table: the
+    /// continuation, then each call's arguments and result.
+    pub fn sizes_at(&self, s: u16) -> Ident {
+        format_ident!("{}SIZES{}", self.prefix, s)
+    }
+
+    pub fn sizes_end(&self, s: u16) -> Ident {
+        format_ident!("{}SIZES{}_END", self.prefix, s)
     }
 }
 
@@ -199,61 +384,138 @@ pub struct Plan {
     steps: Vec<StepPlan>,
     receipts: BTreeMap<(Mode, u16), G>,
     loops: BTreeMap<usize, G>,
+    /// Receipts and loops, each after the ones its cost refers to.
+    order: Vec<Key>,
+    sizes: Vec<TokenStream>,
+    await_sizes: BTreeMap<u16, (usize, usize)>,
+    pub shared: Shared,
     numbers: Numbers,
     /// Unless the flow is unprofiled: what the lockfile (or its absence) has
     /// no bounds for.
     pub gaps: Vec<String>,
     /// Steps whose lockfile bounds are for different code.
     pub stale: Vec<u16>,
+    /// Whether a step after the entry forwards, through `__flow_wrap`.
+    pub uses_wrap: bool,
 }
 
 impl Plan {
-    /// The budget with constant bounds as 1.
+    /// The budget with sizes as zero and constant bounds as 1.
     pub fn min_budget(&self) -> u64 {
-        self.numbers.receipts[&(Mode::Flow, 0)].saturating_add(REJECT_GAS + RECEIPT_GAS)
+        self.numbers.receipts[&(Mode::Flow, 0)].saturating_add(self.shared.reject_cost())
     }
 
-    /// `const` items for every receipt's and loop iteration's cost.
+    /// `const` items for every receipt's and loop iteration's cost with
+    /// sizes as zero, where the costs function puts each with sizes, and
+    /// where each `.await`'s sizes are in the table.
     pub fn cost_consts(&self, names: &Names) -> TokenStream {
+        let render = Render::Const;
         let receipts = self.receipts.iter().map(|((mode, s), g)| {
             let c = names.receipt(*mode, *s);
-            let g = g.tokens(names);
+            let g = g.tokens(names, render);
             quote!(const #c: u64 = #g;)
         });
         let loops = self.loops.iter().map(|(l, g)| {
             let c = names.iteration(*l);
-            let g = g.tokens(names);
+            let g = g.tokens(names, render);
+            quote!(const #c: u64 = #g;)
+        });
+        let at = self.order.iter().enumerate().filter_map(|(i, key)| {
+            let c = match key {
+                Key::Receipt(Mode::Flow, s) => names.receipt_at(*s),
+                Key::Receipt(Mode::Iteration(_), _) => return None,
+                Key::Loop(l) => names.iteration_at(*l),
+            };
+            Some(quote!(const #c: usize = #i;))
+        });
+        let sizes = self.await_sizes.iter().map(|(s, (start, end))| {
+            let (c, e) = (names.sizes_at(*s), names.sizes_end(*s));
+            quote!(const #c: usize = #start; const #e: usize = #end;)
+        });
+        receipts.chain(loops).chain(at).chain(sizes).collect()
+    }
+
+    /// The sizes table, as the step function computes it.
+    pub fn sizes(&self) -> TokenStream {
+        let sizes = &self.sizes;
+        quote!([#(#sizes),*])
+    }
+
+    /// A function from the sizes table to every receipt's and loop
+    /// iteration's cost, at the `_AT` indices.
+    pub fn costs_fn(&self, names: &Names, ident: &Ident) -> TokenStream {
+        let at: HashMap<Key, usize> = self.order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let render = Render::Runtime(&at);
+        let len = self.order.len();
+        let lines = self.order.iter().enumerate().map(|(i, key)| {
+            let g = match key {
+                Key::Receipt(mode, s) => &self.receipts[&(*mode, *s)],
+                Key::Loop(l) => &self.loops[l],
+            };
+            let g = g.tokens(names, render);
+            quote!(c[#i] = #g;)
+        });
+        quote! {
+            #[allow(unused_variables, clippy::all)]
+            fn #ident(s: &[::near_flow::__private::bound::Size]) -> [u64; #len] {
+                let mut c = [0u64; #len];
+                #(#lines)*
+                c
+            }
+        }
+    }
+
+    /// `const` items counting, per receipt and loop iteration, the receipts
+    /// from there on that load the contract's state, under `names`' prefix.
+    pub fn load_consts(&self, names: &Names) -> TokenStream {
+        let render = Render::Const;
+        let receipts = self.receipts.iter().map(|((mode, s), g)| {
+            let c = names.receipt(*mode, *s);
+            let g = g.loads().tokens(names, render);
+            quote!(const #c: u64 = #g;)
+        });
+        let loops = self.loops.iter().map(|(l, g)| {
+            let c = names.iteration(*l);
+            let g = g.loads().tokens(names, render);
             quote!(const #c: u64 = #g;)
         });
         receipts.chain(loops).collect()
     }
 
     /// The prepaid gas the flow needs: its entry receipt, plus `__flow_reject`
-    /// from the outermost finalizer.
+    /// from the outermost finalizer; with sizes as zero.
     pub fn budget(&self, names: &Names) -> TokenStream {
         let entry = names.receipt(Mode::Flow, 0);
-        let reject = REJECT_GAS + RECEIPT_GAS;
+        let reject = self.shared.reject_cost();
         quote!(Self::#entry.saturating_add(#reject))
+    }
+
+    /// [`Plan::budget`] with sizes, from the costs function's result `costs`.
+    pub fn runtime_budget(&self, names: &Names, costs: &Ident) -> TokenStream {
+        let entry = names.receipt_at(0);
+        let reject = self.shared.reject_cost();
+        quote!(#costs[Self::#entry].saturating_add(#reject))
     }
 
     /// `StepGas` values, per segment.
     pub fn step_gas(&self, names: &Names) -> Vec<TokenStream> {
+        let render = Render::Const;
         self.steps
             .iter()
             .map(|s| {
-                let finalize = s.finalize.tokens(names);
+                let finalize = s.finalize.tokens(names, render);
                 let calls = match &s.repeated {
                     Some((count, g)) => {
-                        let (count, g) = (count.tokens(), g.tokens(names));
+                        let (count, g) = (count.tokens(), g.tokens(names, render));
                         quote!(&[#g; #count as usize])
                     }
                     None => {
-                        let calls = s.calls.iter().map(|g| g.tokens(names));
+                        let calls = s.calls.iter().map(|g| g.tokens(names, render));
                         quote!(&[#(#calls),*])
                     }
                 };
-                let detached = s.detached.iter().map(|g| g.tokens(names));
-                let forward = s.forward.tokens(names);
+                let detached = s.detached.iter().map(|g| g.tokens(names, render));
+                let forward = s.forward.tokens(names, render);
                 let layout = s.layout;
                 quote!(::near_flow::__private::StepGas {
                     finalize: #finalize,
@@ -297,14 +559,27 @@ struct Region {
 
 struct Planner<'a> {
     edges: &'a [Edges],
+    caps: Caps,
     loops: &'a [LoopInfo],
     lock: Option<Option<&'a FlowGas>>,
     layouts: Vec<u64>,
     head_of: HashMap<usize, usize>,
     receipts: BTreeMap<(Mode, u16), G>,
     iterations: BTreeMap<usize, G>,
+    order: Vec<Key>,
     numbers: Numbers,
     steps: Vec<StepPlan>,
+    sizes: Vec<TokenStream>,
+    await_sizes: BTreeMap<u16, (usize, usize)>,
+    shared: Shared,
+    uses_wrap: bool,
+    /// This flow's resume and finalize method names' lengths.
+    resume_bytes: u64,
+    finalize_bytes: u64,
+    detach_sizes: HashMap<(usize, usize), usize>,
+    forward_sizes: HashMap<(usize, usize), usize>,
+    /// Arguments of a call the plan can't see (measured, but not written).
+    unseen_args: usize,
 }
 
 /// Receipt `n`, in messages.
@@ -333,6 +608,86 @@ impl<'a> Planner<'a> {
     fn profiled(&self, n: usize) -> Option<&'a StepGas> {
         let layout = layout_hex(self.layouts[n]);
         self.locked(n).filter(|s| s.layout.as_deref() == Some(layout.as_str()))
+    }
+
+    /// How many calls an `.await` into `a` makes, as written or as measured.
+    fn call_count(&self, a: usize) -> usize {
+        self.profiled(a).map_or(0, |s| s.calls.len()).max(self.edges[a].calls.len())
+    }
+
+    /// What a resume receipt into `n` spends receiving: decoding its
+    /// continuation and its calls' results, at their bounds.
+    fn received(&self, n: usize) -> G {
+        let Some(&(base, end)) = self.await_sizes.get(&(n as u16)) else { return G::Lit(0) };
+        let mut terms = vec![G::Recv(base)];
+        match &self.edges[n].join_at_most {
+            Some(count) => terms.push(G::Times(count.clone(), Box::new(G::Recv(base + 2)))),
+            None => terms.extend((base + 2..end).step_by(2).map(G::Recv)),
+        }
+        G::Sum(terms)
+    }
+
+    /// Whether receipt `n` can read the contract's state: the entry always
+    /// does (near-sdk loads it), a resume receipt when a segment it can run
+    /// uses `self`. That includes the steps after an `.await` whose calls
+    /// aren't sent, which run in the same receipt.
+    fn loads_state(&self, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let mut seen = vec![false; self.edges.len()];
+        let mut stack = vec![n];
+        while let Some(s) = stack.pop() {
+            if std::mem::replace(&mut seen[s], true) {
+                continue;
+            }
+            if self.edges[s].uses_self {
+                return true;
+            }
+            stack.extend(self.edges[s].joins.iter().chain(&self.edges[s].awaits).map(|&j| j as usize));
+        }
+        false
+    }
+
+    fn push_size(&mut self, size: TokenStream) -> usize {
+        self.sizes.push(size);
+        self.sizes.len() - 1
+    }
+
+    /// The sizes table: per `.await`, its continuation and each call's
+    /// arguments and result; each detached and forwarded call's arguments.
+    fn build_sizes(&mut self, resumed: &[bool]) {
+        let caps = self.caps.clone();
+        for a in (0..self.edges.len()).filter(|&a| resumed[a]) {
+            let continuation = self.edges[a].continuation.clone().unwrap_or_else(|| {
+                let cap = caps.continuation as usize;
+                quote!(::near_flow::__private::bound::unbounded_continuation(#cap))
+            });
+            let base = self.push_size(continuation);
+            let calls = if self.edges[a].join_at_most.is_some() {
+                vec![self.edges[a].join_call.clone()]
+            } else {
+                (0..self.call_count(a))
+                    .map(|i| self.edges[a].calls.get(i).cloned().unwrap_or_default())
+                    .collect()
+            };
+            for call in calls {
+                self.push_size(caps.args_size(&call));
+                self.push_size(caps.result_size(&call));
+            }
+            self.await_sizes.insert(a as u16, (base, self.sizes.len()));
+        }
+        for seg in 0..self.edges.len() {
+            for (i, call) in self.edges[seg].detached.clone().iter().enumerate() {
+                let at = self.push_size(caps.args_size(call));
+                self.detach_sizes.insert((seg, i), at);
+            }
+            for (i, call) in self.edges[seg].forwards.clone().iter().enumerate() {
+                let at = self.push_size(caps.args_size(call));
+                self.forward_sizes.insert((seg, i), at);
+            }
+        }
+        self.unseen_args = self.push_size(caps.args_size(&CallGas::default()));
     }
 
     fn in_body(&self, l: usize, seg: usize) -> bool {
@@ -380,13 +735,23 @@ impl<'a> Planner<'a> {
         let there = self.profiled(a);
         let finalize = G::bound(there.and_then(|s| s.finalize), FINALIZE_GAS);
         let receipt = self.receipt(mode, a as u16);
-        let mut path = vec![receipt, finalize.clone(), G::Lit(2 * RECEIPT_GAS)];
+        // The continuation travels as the resume's arguments and is decoded there.
+        let base = self.await_sizes[&(a as u16)].0;
+        // Creating the resume receipt, the finalizer, and the finalizer's wait.
+        let created = fees::receipt(true, self.resume_bytes)
+            + fees::receipt(true, self.finalize_bytes + FINALIZE_ARGS)
+            + fees::DEPENDENCY;
+        let mut path = vec![receipt, finalize.clone(), G::Lit(created), G::Send(base)];
         match self.edges[a].join_at_most.clone() {
             Some(count) => {
+                path.push(G::Times(
+                    count.clone(),
+                    Box::new(G::Sum(vec![G::Send(base + 1), G::Send(base + 2)])),
+                ));
                 // Calls of one type: each gets the worst any of them used.
                 let item = G::bound(there.and_then(|s| s.calls.iter().copied().max()), 0);
                 let prebuilt = there.is_some_and(|s| !s.prebuilt.is_empty());
-                path.push(G::Times(count.clone(), Box::new(G::Lit(RECEIPT_GAS))));
+                path.push(G::Times(count.clone(), Box::new(G::Lit(CALL_FEE + fees::DEPENDENCY))));
                 path.push(G::Times(count.clone(), Box::new(item.clone())));
                 if prebuilt {
                     // A weight share of unused gas, split among all calls.
@@ -396,13 +761,18 @@ impl<'a> Planner<'a> {
                 self.steps[a].repeated = Some((count, item));
             }
             None => {
-                let count = there.map_or(0, |s| s.calls.len()).max(self.edges[a].calls);
+                let count = self.call_count(a);
                 let items: Vec<G> =
                     (0..count).map(|i| G::bound(there.and_then(|s| s.calls.get(i).copied()), 0)).collect();
+                for i in 0..count {
+                    path.push(G::Send(base + 1 + 2 * i));
+                    path.push(G::Send(base + 2 + 2 * i));
+                }
                 let prebuilt = |i: usize| there.is_some_and(|s| s.prebuilt.contains(&i));
                 let own: Vec<G> = (0..count).filter(|&i| !prebuilt(i)).map(|i| items[i].clone()).collect();
                 let shared: Vec<G> = (0..count).filter(|&i| prebuilt(i)).map(|i| items[i].clone()).collect();
-                path.push(G::Lit(count as u64 * RECEIPT_GAS));
+                // Creating each call, and the resume's wait for it.
+                path.push(G::Lit(count as u64 * (CALL_FEE + fees::DEPENDENCY)));
                 path.push(G::Sum(own));
                 if !shared.is_empty() {
                     // Calls near-sdk built get only a weight share of the
@@ -421,37 +791,49 @@ impl<'a> Planner<'a> {
     /// measured detached and forwarded calls).
     fn region_cost(&mut self, n: Option<usize>, region: &Region, mode: Mode) -> (G, Vec<G>, G) {
         let here = n.and_then(|n| self.profiled(n));
-        let detached: usize = region.segments.iter().map(|&s| self.edges[s].detached).sum();
-        let forwards: usize = region.segments.iter().map(|&s| self.edges[s].forwards).sum();
+        let mut detached_sizes = Vec::new();
+        let mut forward_sizes = Vec::new();
+        for &seg in &region.segments {
+            for i in 0..self.edges[seg].detached.len() {
+                detached_sizes.push(self.detach_sizes[&(seg, i)]);
+            }
+            for i in 0..self.edges[seg].forwards.len() {
+                forward_sizes.push(self.forward_sizes[&(seg, i)]);
+            }
+        }
         let awaits: Vec<u16> = region.segments.iter().flat_map(|&s| self.edges[s].awaits.clone()).collect();
 
         let measured_detached = here.map(|s| s.detached.as_slice()).unwrap_or_default();
-        let detached_count = measured_detached.len().max(detached);
+        let detached_count = measured_detached.len().max(detached_sizes.len());
         let detached_items: Vec<G> =
             (0..detached_count).map(|i| G::bound(measured_detached.get(i).copied(), 0)).collect();
         let mut options = Vec::new();
         for a in awaits {
             options.push(self.await_option(a as usize, mode, detached_count));
         }
-        let forward = G::bound(here.and_then(|s| s.forward).filter(|_| forwards > 0), 0);
+        let forward = G::bound(here.and_then(|s| s.forward).filter(|_| !forward_sizes.is_empty()), 0);
         // A flow may end with notes (a loop's bound, a receipt near its
-        // reservation): `__flow_note`'s gas, its fee, and creating it.
-        // Reserved in every build.
-        let note = if mode == Mode::Flow { NOTE_GAS + 2 * RECEIPT_GAS } else { 0 };
-        if forwards > 0 {
-            let mut call = forward.clone();
+        // reservation): reserved in every build.
+        let note = if mode == Mode::Flow { self.shared.note_cost() } else { 0 };
+        if !forward_sizes.is_empty() {
+            let args = forward_sizes.iter().map(|&i| G::Send(i)).collect();
+            let mut call = G::Sum(vec![forward.clone(), G::Max(args)]);
             if here.is_some_and(|s| s.forward_prebuilt) {
                 call = G::times(1 + detached_count as u64, call);
             }
             // Step 0 forwards directly; later steps through `__flow_wrap`.
             options.push(if n == Some(0) {
-                G::Sum(vec![call, G::Lit(RECEIPT_GAS + note)])
+                G::Sum(vec![call, G::Lit(CALL_FEE + note)])
             } else {
-                G::Sum(vec![call, G::Lit(WRAP_GAS + 2 * RECEIPT_GAS + note)])
+                self.uses_wrap = true;
+                G::Sum(vec![call, G::Lit(CALL_FEE + self.shared.wrap_cost() + note)])
             });
         }
         options.push(G::Lit(note));
-        let mut parts = vec![G::Sum(detached_items.clone()), G::Lit(detached_count as u64 * RECEIPT_GAS)];
+        let mut parts = vec![G::Sum(detached_items.clone()), G::Lit(detached_count as u64 * CALL_FEE)];
+        for i in 0..detached_count {
+            parts.push(G::Send(detached_sizes.get(i).copied().unwrap_or(self.unseen_args)));
+        }
         for &l in &region.entered {
             let count = self.loops[l].count.clone();
             let iteration = self.iteration(l);
@@ -469,10 +851,12 @@ impl<'a> Planner<'a> {
             let default = if s == 0 { ENTRY_GAS } else { RESUME_GAS };
             let burn = G::bound(self.profiled(s).and_then(|p| p.receipt), default);
             let (rest, detached, forward) = self.region_cost(Some(s), &region, mode);
-            let cost = G::Sum(vec![burn, rest]);
+            let own = if self.loads_state(s) { G::Burn(Box::new(burn)) } else { burn };
+            let cost = G::Sum(vec![own, self.received(s), rest]);
             let value = cost.eval(&self.numbers);
             self.numbers.receipts.insert(key, value);
             self.receipts.insert(key, cost);
+            self.order.push(Key::Receipt(mode, n));
             if mode == Mode::Flow {
                 let step = &mut self.steps[s];
                 step.detached = detached;
@@ -504,7 +888,7 @@ impl<'a> Planner<'a> {
                 out.push(format!("the calls {who} joins"));
             }
         } else {
-            for i in 0..self.edges[n].calls {
+            for i in 0..self.edges[n].calls.len() {
                 if !measured(step.calls.get(i).copied()) {
                     out.push(format!("call {i} that {who} resumes from"));
                 }
@@ -513,14 +897,14 @@ impl<'a> Planner<'a> {
         if panics {
             return out;
         }
-        let detached: usize = region.segments.iter().map(|&g| self.edges[g].detached).sum();
+        let detached: usize = region.segments.iter().map(|&g| self.edges[g].detached.len()).sum();
         for i in 0..detached {
             if !measured(step.detached.get(i).copied()) {
                 out.push(format!("{who}'s detached call {i}"));
             }
         }
-        let forwards: usize = region.segments.iter().map(|&g| self.edges[g].forwards).sum();
-        if forwards > 0 && !measured(step.forward) {
+        let forwards = region.segments.iter().any(|&g| !self.edges[g].forwards.is_empty());
+        if forwards && !measured(step.forward) {
             out.push(format!("{who}'s forwarded call"));
         }
         out
@@ -535,6 +919,7 @@ impl<'a> Planner<'a> {
             let value = cost.eval(&self.numbers);
             self.numbers.loops.insert(l, value);
             self.iterations.insert(l, cost);
+            self.order.push(Key::Loop(l));
         }
         G::Loop(l)
     }
@@ -542,7 +927,14 @@ impl<'a> Planner<'a> {
 
 /// `lock` is the flow's lockfile entry: `None` for an unprofiled flow,
 /// `Some(None)` with no lockfile, or one that has no entry for the flow.
-pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option<&FlowGas>>) -> Plan {
+pub fn plan(
+    flow: &str,
+    edges: &[Edges],
+    loops: &[LoopInfo],
+    lock: Option<Option<&FlowGas>>,
+    shared: Shared,
+    caps: Caps,
+) -> Plan {
     let len = edges.len();
     let mut resumed = vec![false; len];
     for e in edges {
@@ -552,15 +944,27 @@ pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option
     }
     let mut planner = Planner {
         edges,
+        caps,
         loops,
         lock,
         layouts: (0..len).map(|n| layout_hash(flow, n, edges)).collect(),
         head_of: loops.iter().enumerate().map(|(l, info)| (info.head as usize, l)).collect(),
         receipts: BTreeMap::new(),
         iterations: BTreeMap::new(),
+        order: Vec::new(),
         numbers: Numbers::default(),
         steps: vec![StepPlan::default(); len],
+        sizes: Vec::new(),
+        await_sizes: BTreeMap::new(),
+        shared,
+        uses_wrap: false,
+        resume_bytes: format!("__flow_{flow}_resume").len() as u64,
+        finalize_bytes: format!("__flow_{flow}_finalize").len() as u64,
+        detach_sizes: HashMap::new(),
+        forward_sizes: HashMap::new(),
+        unseen_args: 0,
     };
+    planner.build_sizes(&resumed);
     let mut stale = Vec::new();
     let mut gaps = Vec::new();
     // Later segments first, so a receipt's successors are computed before it.
@@ -579,9 +983,14 @@ pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option
         steps: planner.steps,
         receipts: planner.receipts,
         loops: planner.iterations,
+        order: planner.order,
+        sizes: planner.sizes,
+        await_sizes: planner.await_sizes,
+        shared: planner.shared,
         numbers: planner.numbers,
         gaps,
         stale,
+        uses_wrap: planner.uses_wrap,
     }
 }
 
@@ -593,7 +1002,7 @@ mod tests {
         Edges {
             awaits: awaits.to_vec(),
             joins: joins.to_vec(),
-            forwards,
+            forwards: vec![CallGas::default(); forwards],
             code: format!("{awaits:?}{joins:?}"),
             ..Default::default()
         }
@@ -603,7 +1012,7 @@ mod tests {
     fn graph(mut g: Vec<Edges>) -> Vec<Edges> {
         let targets: Vec<u16> = g.iter().flat_map(|e| e.awaits.clone()).collect();
         for a in targets {
-            g[a as usize].calls = 1;
+            g[a as usize].calls = vec![CallGas::default()];
         }
         g
     }
@@ -613,20 +1022,34 @@ mod tests {
         (n.to_string(), StepGas { layout: Some(layout), ..step })
     }
 
-    const REJECT: u64 = REJECT_GAS + RECEIPT_GAS;
-    /// `__flow_note`, which any flow may create as it ends.
-    const NOTE: u64 = NOTE_GAS + 2 * RECEIPT_GAS;
+    /// The contract's caps; sizes count as zero in `min_budget`.
+    const NO_CAPS: Caps = Caps { result: None, args: 0, continuation: 0 };
+    /// Creating flow `f`'s resume receipt and finalizer, which waits for it.
+    const CREATED: u64 = fees::receipt(true, "__flow_f_resume".len() as u64)
+        + fees::receipt(true, "__flow_f_finalize".len() as u64 + FINALIZE_ARGS)
+        + fees::DEPENDENCY;
+    /// Creating a call the resume waits for.
+    const CALL: u64 = CALL_FEE + fees::DEPENDENCY;
     /// An `.await` of one unprofiled call: its call, resume receipt and
     /// finalizer are created, and the resume step runs.
-    const AWAIT: u64 = RESUME_GAS + FINALIZE_GAS + 3 * RECEIPT_GAS;
+    const AWAIT: u64 = RESUME_GAS + FINALIZE_GAS + CREATED + CALL;
+    #[allow(non_snake_case)]
+    fn REJECT() -> u64 {
+        Shared::DEFAULT.reject_cost()
+    }
+    /// `__flow_note`, which any flow may create as it ends.
+    #[allow(non_snake_case)]
+    fn NOTE() -> u64 {
+        Shared::DEFAULT.note_cost()
+    }
 
     #[test]
     fn defaults_take_the_most_expensive_path() {
         // 0 awaits into 1 or 2 (branches); 1 awaits again into 3.
         let g =
             graph(vec![edges(&[1, 2], &[], 0), edges(&[3], &[], 0), edges(&[], &[], 0), edges(&[], &[], 0)]);
-        let p = plan("f", &g, &[], None);
-        assert_eq!(p.min_budget(), ENTRY_GAS + 2 * AWAIT + NOTE + REJECT);
+        let p = plan("f", &g, &[], None, Shared::DEFAULT, NO_CAPS);
+        assert_eq!(p.min_budget(), ENTRY_GAS + 2 * AWAIT + NOTE() + REJECT());
         assert!(p.gaps.is_empty() && p.stale.is_empty(), "{:?}", p.gaps);
     }
 
@@ -634,8 +1057,11 @@ mod tests {
     fn joins_and_forwards_count_in_their_receipt() {
         // 0 awaits into 1; 1 jumps to join 2, which forwards.
         let g = graph(vec![edges(&[1], &[], 0), edges(&[], &[2], 0), edges(&[], &[], 1)]);
-        let p = plan("f", &g, &[], None);
-        assert_eq!(p.min_budget(), ENTRY_GAS + AWAIT + WRAP_GAS + 2 * RECEIPT_GAS + NOTE + REJECT);
+        let p = plan("f", &g, &[], None, Shared::DEFAULT, NO_CAPS);
+        assert_eq!(
+            p.min_budget(),
+            ENTRY_GAS + AWAIT + CALL_FEE + Shared::DEFAULT.wrap_cost() + NOTE() + REJECT()
+        );
         assert_eq!(p.receipts.len(), 2, "the join starts no receipt");
     }
 
@@ -657,12 +1083,21 @@ mod tests {
                 },
             ),
         ]);
-        let p = plan("f", &g, &[], Some(Some(&flow)));
+        let p = plan("f", &g, &[], Some(Some(&flow)), Shared::DEFAULT, NO_CAPS);
         // Entry + detached + own call + resume + finalizer + 3 shares (2 calls,
         // 1 detached) of the prebuilt call + reject, and the fees of the 5
         // receipts the entry creates.
-        let expected =
-            2 * TGAS + TGAS + 4 * TGAS + TGAS + TGAS + 3 * (3 * TGAS) + NOTE + REJECT + 5 * RECEIPT_GAS;
+        let expected = 2 * TGAS
+            + TGAS
+            + 4 * TGAS
+            + TGAS
+            + TGAS
+            + 3 * (3 * TGAS)
+            + NOTE()
+            + REJECT()
+            + CALL_FEE
+            + 2 * CALL
+            + CREATED;
         assert_eq!(p.min_budget(), expected);
         assert!(p.gaps.is_empty() && p.stale.is_empty(), "{:?}", p.gaps);
     }
@@ -675,22 +1110,26 @@ mod tests {
             "1".into(),
             StepGas { layout: Some("0".into()), receipt: Some(TGAS), ..Default::default() },
         );
-        let p = plan("f", &g, &[], Some(Some(&flow)));
+        let p = plan("f", &g, &[], Some(Some(&flow)), Shared::DEFAULT, NO_CAPS);
         assert_eq!(p.gaps, vec!["the entry (never profiled)".to_owned()]);
         assert_eq!(p.stale, vec![1]);
-        assert_eq!(p.min_budget(), plan("f", &g, &[], None).min_budget(), "stale bounds are ignored");
+        assert_eq!(
+            p.min_budget(),
+            plan("f", &g, &[], None, Shared::DEFAULT, NO_CAPS).min_budget(),
+            "stale bounds are ignored"
+        );
     }
 
     #[test]
     fn every_unmeasured_receipt_and_call_is_a_gap() {
         let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 1)]);
-        g[0].detached = 1;
+        g[0].detached = vec![CallGas::default()];
         let mut flow = FlowGas::default();
         flow.steps.extend([
             lock_step(&g, 0, StepGas { receipt: Some(TGAS), ..Default::default() }),
             lock_step(&g, 1, StepGas { receipt: Some(TGAS), ..Default::default() }),
         ]);
-        let p = plan("f", &g, &[], Some(Some(&flow)));
+        let p = plan("f", &g, &[], Some(Some(&flow)), Shared::DEFAULT, NO_CAPS);
         assert_eq!(
             p.gaps,
             [
@@ -712,14 +1151,14 @@ mod tests {
             "1".into(),
             StepGas { layout: Some(layout_hex(layout_hash("f", 1, &g))), ..Default::default() },
         );
-        let p = plan("f", &g, &[], Some(Some(&flow)));
+        let p = plan("f", &g, &[], Some(Some(&flow)), Shared::DEFAULT, NO_CAPS);
         assert_eq!(p.gaps, ["step 1's finalizer", "call 0 that step 1 resumes from"]);
     }
 
     #[test]
     fn a_join_reserves_its_worst_call_for_each_of_n() {
         let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
-        g[1].calls = 0;
+        g[1].calls.clear();
         g[1].join_at_most = Some(Count::Lit(3));
         let mut flow = FlowGas::default();
         flow.steps.extend([
@@ -735,11 +1174,45 @@ mod tests {
                 },
             ),
         ]);
-        let p = plan("f", &g, &[], Some(Some(&flow)));
+        let p = plan("f", &g, &[], Some(Some(&flow)), Shared::DEFAULT, NO_CAPS);
         assert!(p.gaps.is_empty(), "{:?}", p.gaps);
-        // Entry, resume, finalizer, 3 × the worst call, and the receipts.
-        let expected = TGAS + TGAS + TGAS + 3 * 4 * TGAS + 2 * RECEIPT_GAS + 3 * RECEIPT_GAS + NOTE + REJECT;
+        // Entry, resume, finalizer, 3 × (the worst call and creating it), and
+        // the resume and finalizer receipts.
+        let expected = TGAS + TGAS + TGAS + 3 * (4 * TGAS + CALL) + CREATED + NOTE() + REJECT();
         assert_eq!(p.min_budget(), expected);
+    }
+
+    #[test]
+    fn sizes_are_charged_from_the_table_at_run_time() {
+        let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
+        g[0].detached = vec![CallGas::default()];
+        let p = plan("f", &g, &[], None, Shared::DEFAULT, NO_CAPS);
+        assert_eq!(
+            p.min_budget(),
+            plan(
+                "f",
+                &graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]),
+                &[],
+                None,
+                Shared::DEFAULT,
+                NO_CAPS
+            )
+            .min_budget()
+                + CALL_FEE,
+            "sizes count as zero at compile time"
+        );
+        // The continuation, the call's arguments and result, the detached
+        // call's arguments, and arguments of calls the plan can't see.
+        assert_eq!(p.sizes.len(), 5);
+        let costs = p.costs_fn(&Names { prefix: "F_" }, &format_ident!("costs")).to_string();
+        // Each is sent by the entry; the resume receives the continuation and
+        // the result.
+        for i in 0..4 {
+            assert!(costs.contains(&format!("s [{i}usize] . send")), "{costs}");
+        }
+        for i in [0, 2] {
+            assert!(costs.contains(&format!("s [{i}usize] . recv")), "{costs}");
+        }
     }
 
     /// `for x in items { call(x).await }` lowers to: 0 jumps to head 1; the
@@ -754,15 +1227,15 @@ mod tests {
     #[test]
     fn a_loop_costs_its_bound_times_one_iteration() {
         let (g, loops) = one_loop(10);
-        let p = plan("f", &g, &loops, None);
-        assert_eq!(p.min_budget(), ENTRY_GAS + 10 * AWAIT + NOTE + REJECT);
+        let p = plan("f", &g, &loops, None, Shared::DEFAULT, NO_CAPS);
+        assert_eq!(p.min_budget(), ENTRY_GAS + 10 * AWAIT + NOTE() + REJECT());
         // Inside the loop, a step reserves the rest of the flow with no more
         // iterations (here, the trace note at its end); each remaining
         // iteration adds one iteration's cost.
         let consts = p.cost_consts(&Names { prefix: "F_" }).to_string();
         assert!(consts.contains("const F_STEP2"), "{consts}");
         assert!(consts.contains("const F_LOOP0"), "{consts}");
-        assert_eq!(p.numbers.receipts[&(Mode::Flow, 2)], RESUME_GAS + NOTE);
+        assert_eq!(p.numbers.receipts[&(Mode::Flow, 2)], RESUME_GAS + NOTE());
         assert_eq!(p.numbers.loops[&0], AWAIT);
     }
 
@@ -783,7 +1256,7 @@ mod tests {
             LoopInfo { head: 1, exit: 5, count: Count::Lit(3), body: vec![1, 2, 3, 4] },
             LoopInfo { head: 2, exit: 4, count: Count::Lit(4), body: vec![2, 3] },
         ];
-        let p = plan("f", &g, &loops, None);
-        assert_eq!(p.min_budget(), ENTRY_GAS + 3 * 4 * AWAIT + NOTE + REJECT);
+        let p = plan("f", &g, &loops, None, Shared::DEFAULT, NO_CAPS);
+        assert_eq!(p.min_budget(), ENTRY_GAS + 3 * 4 * AWAIT + NOTE() + REJECT());
     }
 }

@@ -195,6 +195,13 @@ pub struct Prebuilt;
 pub struct Call<R, F = Json, S = Configurable> {
     source: Source,
     max_result_len: Option<usize>,
+    max_args_len: Option<usize>,
+    /// The encoded arguments' length, when `#[near_flow::ext]` built them.
+    args_len: Option<usize>,
+    /// The bounds of the arguments' and the result's types, when
+    /// `#[near_flow::ext]` built the call and they have one.
+    args_bound: Option<usize>,
+    result_bound: Option<usize>,
     label: Option<(near_sdk::AccountId, &'static str)>,
     hint: Option<Gas>,
     exact: Option<Gas>,
@@ -202,25 +209,39 @@ pub struct Call<R, F = Json, S = Configurable> {
 }
 
 impl<R, F> Call<R, F, Configurable> {
-    /// Used by `#[near_flow::ext]`: `build` calls near-sdk's generated
-    /// method with the call's settings.
+    /// Used by `#[near_flow::ext]`: a call of `method` with arguments it has
+    /// encoded as near-sdk's `#[ext_contract]` would, built as near-sdk's
+    /// builder builds it.
     #[doc(hidden)]
-    pub fn __lazy(build: impl FnOnce(CallConfig) -> Promise + 'static) -> Self {
+    pub fn __ext(
+        account_id: near_sdk::AccountId,
+        method: &'static str,
+        args: Vec<u8>,
+        bounds: crate::__private::bound::CallBounds,
+    ) -> Self {
+        let args_len = args.len();
+        let callee = account_id.clone();
+        let build = move |c: CallConfig| {
+            Promise::new(callee).function_call_weight(
+                method.to_owned(),
+                args,
+                c.deposit,
+                c.static_gas,
+                near_sdk::GasWeight(c.gas_weight),
+            )
+        };
         Call {
             source: Source::Lazy { build: Box::new(build), config: CallConfig::default() },
-            max_result_len: None,
-            label: None,
+            max_result_len: bounds.result_cap,
+            max_args_len: None,
+            args_len: Some(args_len),
+            args_bound: bounds.args,
+            result_bound: bounds.result,
+            label: Some((account_id, method)),
             hint: None,
             exact: None,
             _marker: PhantomData,
         }
-    }
-
-    /// Used by `#[near_flow::ext]`: the callee and method, for traces.
-    #[doc(hidden)]
-    pub fn __label(mut self, account_id: near_sdk::AccountId, method: &'static str) -> Self {
-        self.label = Some((account_id, method));
-        self
     }
 
     fn config(&mut self) -> &mut CallConfig {
@@ -249,6 +270,10 @@ impl<R, F, S> Call<R, F, S> {
         Call {
             source: Source::Built(p),
             max_result_len: None,
+            max_args_len: None,
+            args_len: None,
+            args_bound: None,
+            result_bound: None,
             label: None,
             hint: None,
             exact: None,
@@ -262,6 +287,16 @@ impl<R, F, S> Call<R, F, S> {
     /// [`Unreadable::TooLong`].
     pub fn max_result_len(mut self, len: usize) -> Self {
         self.max_result_len = Some(len);
+        self
+    }
+
+    /// Lowers the cap on this call's encoded arguments below the contract's
+    /// `#[flows(max_args_len = ..)]` (64 KiB by default), which the flow's
+    /// budget charges unless the arguments' types have a smaller bound. An
+    /// awaited call over its cap is never sent: the `.await` resolves every
+    /// call in it as [`Reverted`]. A detached or forwarded one panics.
+    pub fn max_args_len(mut self, len: usize) -> Self {
+        self.max_args_len = Some(len);
         self
     }
 
@@ -300,6 +335,10 @@ impl<R, F, S> Call<R, F, S> {
         Call {
             source: self.source,
             max_result_len: self.max_result_len,
+            max_args_len: self.max_args_len,
+            args_len: self.args_len,
+            args_bound: self.args_bound,
+            result_bound: None,
             label: self.label,
             hint: self.hint,
             exact: self.exact,
@@ -324,6 +363,10 @@ impl<R, F, S> Call<R, F, S> {
         Pending {
             source: self.source,
             max_result_len: self.max_result_len,
+            max_args_len: self.max_args_len,
+            args_len: self.args_len,
+            args_bound: self.args_bound,
+            result_bound: self.result_bound,
             label: self.label,
             hint: self.hint,
             exact: self.exact,
@@ -384,6 +427,10 @@ pub struct Forwarded<R> {
 pub struct Pending {
     source: Source,
     pub(crate) max_result_len: Option<usize>,
+    pub(crate) max_args_len: Option<usize>,
+    pub(crate) args_len: Option<usize>,
+    pub(crate) args_bound: Option<usize>,
+    pub(crate) result_bound: Option<usize>,
     label: Option<(near_sdk::AccountId, &'static str)>,
     pub(crate) hint: Option<Gas>,
     exact: Option<Gas>,
@@ -459,6 +506,27 @@ impl Pending {
 
     pub(crate) fn prebuilt(&self) -> bool {
         matches!(self.source, Source::Built(_))
+    }
+
+    /// The most argument bytes the budget can have charged for this call:
+    /// its arguments' bound, under the contract's cap, which the call's own
+    /// cap can only lower. A call near-sdk's builder built isn't measured.
+    pub(crate) fn args_limit(&self, contract_cap: usize) -> usize {
+        let own = self.max_args_len.unwrap_or(contract_cap).min(contract_cap);
+        self.args_bound.map_or(own, |b| b.min(own))
+    }
+
+    /// Its arguments' length, when it is over [`Pending::args_limit`].
+    pub(crate) fn args_over(&self, contract_cap: usize) -> Option<(usize, usize)> {
+        let limit = self.args_limit(contract_cap);
+        self.args_len.filter(|&len| len > limit).map(|len| (len, limit))
+    }
+
+    /// The result cap a resume reads it with: its own, else the contract's,
+    /// else the default; lowered to the result type's bound.
+    pub(crate) fn result_cap(&self, contract_cap: Option<usize>) -> usize {
+        let cap = self.max_result_len.or(contract_cap).unwrap_or(crate::config::MAX_RESULT_LEN);
+        self.result_bound.map_or(cap, |b| b.min(cap))
     }
 }
 

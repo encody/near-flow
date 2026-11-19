@@ -1,114 +1,235 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 2
+version = 3
+code_size = 351858
+note = 870381131962
+reject = 1027798117456
+wrap = 748509625039
 
 [flows.balances_at_once.steps.0]
+<<<<<<< HEAD
 layout = "7226befdba128e75"
-receipt = 6160188849855
+receipt = 6132210306636
 
 [flows.balances_at_once.steps.1]
 layout = "583244ce40d0455c"
-receipt = 3238282713594
-finalize = 2338572082326
-calls = [2399124260191, 2399124260191, 2399124260191, 2399124260191, 2399124260191]
+receipt = 3215786022436
+finalize = 2333174967724
+calls = [2399005783327, 2399005783327, 2399005783327, 2399005783327, 2399005783327]
 
 [flows.balances_except.steps.0]
 layout = "6060b4b7011c5a06"
-receipt = 4394912141509
+receipt = 4362927528558
 
 [flows.balances_except.steps.2]
 layout = "d707d5a18b292b96"
-receipt = 4185929539690
-finalize = 2337945238763
+receipt = 4152802819679
+finalize = 2332213093634
 calls = [2386918513712]
 
 [flows.balances_in_turn.steps.0]
 layout = "7dcf5e0f9a478c2b"
-receipt = 4420209222517
+receipt = 4388202998207
 
 [flows.balances_in_turn.steps.2]
 layout = "97e703f0b1da4e93"
-receipt = 4209784187007
-finalize = 2338572082326
-calls = [2399124260191]
+receipt = 4176541360429
+finalize = 2333174967724
+calls = [2399005783327]
 
 [flows.read_then_forward.steps.0]
 layout = "c6ed06e67fa26326"
-receipt = 4358864580575
+receipt = 4328159133501
 
 [flows.read_then_forward.steps.1]
 layout = "7c5e17adc1a42095"
-receipt = 3864001754572
-finalize = 2680455912478
-calls = [2399124260191]
-forward = 2399124260191
+receipt = 3834699740822
+finalize = 2675057152364
+calls = [2399005783327]
+forward = 2399005783327
 
 [flows.reported_failure.steps.0]
 layout = "059b899e1539040c"
-receipt = 4346878607748
+receipt = 4316085125782
 
 [flows.reported_failure.steps.1]
 layout = "d5c27ade5996543a"
-receipt = 3413357709006
-finalize = 2741878841781
+receipt = 3392094329092
+finalize = 2736480081667
 calls = [2379350104814]
 
 [flows.reported_forward.steps.0]
 layout = "906bced65bd6eb32"
-receipt = 4353132755850
+receipt = 4322562240760
 
 [flows.reported_forward.steps.1]
 layout = "74dfad93e07e51e7"
-receipt = 4214988057333
-finalize = 2404169594979
+receipt = 4186009386691
+finalize = 2398770012109
 calls = [2379350104814]
-forward = 2509371852852
+forward = 2504508706894
 
 [flows.reported_reads.steps.0]
 layout = "d2f081d19784c1c6"
-receipt = 4316868295998
+receipt = 4286903109621
 
 [flows.reported_reads.steps.1]
 layout = "b382f6b484cdb483"
-receipt = 4164408431581
-finalize = 2399860646610
+receipt = 4134603804356
+finalize = 2395011703442
 calls = [2379350104814]
 
 [flows.reported_reads.steps.2]
 layout = "59a0c19fb627fb64"
-receipt = 3436574703290
-finalize = 2348480064087
+receipt = 3415128295598
+finalize = 2343348868508
 calls = [2379350104814]
 
 [flows.reserve_and_check.steps.0]
 layout = "cc5132ad09efbb6d"
-receipt = 4664677289434
+receipt = 4633902730856
 
 [flows.reserve_and_check.steps.1]
 layout = "466f358c4b49beed"
-receipt = 3326182386035
-finalize = 3235026927021
+receipt = 3303889738365
+finalize = 3229626521395
 calls = [2387078536687]
 
 [flows.three_reads.steps.0]
 layout = "2d1b994cf4fbe64d"
-receipt = 4346526446622
+receipt = 4317311010664
 
 [flows.three_reads.steps.1]
 layout = "c78849a92a044109"
-receipt = 4153653202138
-finalize = 2335154174683
-calls = [2399124260191]
+receipt = 4123648743176
+finalize = 2329757060081
+calls = [2399005783327]
 
 [flows.three_reads.steps.2]
 layout = "88995b2a3b4dc00c"
-receipt = 4151571016292
-finalize = 2284778055085
-calls = [2399124260191]
+receipt = 4121546811186
+finalize = 2279380940483
+calls = [2399005783327]
 
 [flows.three_reads.steps.3]
 layout = "94d7f491abd976b2"
-receipt = 3058898937544
-finalize = 2284778055085
+<<<<<<< HEAD
+receipt = 3037993456490
+finalize = 2279380940483
+calls = [2399005783327]
+=======
+receipt = 3043214809629
+finalize = 2281153300470
 calls = [2399124260191]
+=======
+layout = "caff520adda8683a"
+receipt = 2122115279609
+
+[flows.balances_at_once.steps.1]
+layout = "b63b53e511ebc988"
+receipt = 1423083514088
+finalize = 778225836508
+calls = [536332405659, 536332405659, 536332405659, 536332405659, 536332405659]
+
+[flows.balances_except.steps.0]
+layout = "e17a07e2d739a2c2"
+receipt = 1865875084031
+
+[flows.balances_except.steps.2]
+layout = "836574e46a5fe312"
+receipt = 1319762440667
+finalize = 777657999043
+calls = [524126659180]
+
+[flows.balances_in_turn.steps.0]
+layout = "edab93538e64913e"
+receipt = 1894089610772
+
+[flows.balances_in_turn.steps.2]
+layout = "71ca23c39db156aa"
+receipt = 1317651146774
+finalize = 778225836508
+calls = [536332405659]
+
+[flows.read_then_forward.steps.0]
+layout = "d8c246109bbbcc70"
+receipt = 1823063746634
+
+[flows.read_then_forward.steps.1]
+layout = "a38eff1d35927b90"
+receipt = 1526869562364
+finalize = 812518877608
+calls = [536332405659]
+forward = 536332405659
+
+[flows.reported_failure.steps.0]
+layout = "99ecc04feb54b01f"
+receipt = 1808593389008
+
+[flows.reported_failure.steps.1]
+layout = "bc009c81188ff268"
+receipt = 1293129472202
+finalize = 869484589990
+calls = [516547554454]
+
+[flows.reported_forward.steps.0]
+layout = "122487163ef29b9e"
+receipt = 1816579978416
+
+[flows.reported_forward.steps.1]
+layout = "0f6017cc99bfc37f"
+receipt = 1397964940493
+finalize = 839541679834
+calls = [516547554454]
+forward = 743293892062
+
+[flows.reported_reads.steps.0]
+layout = "9696db41258a5132"
+receipt = 1774170423438
+
+[flows.reported_reads.steps.1]
+layout = "2830b3cf7b8ce8c4"
+receipt = 1268701843345
+finalize = 835977076915
+calls = [516547554454]
+
+[flows.reported_reads.steps.2]
+layout = "0f82f0a949e90444"
+receipt = 1317415104338
+finalize = 786040384069
+calls = [516547554454]
+
+[flows.reserve_and_check.steps.0]
+layout = "a5b7416bff86e831"
+receipt = 2189901147399
+
+[flows.reserve_and_check.steps.1]
+layout = "37469d56d915c394"
+receipt = 1717867722386
+finalize = 1367656713513
+calls = [524286682155]
+
+[flows.three_reads.steps.0]
+layout = "0a578d9a88eeb015"
+receipt = 1810736086101
+
+[flows.three_reads.steps.1]
+layout = "7a5cff96807e7eed"
+receipt = 1263396212833
+finalize = 774844613971
+calls = [536332405659]
+
+[flows.three_reads.steps.2]
+layout = "bfcce219ff214998"
+receipt = 1261498729231
+finalize = 726235420195
+calls = [536332405659]
+
+[flows.three_reads.steps.3]
+layout = "5642486ef69e999c"
+receipt = 1247934028157
+finalize = 726235420195
+calls = [536332405659]
+>>>>>>> 8146963 (Gas: size caps, type-bounded sizes, exact receipt fees, profiled receipts)
+>>>>>>> 4a64461 (Gas: size caps, type-bounded sizes, exact receipt fees, profiled receipts)

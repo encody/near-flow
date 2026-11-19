@@ -698,7 +698,7 @@ fn reverted_transaction_starts_no_flows() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 61.0 Tgas of prepaid gas (61000000000000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 112.0 Tgas of prepaid gas (112068755268248 gas), got 20.0 Tgas")]
 fn underfunded_flow_fails_before_step_zero() {
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
@@ -710,11 +710,29 @@ fn underfunded_flow_fails_before_step_zero() {
 }
 
 #[test]
+#[should_panic(expected = "needs at least 125.0 Tgas of prepaid gas (125079007059848 gas), got 20.0 Tgas")]
+fn the_budget_covers_reloading_the_state_with_headroom() {
+    // 112.0 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas a
+    // byte, as only the entry reads the state (neither resume uses `self`);
+    // and the entry reading its length and encoding it once more (3.2 Tgas).
+    testing_env!(VMContextBuilder::new()
+        .current_account_id("lab.near".parse().unwrap())
+        .predecessor_account_id("user.near".parse().unwrap())
+        .prepaid_gas(near_sdk::Gas::from_tgas(20))
+        .build());
+    let mut t = FlowTester::new(Lab::new());
+    near_sdk::env::storage_write(b"STATE", &[0; 11_200]);
+    t.start(|c| c.sum_two(svc()));
+}
+
+#[test]
 fn gas_settings_reserve_gas_for_calls() {
     let mut t = tester();
     let run = t.start(|c| c.hinted(svc()));
     let static_gas: Vec<u64> = run.pending_calls().iter().map(|c| c.static_gas).collect();
-    assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas(), Gas::from_tgas(4).as_gas()]);
+    // The first also pays for returning its `u64` result (20 bytes).
+    let result = 20 * near_flow::config::prices::RESULT_SEND_BYTE;
+    assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas() + result, Gas::from_tgas(4).as_gas()]);
     assert_eq!(t.take_detached()[0].static_gas, Gas::from_tgas(7).as_gas());
 }
 

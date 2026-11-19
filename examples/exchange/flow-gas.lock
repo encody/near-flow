@@ -1,56 +1,118 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 2
+version = 3
+code_size = 271090
+note = 782400953402
+reject = 939817938896
 
 [flows.audit.steps.0]
+<<<<<<< HEAD
 layout = "fede9f3a8a51e330"
-receipt = 5089092507423
+receipt = 5089806450738
 
 [flows.audit.steps.1]
 layout = "af2d270104486f54"
-receipt = 3349987272637
-finalize = 2313437636580
-calls = [2398240620247, 2379350104814]
+receipt = 3353367695410
+finalize = 2309711545905
+calls = [2398161635671, 2379350104814]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 3028489610715
-forward = 2169299297285
+receipt = 3001263416844
+forward = 2169220312709
 
 [flows.holdings_untyped.steps.0]
 layout = "90654f29f8daa581"
-receipt = 4343608096171
+receipt = 4332188284258
 
 [flows.holdings_untyped.steps.1]
 layout = "4c18eb532f199f47"
-receipt = 3042960706291
-finalize = 2320225249970
-calls = [2398240620247]
+receipt = 3036125218072
+finalize = 2316499159295
+calls = [2398161635671]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "3f480077b1b8a922"
-receipt = 4376070046078
+receipt = 4347691359463
 
 [flows.withdraw.steps.1]
 layout = "e7c7b6c6a0a68907"
-receipt = 3061747495387
-finalize = 2655687525078
-calls = [5000000000000]
+receipt = 3056264618032
+finalize = 2651959788891
+calls = [2625496368126]
 
 [flows.withdraw_checked.steps.0]
 layout = "d4ab24dbb99372ea"
-receipt = 4371006042432
+receipt = 4359304025211
 
 [flows.withdraw_checked.steps.1]
 layout = "d1d51311ccac76b6"
-receipt = 4187424585469
-finalize = 2320225249970
-calls = [2398240620247]
+receipt = 4168220200750
+finalize = 2316499159295
+calls = [2398161635671]
 
 [flows.withdraw_checked.steps.3]
 layout = "a5046183a0d5f726"
-receipt = 3070386602259
-finalize = 2267024316827
-calls = [2519845948236]
+<<<<<<< HEAD
+receipt = 3063757625796
+finalize = 2263298226152
+calls = [2528847471372]
+=======
+receipt = 3068780857593
+finalize = 2265125050889
+calls = [2524405948236]
+=======
+layout = "8329f56e08b5c370"
+receipt = 2162891892170
+
+[flows.audit.steps.1]
+layout = "b94908a7757485a6"
+receipt = 1450488069049
+finalize = 685238642135
+calls = [535448765715, 516547554454]
+
+[flows.holdings.steps.0]
+layout = "567a96e624d850c3"
+receipt = 1130182815872
+forward = 529690005253
+
+[flows.holdings_untyped.steps.0]
+layout = "314d868734365b72"
+receipt = 1724598648922
+
+[flows.holdings_untyped.steps.1]
+layout = "2233ad7488a306e3"
+receipt = 1144671617091
+finalize = 692053493879
+calls = [535448765715]
+prebuilt = [0]
+
+[flows.withdraw.steps.0]
+layout = "c0b729a5a85eb72b"
+receipt = 1762873010136
+
+[flows.withdraw.steps.1]
+layout = "61c36b633a4c9688"
+receipt = 1349480466684
+finalize = 719768394077
+calls = [656998195354]
+
+[flows.withdraw_checked.steps.0]
+layout = "6b4e1378f12b22ae"
+receipt = 1757537415724
+
+[flows.withdraw_checked.steps.1]
+layout = "3b05eab83371ecbe"
+receipt = 1394761891997
+finalize = 692053493879
+calls = [535448765715]
+
+[flows.withdraw_checked.steps.3]
+layout = "ea359817a04a159b"
+receipt = 1357380129072
+finalize = 640601739992
+calls = [656998195354]
+>>>>>>> 8146963 (Gas: size caps, type-bounded sizes, exact receipt fees, profiled receipts)
+>>>>>>> 4a64461 (Gas: size caps, type-bounded sizes, exact receipt fees, profiled receipts)

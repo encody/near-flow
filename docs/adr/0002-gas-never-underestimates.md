@@ -93,35 +93,34 @@ The `near_flow::config` defaults remain only for `#[flows(gas = "manual")]`, whe
 
 ### C. Size-dependent costs are bounded by caps
 
-Every cost that grows with a byte count gets a cap that makes it bounded, and the budget charges the cap:
+Every cost that grows with a byte count gets a cap that makes it bounded, and the budget charges the size's type's bound, or the cap when the type has none (`MaxBorshSize` for continuations, ADR 0003; `MaxJsonLen` or `MaxBorshSize` for a call's arguments and result, from its interface method's signature):
 
 | Size | Cap | When exceeded |
 | --- | --- | --- |
 | Result | `max_result_len` (exists; 16 KiB default) | `Unreadable::TooLong` (exists) |
 | Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails at that `.await` (below) |
-| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default, overridable per call | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`: nothing happened at any callee, so the flow's compensation runs as for a reverted call |
+| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default; a call's `.max_args_len(..)` can only lower it | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`: nothing happened at any callee, so the flow's compensation runs as for a reverted call. A detached or forwarded call panics |
 | Contract state (`STATE`) | none: see below | — |
 
 **Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. Failing at the `.await` commits what the step did before it, so the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. Otherwise the flow fails at the `.await`, after the step's work has committed; the compile-time check gives a warning naming the unbounded locals, so the risk is visible where the flow is written. [ADR 0003](0003-bounded-carried-locals.md) proposes making that warning an error, with size-bounded types as the fix.
 
-The cost of a size is its per-byte host costs, from the protocol's cost config, plus decoding and encoding. Decoding has no protocol price, so it is a region (A) with two recorded parts, chosen so that the line they give lies above every observation:
+The cost of a size is its per-byte protocol fees and host costs, from the protocol's cost config, plus encoding and decoding. Each size is split between the receipt that sends it (encoding, sending; for a result, the callee's data-receipt fees, which the call's static gas carries) and the one that receives it (decoding), and each receipt's reservation holds its own part.
 
-- a **fixed** part `F`: the largest cost observed at small sizes;
-- a **per-byte** part `P`: the largest `(cost − F) / size` over all observations, and never below near-flow's calibrated ceiling for the codec (Borsh, JSON), measured in near-flow's own CI on shapes that are costly per byte, such as arrays of one-digit numbers.
-
-Every observation then lies under `F + P·size` by construction. Anchoring each observation to `F`, rather than taking slopes between pairs, keeps two observations of nearly equal size from inflating `P`: decoding cost depends on content (number widths, escapes, nesting) as well as size, so 100 and 101 bytes can differ by far more than one byte's worth. The calibrated ceiling covers content costlier than any test used.
+*As implemented, encoding and decoding are calibrated, not fitted per contract.* Their per-byte price `P` is, per codec, the costliest shape per byte that near-flow's sandbox tests measure on its probe contract (a JSON map of short keys, a Borsh `BTreeSet`, unit enums, arrays of one-digit numbers and the like), plus 20%: the same shape costs differently in another build of the same code, by a few tenths of a percent between machines in review. The fixed part `F` of decoding is in the receipt's profiled code. A per-contract fit of `F + P·size` from the contract's own observations, with a check that each observation lies under it, isn't implemented: the contract's tests rarely vary sizes enough to bound `P`, and the calibrated ceiling has to stand in for content costlier than any test used anyway. A shape costlier per byte than those measured (a hand-written `Serialize` or `BorshDeserialize`), or a build more than 20% slower than the probe's, is outside the guarantee.
 
 A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byte result is 0.05 Tgas per byte, about 800 Tgas at the 16 KiB cap. Decoders like Borsh and JSON are linear in their input, so the line is an upper bound at any size up to the cap.
 
-The budget and the compile-time 1 PGas check use the caps. Each resume's reservation uses the actual sizes, known when it is scheduled, so the gas a receipt actually holds stays close to what it needs.
+The runtime budget check uses the bounds. The types' bounds are known only to the compiler (through inference, and through autoref for interface types that may have none), so every reservation is evaluated at run time from a table the step function computes; the compile-time 1 PGas check and `warn_budget_above` count sizes as zero, a lower bound. A resume's reservation uses its continuation's actual size, known when it is scheduled; results, unknown until the calls return, stay at their bounds.
 
-**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. The reservation for reloading `self` uses the length at scheduling time plus a headroom, `#[flows(state_headroom = ..)]`, 25% by default; the entry's budget does the same. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
+**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. The reservation for reloading `self` uses the length at scheduling time plus a headroom, `#[flows(state_headroom = ..)]`, 25% by default; the entry's budget does the same. The length at scheduling time is the state as the step leaves it: the entry encodes its in-memory state's length (near-sdk writes it only after the method returns), a resume that read the state writes it back before scheduling, and one that didn't plans with the length its continuation carries. Only receipts whose code uses `self` read the state. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
 
-**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow profile --check <wasm>` fails when a release build is larger, since contract loading is charged per byte.
+**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow check-wasm <wasm>..` fails when a release build is larger, since contract loading is charged per byte; `cargo near-flow profile --check --wasm <wasm>` does the same after a profiling run.
+
+**Calls built with near-sdk's builder.** Their arguments are already encoded inside a `Promise` near-flow can't read, so they are charged at the contract's argument cap but never checked against it.
 
 ### D. Overestimates are checked against the protocol limit
 
-- A flow whose budget exceeds 1 PGas still doesn't compile. With C, the budget is computed at the caps, and the size of `STATE` is added at run time: an entry whose runtime budget exceeds 1 PGas fails with a message naming the state size.
+- A flow whose budget exceeds 1 PGas still doesn't compile. With C, that check counts sizes as zero, since their bounds are known only at run time (C); sizes and `STATE` are added at run time: an entry whose runtime budget exceeds 1 PGas fails with a message naming the state size.
 - A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flows(warn_budget_above = ..)]`.
 
 ### E. Production reports steps close to their reservation
@@ -154,7 +153,9 @@ This is the only check that sees mainnet's data. It costs one host call per rece
 
 ### F. The margin has a floor
 
-A bound is the measured worst plus the larger of `--margin` (20% default) and a fixed amount, `--margin-floor` (1 Tgas default). A 2 Tgas step gets 1 Tgas of slack, not 0.4.
+A bound is the measured worst plus the larger of `--margin` (20% default) and a fixed amount, `--margin-floor` (0.25 Tgas default). A 1 Tgas step gets 0.25 Tgas of slack, not 0.2.
+
+*As implemented*, the floor is 0.25 Tgas rather than the 1 Tgas first proposed. Each receipt is measured from its gas profile as its own code, its children's creation charged at exact fees, so the floor no longer stands in for fees. Two identical profiling runs differed by at most 0.25 Ggas per receipt, and account names from 1 to 64 bytes moved a receipt's code by up to 0.1 Tgas.
 
 ## Outside the guarantee
 
@@ -163,7 +164,9 @@ These remain empirical: tests plus hints, with E as the safety net. The README l
 - **Callee contracts.** A callee's gas is profiled against the sandbox build of it, and the mainnet callee may differ or be upgraded. A callee that runs out of gas comes back as `Reverted`, which the flow already handles, so this failure is visible.
 - **Data-dependent work in user code** that is not a near-flow size: reading a stored value of variable size, iterating stored data, a loop without `.await` over a carried collection. Bounds for such loops are left for later (Rollout).
 - **Branches inside functions the step calls.** The macro instruments only step code.
-- **Protocol changes** to gas limits or operation costs. Profiling again after a protocol upgrade restores the bounds.
+- **Protocol changes** to gas limits or operation costs. Profiling again after a protocol upgrade restores the bounds; the profiler fails when the sandbox's fees differ from near-flow's.
+- **Sizes not charged by size**: a flow's parameters, which its entry decodes; its result, which its finalizers pass on; a forwarded call's result, which `__flow_wrap` passes on. They are profiled at the sizes the tests use.
+- **Codec costs** past C's calibrated ceilings, and arguments of calls built with near-sdk's builder (C).
 
 ## Consequences
 
@@ -194,3 +197,5 @@ These remain empirical: tests plus hints, with E as the safety net. The README l
 2. A: regions, lockfile format 3, and the planner composing inside receipts.
 3. C: the caps, per-byte costs, `STATE` headroom and the Wasm size check.
 4. Later: bounds for loops without `.await` over carried or stored collections.
+
+*Status*: 1 and 3 are implemented. Of 2, each receipt is measured from its gas profile with its children's creation at exact fees (lockfile format 3), and near-flow's contract-wide receipts are profiled; regions inside a receipt and the self-check comparing a composed bound with each observation aren't yet.
