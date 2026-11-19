@@ -1,7 +1,7 @@
 //! A best-effort hash of the contract's source (ADR 0004): the files Cargo
 //! builds it from, found from the manifests without parsing any Rust.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 pub struct Source {
@@ -14,10 +14,25 @@ pub struct Source {
 
 type Toml = toml::Table;
 
+/// The files hashed, keyed by the path the hash records for each, relative to
+/// the workspace root, so that both the order and the names are the same in
+/// every checkout.
+#[derive(Default)]
+struct Files {
+    root: PathBuf,
+    by_name: BTreeMap<String, PathBuf>,
+}
+
+impl Files {
+    fn insert(&mut self, path: PathBuf) {
+        self.by_name.insert(relative(&self.root, &path), path);
+    }
+}
+
 pub fn hash_crate(manifest_dir: &Path) -> Result<Source, String> {
     let package = normalize(manifest_dir);
     let root = workspace_root(&package)?;
-    let mut files = BTreeSet::new();
+    let mut files = Files { root: root.clone(), ..Files::default() };
     let mut packages = BTreeSet::new();
     let mut queue = vec![package.clone()];
     if let Some(manifest) = read_toml(&root.join("Cargo.toml"))? {
@@ -25,7 +40,8 @@ pub fn hash_crate(manifest_dir: &Path) -> Result<Source, String> {
         queue.extend(patch_paths(&manifest, &root));
     }
     for dir in package.ancestors() {
-        for name in [".cargo/config.toml", ".cargo/config"] {
+        // Cargo reads the extensionless `config` when both exist.
+        for name in [".cargo/config", ".cargo/config.toml"] {
             let path = dir.join(name);
             if let Some(config) = read_toml(&path)? {
                 files.insert(path);
@@ -37,19 +53,16 @@ pub fn hash_crate(manifest_dir: &Path) -> Result<Source, String> {
             break;
         }
     }
-    for lock in [package.join("Cargo.lock"), root.join("Cargo.lock")] {
-        if lock.is_file() {
-            files.insert(lock);
-            break;
-        }
+    // A member's own `Cargo.lock` is ignored by Cargo, which uses the root's.
+    let lock = root.join("Cargo.lock");
+    if lock.is_file() {
+        files.insert(lock);
     }
     let gas_lock = package.join(near_flow_profile::FILE_NAME);
     if gas_lock.is_file() {
         files.insert(gas_lock);
     }
-    let workspace_deps = read_toml(&root.join("Cargo.toml"))?
-        .and_then(|m| m.get("workspace")?.get("dependencies")?.as_table().cloned())
-        .unwrap_or_default();
+    let mut roots = Roots::default();
     let mut features = Vec::new();
     while let Some(dir) = queue.pop() {
         if !packages.insert(dir.clone()) {
@@ -65,14 +78,15 @@ pub fn hash_crate(manifest_dir: &Path) -> Result<Source, String> {
         if build.is_file() {
             files.insert(build);
         }
-        rust_sources(&dir.join("src"), &mut files)?;
-        queue.extend(path_dependencies(&manifest, &dir, &workspace_deps, &root));
+        rust_sources(&dir.join("src"), &mut files, &mut BTreeSet::new())?;
+        let (dep_root, workspace_deps) = roots.of(&dir)?;
+        queue.extend(path_dependencies(&manifest, &dir, workspace_deps, &dep_root));
     }
 
     let mut h = Fnv::new();
-    for file in &files {
+    for (name, file) in &files.by_name {
         let bytes = std::fs::read(file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-        h.write(relative(&root, file).as_bytes());
+        h.write(name.as_bytes());
         h.write(&[0]);
         h.write(&lf(&bytes));
         h.write(&[0]);
@@ -81,16 +95,50 @@ pub fn hash_crate(manifest_dir: &Path) -> Result<Source, String> {
         h.write(f.as_bytes());
         h.write(&[0]);
     }
-    Ok(Source { hash: h.finish(), files: files.into_iter().collect(), features })
+    Ok(Source { hash: h.finish(), files: files.by_name.into_values().collect(), features })
 }
 
-/// The nearest directory at or above `package` whose `Cargo.toml` has a
-/// `[workspace]` table, or `package` itself.
-fn workspace_root(package: &Path) -> Result<PathBuf, String> {
-    for dir in package.ancestors() {
-        if read_toml(&dir.join("Cargo.toml"))?.is_some_and(|m| m.contains_key("workspace")) {
-            return Ok(dir.to_owned());
+/// Each package's workspace root and `[workspace.dependencies]`, which its
+/// `workspace = true` dependencies resolve against.
+#[derive(Default)]
+struct Roots(HashMap<PathBuf, (PathBuf, Toml)>);
+
+impl Roots {
+    fn of(&mut self, package: &Path) -> Result<(PathBuf, &Toml), String> {
+        let root = workspace_root(package)?;
+        if !self.0.contains_key(&root) {
+            let deps = read_toml(&root.join("Cargo.toml"))?
+                .and_then(|m| m.get("workspace")?.get("dependencies")?.as_table().cloned())
+                .unwrap_or_default();
+            self.0.insert(root.clone(), (root.clone(), deps));
         }
+        let (root, deps) = &self.0[&root];
+        Ok((root.clone(), deps))
+    }
+}
+
+/// The package's workspace root, as Cargo finds it: `package.workspace` when
+/// set; else the nearest directory above with a `[workspace]` table, unless
+/// that workspace excludes the package, which is then its own root.
+fn workspace_root(package: &Path) -> Result<PathBuf, String> {
+    let manifest = read_toml(&package.join("Cargo.toml"))?;
+    if let Some(dir) = manifest.as_ref().and_then(|m| m.get("package")?.get("workspace")?.as_str()) {
+        return Ok(normalize(&package.join(dir)));
+    }
+    if manifest.as_ref().is_some_and(|m| m.contains_key("workspace")) {
+        return Ok(package.to_owned());
+    }
+    for dir in package.ancestors().skip(1) {
+        let Some(root) = read_toml(&dir.join("Cargo.toml"))? else { continue };
+        let Some(workspace) = root.get("workspace") else { continue };
+        let excluded = workspace
+            .get("exclude")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .any(|e| package.starts_with(normalize(&dir.join(e))));
+        return Ok(if excluded { package.to_owned() } else { dir.to_owned() });
     }
     Ok(package.to_owned())
 }
@@ -103,8 +151,13 @@ fn read_toml(path: &Path) -> Result<Option<Toml>, String> {
     }
 }
 
-/// Every `.rs` file under `dir`, skipping hidden files and directories.
-fn rust_sources(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+/// Every `.rs` file under `dir`, skipping hidden files and directories, and
+/// directories already walked (a symlink back up the tree).
+fn rust_sources(dir: &Path, out: &mut Files, seen: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    if !seen.insert(real) {
+        return Ok(());
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -117,7 +170,7 @@ fn rust_sources(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
             continue;
         }
         if path.is_dir() {
-            rust_sources(&path, out)?;
+            rust_sources(&path, out, seen)?;
         } else if path.extension().is_some_and(|e| e == "rs") {
             out.insert(path);
         }
@@ -125,9 +178,9 @@ fn rust_sources(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Directories of the path dependencies a manifest names, normal and build
-/// (dev-dependencies don't reach the contract).
-fn path_dependencies(manifest: &Toml, dir: &Path, workspace_deps: &Toml, root: &Path) -> Vec<PathBuf> {
+/// Every dependency that reaches the contract: normal and build, top-level
+/// and per target (dev-dependencies don't).
+fn contract_dependencies(manifest: &Toml) -> impl Iterator<Item = (&String, &toml::Value)> {
     let mut tables: Vec<&Toml> = Vec::new();
     for key in ["dependencies", "build-dependencies"] {
         tables.extend(manifest.get(key).and_then(toml::Value::as_table));
@@ -137,8 +190,13 @@ fn path_dependencies(manifest: &Toml, dir: &Path, workspace_deps: &Toml, root: &
             tables.extend(target.get(key).and_then(toml::Value::as_table));
         }
     }
+    tables.into_iter().flat_map(|t| t.iter())
+}
+
+/// Directories of the path dependencies a manifest names.
+fn path_dependencies(manifest: &Toml, dir: &Path, workspace_deps: &Toml, root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for (name, dep) in tables.into_iter().flat_map(|t| t.iter()) {
+    for (name, dep) in contract_dependencies(manifest) {
         if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
             out.push(normalize(&dir.join(path)));
         } else if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
@@ -178,11 +236,9 @@ fn own_features(manifest: &Toml) -> Vec<String> {
             .flatten()
             .any(|v| v.as_str().is_some_and(|s| s == format!("dep:{dep}")))
     };
-    for key in ["dependencies", "build-dependencies"] {
-        for (name, dep) in manifest.get(key).and_then(toml::Value::as_table).into_iter().flatten() {
-            if dep.get("optional").and_then(toml::Value::as_bool) == Some(true) && !named_as_dep(name) {
-                features.insert(name.clone(), ());
-            }
+    for (name, dep) in contract_dependencies(manifest) {
+        if dep.get("optional").and_then(toml::Value::as_bool) == Some(true) && !named_as_dep(name) {
+            features.insert(name.clone(), ());
         }
     }
     features.into_keys().collect()
@@ -337,6 +393,150 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(own_features(&manifest), ["shown", "trace", "x"]);
+    }
+
+    /// `dir/ws` with contract `c`, and a path dependency `dep` beside the
+    /// workspace, outside its root.
+    fn outside(name: &str, dir: &str) -> Tree {
+        let t = Tree::new(name);
+        t.write(&format!("{dir}/ws/Cargo.toml"), "[workspace]\nmembers = [\"c\"]\n")
+            .write(
+                &format!("{dir}/ws/c/Cargo.toml"),
+                "[package]\nname = \"c\"\n[dependencies]\ndep = { path = \"../../dep\" }\n",
+            )
+            .write(&format!("{dir}/ws/c/src/lib.rs"), "")
+            .write(&format!("{dir}/dep/Cargo.toml"), "[package]\nname = \"dep\"\n")
+            .write(&format!("{dir}/dep/src/lib.rs"), "pub struct D;\n");
+        t
+    }
+
+    #[test]
+    fn checkouts_named_either_side_of_an_outside_dependency_hash_the_same() {
+        // `aaa` sorts before `dep`, `zzz` after: the order must not depend on it.
+        let (a, b) = (outside("before", "aaa"), outside("after", "zzz"));
+        let (ha, hb) =
+            (hash_crate(&a.0.join("aaa/ws/c")).unwrap(), hash_crate(&b.0.join("zzz/ws/c")).unwrap());
+        assert_eq!(ha.hash, hb.hash);
+        assert!(ha.files.iter().any(|f| f.ends_with("dep/src/lib.rs")));
+    }
+
+    #[test]
+    fn a_member_uses_the_workspace_lockfile() {
+        let a = workspace("lock", false);
+        a.write("c/Cargo.lock", "version = 4\n# stale\n");
+        let before = a.hash("c");
+        a.write("Cargo.lock", "version = 4\n[[package]]\nname = \"x\"\n");
+        assert_ne!(before, a.hash("c"), "the root's lockfile counts");
+        let before = a.hash("c");
+        a.write("c/Cargo.lock", "version = 4\n# staler\n");
+        assert_eq!(before, a.hash("c"), "a member's own lockfile is ignored, as by Cargo");
+    }
+
+    #[test]
+    fn target_dependencies_count_as_features_and_sources() {
+        let manifest: Toml =
+            "[target.'cfg(unix)'.dependencies]\nlinux = { version = \"1\", optional = true }\n"
+                .parse()
+                .unwrap();
+        assert_eq!(own_features(&manifest), ["linux"]);
+        let a = workspace("target", false);
+        a.write(
+            "c/Cargo.toml",
+            "[package]\nname = \"c\"\n[target.'cfg(unix)'.dependencies]\ntypes = { path = \"../types\" }\n",
+        );
+        let before = a.hash("c");
+        a.write("types/src/lib.rs", "pub struct Id(u16);\n");
+        assert_ne!(before, a.hash("c"));
+    }
+
+    #[test]
+    fn roots_follow_cargo() {
+        let t = Tree::new("roots");
+        t.write("Cargo.toml", "[workspace]\nmembers = [\"in\"]\nexclude = [\"out\"]\n")
+            .write("in/Cargo.toml", "[package]\nname = \"in\"\n")
+            .write("out/Cargo.toml", "[package]\nname = \"out\"\n")
+            .write("elsewhere/ws/Cargo.toml", "[workspace]\n")
+            .write("named/Cargo.toml", "[package]\nname = \"named\"\nworkspace = \"../elsewhere/ws\"\n");
+        assert_eq!(workspace_root(&t.0.join("in")).unwrap(), t.0);
+        assert_eq!(workspace_root(&t.0.join("out")).unwrap(), t.0.join("out"), "excluded");
+        assert_eq!(
+            workspace_root(&t.0.join("named")).unwrap(),
+            t.0.join("elsewhere/ws"),
+            "`package.workspace`"
+        );
+    }
+
+    #[test]
+    fn workspace_dependencies_resolve_in_their_own_workspace() {
+        // `c` depends on `lib` in another workspace, whose `helper` is
+        // `workspace = true` there.
+        let t = Tree::new("own-ws");
+        t.write("a/Cargo.toml", "[workspace]\nmembers = [\"c\"]\n")
+            .write("a/c/Cargo.toml", "[package]\nname = \"c\"\n[dependencies]\nlib = { path = \"../../b/lib\" }\n")
+            .write("a/c/src/lib.rs", "")
+            .write("b/Cargo.toml", "[workspace]\nmembers = [\"lib\"]\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n")
+            .write("b/lib/Cargo.toml", "[package]\nname = \"lib\"\n[dependencies]\nhelper.workspace = true\n")
+            .write("b/lib/src/lib.rs", "")
+            .write("b/helper/Cargo.toml", "[package]\nname = \"helper\"\n")
+            .write("b/helper/src/lib.rs", "pub fn h() {}\n");
+        let before = t.hash("a/c");
+        t.write("b/helper/src/lib.rs", "pub fn h() -> u8 { 1 }\n");
+        assert_ne!(before, t.hash("a/c"));
+    }
+
+    #[test]
+    fn patches_and_package_cargo_config_are_hashed() {
+        let a = workspace("patch", false);
+        a.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"c\"]\n[patch.crates-io]\nfork = { path = \"fork\" }\n",
+        )
+        .write("fork/Cargo.toml", "[package]\nname = \"fork\"\n")
+        .write("fork/src/lib.rs", "");
+        let before = a.hash("c");
+        a.write("fork/src/lib.rs", "pub fn patched() {}\n");
+        assert_ne!(before, a.hash("c"), "a `[patch]` path");
+        let before = a.hash("c");
+        a.write("c/.cargo/config.toml", "[build]\n");
+        assert_ne!(before, a.hash("c"), "the package's own `.cargo/config.toml`");
+        let before = a.hash("c");
+        a.write("c/.cargo/config", "[build]\nrustflags = []\n");
+        assert_ne!(before, a.hash("c"), "the extensionless `config`, which Cargo prefers");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_up_the_tree_is_walked_once() {
+        let a = workspace("link", false);
+        std::os::unix::fs::symlink("..", a.0.join("c/src/up")).unwrap();
+        let files = hash_crate(&a.0.join("c")).unwrap().files;
+        assert_eq!(files.iter().filter(|f| f.ends_with("orders.rs")).count(), 1, "{files:?}");
+    }
+
+    /// ADR 0004: two copies of this repository, at paths that sort on either
+    /// side of everything in it, hash the example contract the same.
+    #[test]
+    fn two_copies_of_this_repository_hash_the_same() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
+        let Ok(listed) =
+            std::process::Command::new("git").arg("-C").arg(&repo).args(["ls-files", "-z"]).output()
+        else {
+            return;
+        };
+        let files: Vec<&str> =
+            std::str::from_utf8(&listed.stdout).unwrap().split('\0').filter(|f| !f.is_empty()).collect();
+        let copies = Tree::new("copies");
+        for dir in ["000", "zzz"] {
+            for file in &files {
+                let to = copies.0.join(dir).join(file);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                if std::fs::copy(repo.join(file), &to).is_err() {
+                    return;
+                }
+            }
+        }
+        let hash = |dir: &str| hash_crate(&copies.0.join(dir).join("examples/exchange")).unwrap().hash;
+        assert_eq!(hash("000"), hash("zzz"));
     }
 
     #[test]

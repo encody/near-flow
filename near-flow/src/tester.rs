@@ -609,6 +609,16 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
         });
     }
 
+    /// Makes the pending continuation look written by other code, as after an
+    /// upgrade that didn't drain the flow first: its next step refuses to run.
+    pub fn continue_on_other_code(&self) {
+        let mut inner = self.inner.borrow_mut();
+        match &mut inner.runs[self.id].state {
+            RunState::Pending { next, .. } => next.schema[0] ^= 1,
+            RunState::Finished(o) => panic!("near-flow: the run is not waiting for calls ({o:?})"),
+        }
+    }
+
     /// Runs this flow's next step now (all its calls must be resolved).
     pub fn step(&self) {
         let ready = self.with_pending(|_, results| results.iter().all(Option::is_some));

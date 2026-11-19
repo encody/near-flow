@@ -734,3 +734,24 @@ fn stuck_flows_age_out_and_can_be_abandoned() {
     t.settle();
     assert!(run.error().unwrap().contains("was abandoned"), "{:?}", run.error());
 }
+
+#[test]
+fn a_continuation_written_by_other_code_is_refused() {
+    let mut t = tester();
+    let run = t.start(|c| c.sum_two(svc()));
+    run.continue_on_other_code();
+    run.resolve(0, Ok(json!(1)));
+    t.settle();
+    let error = run.error().unwrap();
+    assert!(error.contains("panicked"), "the resume refuses to run: {error}");
+    assert!(t.trace().iter().any(|l| l.contains("it was started by other code")), "{:?}", t.trace());
+}
+
+#[test]
+fn enabled_features_change_the_schema_hash() {
+    use near_flow::__private::with_features;
+    let schema = [7; 8];
+    let (none, on, off) =
+        (with_features(schema, &[]), with_features(schema, &[true]), with_features(schema, &[false]));
+    assert!(none != on && on != off && none != off, "{none:?} {on:?} {off:?}");
+}

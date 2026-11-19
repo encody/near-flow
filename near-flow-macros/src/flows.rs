@@ -20,7 +20,7 @@ struct Args {
 /// `#[flows(max_result_len = N, gas = "manual")]`, both optional.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args =
-        Args { cap: quote!(::core::option::Option::None), manual_gas: false, text: attr.to_string() };
+        Args { cap: quote!(::core::option::Option::None), manual_gas: false, text: canonical(attr.clone()) };
     let parser = syn::punctuated::Punctuated::<syn::MetaNameValue, syn::Token![,]>::parse_terminated;
     for nv in syn::parse::Parser::parse2(parser, attr)? {
         if nv.path.is_ident("max_result_len") {
@@ -246,6 +246,46 @@ fn result_parts(ty: &Type) -> Option<(Type, Type)> {
     Some((ok, err))
 }
 
+/// Tokens as hashed: each token's own text, one space between tokens unless
+/// a punctuation mark joins the next, and groups by their delimiters. Unlike
+/// `TokenStream::to_string`, whose spacing may change between toolchains, it
+/// depends only on the tokens.
+pub(crate) fn canonical(tokens: TokenStream) -> String {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    let mut out = String::new();
+    for tt in tokens {
+        match tt {
+            TokenTree::Group(g) => {
+                let (open, close) = match g.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                out.push_str(&canonical(g.stream()));
+                out.push_str(close);
+                out.push(' ');
+            }
+            TokenTree::Punct(p) => {
+                out.push(p.as_char());
+                if p.spacing() == Spacing::Alone {
+                    out.push(' ');
+                }
+            }
+            TokenTree::Ident(i) => {
+                out.push_str(&i.to_string());
+                out.push(' ');
+            }
+            TokenTree::Literal(l) => {
+                out.push_str(&l.to_string());
+                out.push(' ');
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -281,7 +321,8 @@ fn expand_flow(
     check_forbidden(&f.block)?;
     // A captured local's type may be inferred in any step, so a continuation
     // is only safe to resume on exactly the flow that created it.
-    let flow_code = format!("{} {}", f.sig.to_token_stream(), f.block.to_token_stream());
+    let flow_code =
+        format!("{} {}", canonical(f.sig.to_token_stream()), canonical(f.block.to_token_stream()));
 
     let name = f.sig.ident.clone();
     let upper = name.to_string().to_uppercase();
@@ -560,6 +601,14 @@ fn expand_flow(
 #[cfg(test)]
 mod tests {
     use quote::quote;
+
+    #[test]
+    fn hashed_tokens_ignore_spacing_but_not_tokens() {
+        let canonical = |s: &str| super::canonical(s.parse().unwrap());
+        assert_eq!(canonical("a  ::  b( c ,d ) { x }"), canonical("a::b(c,d){x}"));
+        assert_ne!(canonical("a::b"), canonical("a: :b"), "`::` is one token, `: :` two");
+        assert_ne!(canonical("a b"), canonical("ab"));
+    }
 
     fn expand_err(body: proc_macro2::TokenStream) -> String {
         let item = quote! {
