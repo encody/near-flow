@@ -675,7 +675,13 @@ impl<'a> Lowerer<'a> {
         let count = Count::new(&bound.count);
         let count_tokens = count.tokens();
         self.loops.push(LoopBuild { head: 0, exit: 0, count, body_end: 0 });
-        let (iter, items) = (iter_var(li), format_ident!("__flow_items_{}", li));
+        // The buffer is carried across the loop's `.await`s: a missing bound
+        // on its items points at the iterable.
+        let items_span = match &kind {
+            LoopKind::For(_, iterable) => iterable.span(),
+            _ => span,
+        };
+        let (iter, items) = (iter_var(li), Ident::new(&format!("__flow_items_{li}"), items_span));
 
         let mut rest_live = uses_in_stmts(&rest);
         rest_live.extend(live_out.iter().cloned());

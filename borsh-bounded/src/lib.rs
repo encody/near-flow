@@ -121,6 +121,9 @@ mod near {
         near_sdk::json_types::I128 => 16,
         near_sdk::json_types::U64 => 8,
         near_sdk::json_types::I64 => 8,
+        // A `Vec<u8>`: its length, a curve tag, then at most an ML-DSA-65
+        // key's 1952 bytes.
+        near_sdk::PublicKey => 4 + 1 + 1952,
     }
 }
 
@@ -199,6 +202,24 @@ macro_rules! bounded {
             }
         }
 
+        #[cfg(feature = "schema")]
+        impl<$($p,)* const N: usize> borsh::BorshSchema for $name<$($p,)* N>
+        where
+            $inner: borsh::BorshSchema,
+        {
+            fn add_definitions_recursively(
+                definitions: &mut BTreeMap<borsh::schema::Declaration, borsh::schema::Definition>,
+            ) {
+                <$inner>::add_definitions_recursively(definitions)
+            }
+
+            fn declaration() -> borsh::schema::Declaration {
+                <$inner>::declaration()
+            }
+        }
+
+        /// Decodes the inner collection whole, then refuses it over `N`: an
+        /// oversized input costs its decoding before it is rejected.
         impl<$($p,)* const N: usize> BorshDeserialize for $name<$($p,)* N>
         where
             $inner: BorshDeserialize,
@@ -412,6 +433,48 @@ mod tests {
         for e in [Event::Cancelled { id: 1 }, Event::Cleared] {
             assert!(borsh::to_vec(&e).unwrap().len() < Event::MAX_BORSH_SIZE);
         }
+    }
+
+    #[derive(BorshSerialize, MaxBorshSize)]
+    struct Written {
+        #[borsh(serialize_with = "write_twice")]
+        #[max_borsh_size(8)]
+        n: u32,
+    }
+
+    fn write_twice<W: borsh::io::Write>(n: &u32, w: &mut W) -> borsh::io::Result<()> {
+        n.serialize(w)?;
+        n.serialize(w)
+    }
+
+    #[test]
+    fn written_bounds_and_primitives() {
+        exact(&Written { n: 1 });
+        exact(&usize::MAX);
+        exact(&[Some(u128::MAX); 2]);
+    }
+
+    #[cfg(feature = "near-sdk")]
+    #[test]
+    fn near_sdk_types_have_their_largest_encodings() {
+        exact(&"a".repeat(64).parse::<near_sdk::AccountId>().unwrap());
+        assert_eq!(<near_sdk::AccountId as MaxBorshSize>::MAX_BORSH_SIZE, 68);
+        exact(&near_sdk::NearToken::from_yoctonear(u128::MAX));
+        exact(&near_sdk::json_types::U128(u128::MAX));
+        let key = format!("ml-dsa-65:{}", near_sdk::bs58::encode(vec![7u8; 1952]).into_string());
+        exact(&key.parse::<near_sdk::PublicKey>().unwrap());
+    }
+
+    #[test]
+    fn over_capacity_is_refused_when_decoded() {
+        let string = borsh::to_vec(&"abcd".to_owned()).unwrap();
+        assert!(BoundedString::<3>::try_from_slice(&string).is_err());
+        let map = borsh::to_vec(&BTreeMap::from([(1u8, 1u8), (2, 2), (3, 3)])).unwrap();
+        assert!(BoundedBTreeMap::<u8, u8, 2>::try_from_slice(&map).is_err());
+        let set = borsh::to_vec(&BTreeSet::from([1u8, 2, 3])).unwrap();
+        assert!(BoundedBTreeSet::<u8, 2>::try_from_slice(&set).is_err());
+        assert!(serde_json::from_str::<BoundedVec<u8, 2>>("[1,2,3]").is_err());
+        assert!(serde_json::from_str::<BoundedVec<u8, 3>>("[1,2,3]").is_ok());
     }
 
     #[test]

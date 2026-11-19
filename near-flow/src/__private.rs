@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
+use borsh_bounded::MaxBorshSize;
 use near_sdk::{env, GasWeight, NearToken, Promise, PromiseError, PromiseOrValue};
 
 pub use borsh;
@@ -18,8 +19,15 @@ use crate::config;
 
 /// A suspended flow: which step to run next and the locals that live across
 /// the `.await`, one Borsh blob each.
-#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Continuation {
+///
+/// The one layout of the message: [`Continuation`] is it as written and
+/// read, and [`bound::Continuation`] the same struct with each field's type
+/// bounded, from which its largest encoding is derived (ADR 0003), so the
+/// two can't drift apart.
+#[derive(
+    BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq, MaxBorshSize,
+)]
+pub struct ContinuationOf<Vars, Caps, Trace, Labels, Notes> {
     /// The flow's id, or 0 if it has none yet (one is allocated when the
     /// flow first acquires a lock or awaits).
     pub flow: u64,
@@ -29,22 +37,23 @@ pub struct Continuation {
     /// Static gas of this step's resume receipt: the step and the most
     /// expensive path after it, given the iterations its loops have left.
     pub reserve: u64,
-    pub vars: Vec<Vec<u8>>,
+    pub vars: Vars,
     /// Length cap for each awaited call's result, in order.
-    pub caps: Vec<u32>,
+    pub caps: Caps,
     /// Trace id (`trace` feature only; empty otherwise).
-    pub trace: String,
-    /// Callee and method of each awaited call, for the trace (`trace`
-    /// feature only).
-    pub labels: Vec<String>,
-    /// Labels for the first calls only; how many calls past them.
-    pub unlabelled: u16,
+    pub trace: Trace,
+    /// Callee and method of the first awaited calls, for the trace (`trace`
+    /// feature only); the results' count says how many more there are.
+    pub labels: Labels,
     /// What the previous step learned after its own code ran, for the
     /// resume's first line.
-    pub notes: Vec<String>,
+    pub notes: Notes,
     /// Notes past the most a continuation carries.
     pub dropped_notes: u16,
 }
+
+/// A continuation as written and read.
+pub type Continuation = ContinuationOf<Vec<Vec<u8>>, Vec<u32>, String, Vec<String>, Vec<String>>;
 
 /// The continuation's largest encoding, derived from its type (ADR 0003):
 /// [`Continuation`]'s layout, with every field bounded. `V` is the carried
@@ -65,22 +74,15 @@ pub mod bound {
     /// A note: at most one trace line.
     pub const NOTE_LEN: usize = super::MAX_TRACE_LINE;
 
-    #[derive(BorshSerialize, MaxBorshSize)]
-    pub struct Continuation<V, W, const LABELS: usize, const NOTES: usize> {
-        pub flow: u64,
-        pub step: u16,
-        pub schema: [u8; 8],
-        pub reserve: u64,
-        pub vars: V,
-        #[borsh(bound(serialize = ""))]
-        pub caps: Caps<W>,
-        pub trace: BoundedString<TRACE_ID_LEN>,
-        #[borsh(bound(serialize = ""))]
-        pub labels: Labels<W, LABELS>,
-        pub unlabelled: u16,
-        pub notes: BoundedVec<BoundedString<NOTE_LEN>, NOTES>,
-        pub dropped_notes: u16,
-    }
+    /// [`super::ContinuationOf`] with every field bounded: `V` is the carried
+    /// locals, `W` what the step awaits.
+    pub type Continuation<V, W, const LABELS: usize, const NOTES: usize> = super::ContinuationOf<
+        V,
+        Caps<W>,
+        BoundedString<TRACE_ID_LEN>,
+        Labels<W, LABELS>,
+        BoundedVec<BoundedString<NOTE_LEN>, NOTES>,
+    >;
 
     /// One result cap per call `W` makes.
     pub struct Caps<W>(pub Vec<u32>, pub PhantomData<W>);
@@ -164,7 +166,7 @@ pub mod bound {
 }
 
 /// Arguments of a finalizer.
-#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq, MaxBorshSize)]
 pub struct FinalizeArgs {
     pub flow: u64,
     /// The step whose resume receipt this finalizer follows.
@@ -173,16 +175,16 @@ pub struct FinalizeArgs {
     /// to the caller.
     pub outermost: bool,
     /// Trace id (`trace` feature only).
-    pub trace: String,
+    pub trace: borsh_bounded::BoundedString<{ bound::TRACE_ID_LEN }>,
 }
 
 /// Arguments of `__flow_wrap`.
-#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq, MaxBorshSize)]
 pub struct WrapArgs {
     /// Index of the `.forward()` in the flow's exit table.
     pub exit: u16,
     /// Trace line prefix (`trace` feature only).
-    pub trace_prefix: String,
+    pub trace_prefix: borsh_bounded::BoundedString<MAX_TRACE_LINE>,
 }
 
 /// Exit index meaning "a resume step panicked".
@@ -530,7 +532,6 @@ impl FlowMeta {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
         let mut labels = calls.labels;
-        let unlabelled = labels.len().saturating_sub(self.trace_labels as usize);
         labels.truncate(self.trace_labels as usize);
         for l in &mut labels {
             *l = borsh_bounded::BoundedString::<{ bound::LABEL_LEN }>::truncating(l).into_inner();
@@ -545,7 +546,6 @@ impl FlowMeta {
             caps: calls.caps,
             trace: current_trace(),
             labels,
-            unlabelled: unlabelled as u16,
             notes,
             dropped_notes,
         }
@@ -1040,13 +1040,22 @@ pub fn trace_start(meta: &FlowMeta) -> String {
 }
 
 /// A resume receipt's trace line, written before the step's code runs.
+/// A continuation's notes, each followed by `; `, and how many were dropped.
+fn notes_text(cont: &Continuation) -> String {
+    let mut notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
+    if cont.dropped_notes > 0 {
+        notes.push_str(&format!("{} more notes dropped; ", cont.dropped_notes));
+    }
+    notes
+}
+
 pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult]) {
     if PROFILE {
         log_step_tag(meta, "resume", cont.step);
     }
     if !TRACE {
-        if !cont.notes.is_empty() {
-            log_trace(notes_line(meta, "", cont.flow, &cont.notes));
+        if !cont.notes.is_empty() || cont.dropped_notes > 0 {
+            log_trace(notes_line(meta, "", cont.flow, notes_text(cont).trim_end_matches("; ")));
         }
         return;
     }
@@ -1069,10 +1078,7 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         calls.push(format!("+{} more", results.len() - shown));
     }
     // Notes before the call list, so that the line's length cap cuts labels first.
-    let mut notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
-    if cont.dropped_notes > 0 {
-        notes.push_str(&format!("{} more notes dropped; ", cont.dropped_notes));
-    }
+    let notes = notes_text(cont);
     log_trace(format!(
         "{}step {} at {}, {notes}{}, {}",
         prefix(meta, &cont.trace),
@@ -1122,9 +1128,9 @@ fn flow_prefix(meta: &FlowMeta, trace: &str, flow: u64) -> String {
     }
 }
 
-/// One line carrying a flow's notes.
-fn notes_line(meta: &FlowMeta, trace: &str, flow: u64, notes: &[String]) -> String {
-    format!("{}{}", flow_prefix(meta, trace, flow), notes.join("; "))
+/// One line carrying a flow's notes, `text`.
+fn notes_line(meta: &FlowMeta, trace: &str, flow: u64, text: &str) -> String {
+    format!("{}{text}", flow_prefix(meta, trace, flow))
 }
 
 /// Schedules `__flow_note` for notes still pending as the flow ends.
@@ -1132,8 +1138,11 @@ fn send_notes(meta: &FlowMeta, flow: u64) {
     let notes = take_notes();
     if !notes.is_empty() {
         // The step has ended, so its trace id is the ended step's.
-        let line = with_ended_step(|s| notes_line(meta, &s.trace, flow, &notes))
-            .unwrap_or_else(|| notes_line(meta, "", flow, &notes));
+        let text = notes.join("; ");
+        let line = with_ended_step(|s| notes_line(meta, &s.trace, flow, &text))
+            .unwrap_or_else(|| notes_line(meta, "", flow, &text));
+        // One trace line, as `__flow_note` logs it, which bounds its arguments.
+        let line = borsh_bounded::BoundedString::<MAX_TRACE_LINE>::truncating(&line).into_inner();
         own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
     }
 }
@@ -1269,8 +1278,12 @@ fn schedule_step(
         with_ended_step(|s| log_schedule(s, Some(next.step), &calls, None));
     }
     let gas = meta.gas.get(next.step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
-    let finalize_args =
-        FinalizeArgs { flow: next.flow, step: next.step, outermost, trace: next.trace.clone() };
+    let finalize_args = FinalizeArgs {
+        flow: next.flow,
+        step: next.step,
+        outermost,
+        trace: borsh_bounded::BoundedString::truncating(&next.trace),
+    };
     let finalize_args = borsh::to_vec(&finalize_args).unwrap();
     // The outermost finalizer may create `__flow_reject`.
     let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
@@ -1442,6 +1455,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             } else {
                 String::new()
             };
+            let trace_prefix = borsh_bounded::BoundedString::truncating(&trace_prefix);
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());
@@ -1537,7 +1551,8 @@ pub fn wrap() {
         env::log_str("near-flow-profile: - - wrap 0");
     }
     let args = env::input().and_then(|b| WrapArgs::try_from_slice(&b).ok());
-    let (exit, trace_prefix) = args.map(|a| (a.exit, a.trace_prefix)).unwrap_or((0, String::new()));
+    let (exit, trace_prefix) =
+        args.map(|a| (a.exit, a.trace_prefix.into_inner())).unwrap_or((0, String::new()));
     let outcome = match env::promise_result_checked(0, usize::MAX) {
         Ok(value) => FlowOutcome::Done { value, exit },
         Err(_) => FlowOutcome::Failed { error: b"near-flow: the forwarded call reverted".to_vec(), exit },

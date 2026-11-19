@@ -401,6 +401,46 @@ fn is_unbounded(a: &syn::Attribute) -> bool {
     segs == ["flow", "unbounded"]
 }
 
+/// `#[flow::unbounded]` applies to a name: one bound more than once in the
+/// flow (shadowed, or in another branch) would opt out every binding of it,
+/// so it is refused.
+fn check_unbounded_names(
+    params: &[Param],
+    block: &syn::Block,
+    unbounded: &std::collections::HashSet<String>,
+) -> syn::Result<()> {
+    struct Count<'a>(
+        &'a std::collections::HashSet<String>,
+        std::collections::HashMap<String, Vec<proc_macro2::Span>>,
+    );
+    impl<'ast> syn::visit::Visit<'ast> for Count<'_> {
+        fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+            let name = p.ident.to_string();
+            if self.0.contains(&name) {
+                self.1.entry(name).or_default().push(p.ident.span());
+            }
+            syn::visit::visit_pat_ident(self, p);
+        }
+    }
+    let mut count = Count(unbounded, Default::default());
+    for p in params.iter().filter(|p| unbounded.contains(&p.ident.to_string())) {
+        count.1.entry(p.ident.to_string()).or_default().push(p.ident.span());
+    }
+    syn::visit::Visit::visit_block(&mut count, block);
+    let mut errors = Vec::new();
+    for (name, spans) in count.1.iter().filter(|(_, s)| s.len() > 1) {
+        errors.push(syn::Error::new(
+            spans[1],
+            format!(
+                "near-flow: `{name}` is marked `#[flow::unbounded]` and bound {} times in this flow; the mark \
+                 applies to every `{name}`, so give the unbounded one its own name",
+                spans.len()
+            ),
+        ));
+    }
+    crate::analysis::combine(errors)
+}
+
 /// Removes `#[flow::unbounded]` from the body's `let`s, returning the names
 /// they bind.
 fn take_unbounded_lets(block: &mut syn::Block) -> Vec<String> {
@@ -568,6 +608,7 @@ fn expand_flow(
     let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
     let mut block = f.block.clone();
     unbounded.extend(take_unbounded_lets(&mut block));
+    check_unbounded_names(&params, &block, &unbounded)?;
     let opts = crate::lower::Options {
         meta: &meta_path,
         cap,
@@ -987,6 +1028,21 @@ mod tests {
         let out =
             super::gated(&quote!(#[cfg(feature = "x")]), quote! { fn a() {} fn b() {} const C: u64 = 1; });
         assert_eq!(out.to_string().matches("cfg").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn an_unbounded_name_bound_twice_is_refused() {
+        let err = expand_err(quote! {
+            #[flow::unbounded] let s = String::new();
+            let _ = X::at(&t).go().await;
+            if a > 1 { let s = 1u8; }
+            Ok(a)
+        });
+        assert!(err.contains("`s` is marked `#[flow::unbounded]` and bound 2 times"), "{err}");
+        let fine = expand_err(
+            quote! { #[flow::unbounded] let s = String::new(); let _ = X::at(&t).go().await; Ok(a) },
+        );
+        assert!(!fine.contains("bound"), "{fine}");
     }
 
     #[test]

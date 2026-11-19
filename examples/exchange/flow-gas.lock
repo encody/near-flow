@@ -5,6 +5,7 @@ version = 2
 
 [flows.audit.steps.0]
 <<<<<<< HEAD
+<<<<<<< HEAD
 layout = "fb182139623c175a"
 receipt = 5084450948648
 
@@ -58,52 +59,63 @@ calls = [2524405948236]
 =======
 layout = "fede9f3a8a51e330"
 receipt = 5088300913116
+=======
+layout = "10d67772baff40ec"
+receipt = 5064943370085
+>>>>>>> e1a9870 (Bounded locals: address review of #21)
 
 [flows.audit.steps.1]
-layout = "af2d270104486f54"
-receipt = 3351854346292
-finalize = 2305129896199
+layout = "b94908a7757485a6"
+receipt = 3335129685214
+finalize = 2307528534918
 calls = [2396814559109, 2377952840136]
 
 [flows.holdings.steps.0]
-layout = "6f369165a080d2fd"
-receipt = 3003634341586
+layout = "567a96e624d850c3"
+receipt = 3001620206526
 forward = 2167873236147
 
 [flows.holdings_untyped.steps.0]
-layout = "90654f29f8daa581"
-receipt = 4330885967368
+layout = "a1ebc94176c6a929"
+receipt = 4316450140141
 
 [flows.holdings_untyped.steps.1]
-layout = "4c18eb532f199f47"
-receipt = 3034526302330
-finalize = 2312143767489
+layout = "2233ad7488a306e3"
+receipt = 3026924109520
+finalize = 2314542406208
 calls = [2396814559109]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
-layout = "3f480077b1b8a922"
-receipt = 4363713440642
+layout = "6ee46aaea6b9cb32"
+receipt = 4350017874112
 
 [flows.withdraw.steps.1]
-layout = "e7c7b6c6a0a68907"
-receipt = 3054483873214
-finalize = 2647265252778
+layout = "a75ecedb3503c939"
+receipt = 3046881680404
+finalize = 2649929810520
 calls = [2624138595736]
 
 [flows.withdraw_checked.steps.0]
-layout = "d4ab24dbb99372ea"
-receipt = 4358223852441
+layout = "7fc187eac8107738"
+receipt = 4343605373382
 
 [flows.withdraw_checked.steps.1]
-layout = "d1d51311ccac76b6"
-receipt = 4168006539306
-finalize = 2312143767489
+layout = "f1c146e4814aba46"
+receipt = 4164009346483
+finalize = 2314542406208
 calls = [2396814559109]
 
 [flows.withdraw_checked.steps.3]
+<<<<<<< HEAD
 layout = "a5046183a0d5f726"
 receipt = 3061976880978
 finalize = 2260659926118
 calls = [2527520140954]
 >>>>>>> 043a4c8 (Carried locals have a bounded size)
+=======
+layout = "69ca0418962b29da"
+receipt = 3054374688168
+finalize = 2263058564837
+calls = [2522960140954]
+>>>>>>> e1a9870 (Bounded locals: address review of #21)

@@ -215,5 +215,32 @@ mod exports {
 /// }
 /// # fn main() {}
 /// ```
+/// and a bound larger than the continuation's cap doesn't compile either:
+///
+/// ```compile_fail,E0080
+/// use near_flow::prelude::*;
+/// use near_sdk::{near, AccountId, PanicOnDefault};
+///
+/// #[near_flow::ext(ext_svc)]
+/// pub trait Svc {
+///     fn get(&self) -> u64;
+/// }
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(gas = "manual")]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self, svc: AccountId, big: BoundedVec<u8, 20000>) -> u64 {
+///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         big.len() as u64
+///     }
+/// }
+/// // The check runs where the flow is compiled for use, as every contract's
+/// // exported methods are.
+/// fn main() { let _: fn(&mut C, _, _) -> _ = C::f; }
+/// ```
 #[doc(hidden)]
 pub mod carried_locals_need_a_bound {}

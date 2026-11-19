@@ -35,7 +35,7 @@ pub trait MaxBorshSize {
 
 An associated const rather than a function: every bound below is in the type, so the size is a constant and can be checked at compile time. Sums and products saturate, so an absurd bound reports the cap rather than overflowing.
 
-- **Implemented for:** integers, `bool`, `char`, `()`, arrays, tuples, `Option<T>` (1 + `T`), `Result<T, E>` (1 + the larger), and the near-sdk types flows commonly carry: `AccountId` (4 + 64), `NearToken`, `Gas`, `PublicKey`, `CryptoHash`, and `json_types`' `U128`, `U64`, `I128` and `I64`. near-flow's own result types (`Reverted`, `Unreadable`, `CallResult<T>`) implement it too (see below).
+- **Implemented for:** integers, `bool`, `char`, `()`, arrays, tuples, `Option<T>` (1 + `T`), `Result<T, E>` (1 + the larger), and the near-sdk types flows commonly carry: `AccountId` (4 + 64), `NearToken`, `Gas`, `PublicKey` (a `Vec<u8>` of a curve tag and the key: 4 + 1 + 1952, for ML-DSA-65 keys), `CryptoHash`, and `json_types`' `U128`, `U64`, `I128` and `I64`. near-flow's own result types (`Reverted`, `Unreadable`, `CallResult<T>`) implement it too (see below).
 - **Not implemented for** `Vec`, `String`, `HashMap`, `BTreeMap`, `Base64VecU8` and the like: their size has no bound. A raw call result (`.raw()`, `.returns_raw()`) resolves to `Vec<u8>`, so carrying one needs a bounded type or the opt-out.
 - **Derive:** `#[derive(MaxBorshSize)]` sums a struct's fields and takes 1 plus the largest variant for an enum. It follows Borsh's attributes: `#[borsh(skip)]` fields count 0, and a field with `serialize_with` needs an explicit `#[max_borsh_size(N)]`, since the derive can't see its output.
 
@@ -111,13 +111,15 @@ Like ADR 0001's `check_calls`, the `const` assertion fires only on a full build.
 
 **The schema hash covers near-flow's format.** A near-flow upgrade can change how continuations and its other messages are encoded, or what their bounds are, without any change to the flow's code. near-flow keeps a `FORMAT_VERSION`, bumped whenever any message it encodes changes layout or bounds, and every `SCHEMA_HASH` includes it. A golden test guards the bump: it encodes one fixture of each message and compares the bytes with those recorded for the current `FORMAT_VERSION`, so changing an encoding fails near-flow's own CI until the version is bumped and the fixtures are recorded again. An upgrade that leaves the format alone rejects nothing, as with a compiler upgrade. `SCHEMA_HASH` is computed by `near-flow-macros` at compile time, so `FORMAT_VERSION` is defined there and re-exported by `near-flow`, which depends on the macro crate at an exact `=` version so the two can't drift; the golden test lives in `near-flow` and checks the re-exported value.
 
+*As implemented*, the continuation that is written and read and the bounded one are two instantiations of one generic struct, so their fields can't drift apart; `FinalizeArgs` and `WrapArgs` bound their trace fields and derive their bounds; `__flow_note`'s line is cut to one trace line. `FlowOutcome` embeds the flow's result, which has no bound yet (ADR 0002, outside the guarantee).
+
 **The same rule applies to every message near-flow encodes**: resume and finalizer arguments, `FlowOutcome` and `__flow_note`'s arguments each derive their bound, which ADR 0002's argument caps then use instead of a figure kept by hand. Where a message embeds a user value, such as a flow's return value, its bound comes from that type when it implements the trait, and from ADR 0002's cap otherwise.
 
 With every local bounded, ADR 0002's runtime continuation check can't fire, and C charges decoding at the continuation's real bound rather than at the cap, so budgets shrink as well.
 
 ### The opt-out
 
-`#[flow::unbounded]` on the `let` that declares a local, or on a flow parameter, removes the bound for that local only. The macro strips it from the generated entry method, so `#[near]` never sees it. The continuation then keeps ADR 0002's runtime check and its consequence: the flow fails at the `.await` with the step committed. A step carrying an unbounded local still gets ADR 0002's compile warning, so the opt-out stays visible.
+`#[flow::unbounded]` on the `let` that declares a local, or on a flow parameter, removes the bound for that local only. *As implemented*, the mark applies to a name, so a name it marks must be bound once in the flow: shadowing it, or binding it in another branch, is a compile error asking for another name. The macro strips it from the generated entry method, so `#[near]` never sees it. The continuation then keeps ADR 0002's runtime check and its consequence: the flow fails at the `.await` with the step committed. A step carrying an unbounded local still gets ADR 0002's compile warning, so the opt-out stays visible.
 
 ### Entry arguments
 

@@ -11,8 +11,9 @@ use syn::{parse_macro_input, Attribute, Data, DeriveInput, Field, Fields};
 ///
 /// Fields marked `#[borsh(skip)]` count zero. A field encoded another way
 /// (`#[borsh(serialize_with = ..)]`) needs its bound written out:
-/// `#[max_borsh_size(N)]`. `#[max_borsh_size(crate = "path")]` on the type
-/// names the crate when it is re-exported.
+/// `#[max_borsh_size(N)]`. The trait is named through the deriving crate's
+/// dependency on `borsh-bounded`, or else on `near-flow`, which re-exports
+/// it; `#[max_borsh_size(crate = "path")]` on the type names it otherwise.
 #[proc_macro_derive(MaxBorshSize, attributes(max_borsh_size))]
 pub fn derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -114,8 +115,45 @@ fn field_bound(field: &Field) -> syn::Result<FieldBound> {
     }
 }
 
+/// How the deriving crate names `borsh-bounded`, from its manifest: its own
+/// dependency on it (renamed or not), else `near-flow`'s re-export.
+fn default_crate_path() -> TokenStream2 {
+    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("borsh-bounded") {
+        return quote!(::borsh_bounded);
+    }
+    let manifest = std::env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml")).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok());
+    let Some(manifest) = manifest else { return quote!(::borsh_bounded) };
+    let mut tables: Vec<&toml::Table> = Vec::new();
+    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        tables.extend(manifest.get(key).and_then(toml::Value::as_table));
+        for target in
+            manifest.get("target").and_then(toml::Value::as_table).into_iter().flat_map(|t| t.values())
+        {
+            tables.extend(target.get(key).and_then(toml::Value::as_table));
+        }
+    }
+    // The name the crate is known by, for a dependency on `package`.
+    let known_as = |package: &str| {
+        tables.iter().flat_map(|t| t.iter()).find_map(|(name, dep)| {
+            let actual = dep.get("package").and_then(toml::Value::as_str).unwrap_or(name);
+            (actual == package)
+                .then(|| syn::Ident::new(&name.replace('-', "_"), proc_macro2::Span::call_site()))
+        })
+    };
+    if let Some(name) = known_as("borsh-bounded") {
+        quote!(::#name)
+    } else if let Some(name) = known_as("near-flow") {
+        quote!(::#name::borsh_bounded)
+    } else {
+        quote!(::borsh_bounded)
+    }
+}
+
 fn crate_path(attrs: &[Attribute]) -> syn::Result<TokenStream2> {
-    let mut path = quote!(::borsh_bounded);
+    let mut path = default_crate_path();
     for attr in attrs.iter().filter(|a| a.path().is_ident("max_borsh_size")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {

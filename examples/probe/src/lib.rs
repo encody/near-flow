@@ -11,6 +11,17 @@ pub trait Token {
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
+/// Derives its bound through near-flow's re-export, with no dependency on
+/// `borsh-bounded`.
+#[near(serializers = [borsh])]
+#[derive(MaxBorshSize)]
+pub struct Reading {
+    pub token: AccountId,
+    pub amount: U128,
+}
+
+const _: () = assert!(<Reading as MaxBorshSize>::MAX_BORSH_SIZE == 68 + 16);
+
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
 pub struct Probe {

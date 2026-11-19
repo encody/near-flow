@@ -11,7 +11,7 @@ use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapA
 use near_flow::drain::InFlight;
 use near_flow::{BoundedString, BoundedVec, Call, MaxBorshSize};
 
-const RECORDED_FOR: u32 = 2;
+const RECORDED_FOR: u32 = 3;
 
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let cont = Continuation {
@@ -23,12 +23,11 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         caps: vec![11, 12],
         trace: "t".into(),
         labels: vec!["a.b".into()],
-        unlabelled: 3,
         notes: vec!["n".into()],
         dropped_notes: 4,
     };
-    let finalize = FinalizeArgs { flow: 7, step: 2, outermost: true, trace: "t".into() };
-    let wrap = WrapArgs { exit: 3, trace_prefix: "p".into() };
+    let finalize = FinalizeArgs { flow: 7, step: 2, outermost: true, trace: BoundedString::truncating("t") };
+    let wrap = WrapArgs { exit: 3, trace_prefix: BoundedString::truncating("p") };
     vec![
         ("Continuation", borsh::to_vec(&cont).unwrap()),
         ("FinalizeArgs", borsh::to_vec(&finalize).unwrap()),
@@ -46,7 +45,7 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
 const RECORDED: &[(&str, &str)] = &[
     (
         "Continuation",
-        "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e62030001000000010000006e0400",
+        "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e6201000000010000006e0400",
     ),
     ("FinalizeArgs", "07000000000000000200010100000074"),
     ("WrapArgs", "03000100000070"),
@@ -93,7 +92,6 @@ fn both<'a>(
         caps: Caps(vec![5], PhantomData),
         trace: BoundedString::truncating(trace),
         labels: Labels(vec![label.to_owned()], PhantomData),
-        unlabelled: 1,
         notes: BoundedVec::try_from(vec![BoundedString::truncating(note)]).unwrap(),
         dropped_notes: 2,
     };
@@ -106,7 +104,6 @@ fn both<'a>(
         caps: vec![5],
         trace: trace.to_owned(),
         labels: vec![label.to_owned()],
-        unlabelled: 1,
         notes: vec![note.to_owned()],
         dropped_notes: 2,
     };
@@ -126,4 +123,31 @@ fn a_continuation_filled_to_every_bound_is_exactly_its_bound() {
     let (trace, label, note) = ("t".repeat(TRACE_ID_LEN), "l".repeat(LABEL_LEN), "n".repeat(NOTE_LEN));
     let (typed, _) = both(&3, &b, &trace, &label, &note);
     assert_eq!(borsh::to_vec(&typed).unwrap().len(), Typed::MAX_BORSH_SIZE);
+}
+
+/// Every message between near-flow's receipts derives its bound from its
+/// type, and the largest value encodes to exactly it.
+#[test]
+fn the_largest_messages_encode_to_their_bounds() {
+    use near_flow::__private::bound::TRACE_ID_LEN;
+    let finalize = FinalizeArgs {
+        flow: u64::MAX,
+        step: u16::MAX,
+        outermost: true,
+        trace: BoundedString::truncating(&"t".repeat(TRACE_ID_LEN)),
+    };
+    assert_eq!(borsh::to_vec(&finalize).unwrap().len(), FinalizeArgs::MAX_BORSH_SIZE);
+    let wrap = WrapArgs { exit: u16::MAX, trace_prefix: BoundedString::truncating(&"p".repeat(10_000)) };
+    assert_eq!(borsh::to_vec(&wrap).unwrap().len(), WrapArgs::MAX_BORSH_SIZE);
+}
+
+#[test]
+fn call_results_have_their_largest_encoding_as_bound() {
+    use near_flow::{CallResult, Unreadable};
+    let worst: CallResult<u64> = Ok(Err(Unreadable::Undecodable { len: usize::MAX }));
+    assert_eq!(borsh::to_vec(&worst).unwrap().len(), <CallResult<u64> as MaxBorshSize>::MAX_BORSH_SIZE);
+    assert_eq!(
+        <Unreadable as MaxBorshSize>::MAX_BORSH_SIZE,
+        borsh::to_vec(&Unreadable::TooLong(1)).unwrap().len()
+    );
 }

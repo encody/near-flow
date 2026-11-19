@@ -10,6 +10,8 @@ rust-version.workspace = true
 [features]
 # `MaxBorshSize` for near-sdk's types (`AccountId`, `NearToken`, `Gas`, `json_types`).
 near-sdk = ["dep:near-sdk"]
+# `BorshSchema` for the bounded types, as their inner collections'.
+schema = ["borsh/unstable__schema"]
 
 [dependencies]
 borsh = { version = "1.5", features = ["derive"] }
