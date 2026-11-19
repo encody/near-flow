@@ -1,5 +1,8 @@
 //! Loops containing `.await`, and `join_at_most`.
 
+// These contracts have no `flow-gas.lock`, so every flow warns of its gaps.
+#![allow(deprecated)]
+
 use near_flow::prelude::*;
 use near_flow::FlowTester;
 use near_sdk::serde_json::json;

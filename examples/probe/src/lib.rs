@@ -169,4 +169,19 @@ impl Probe {
         let b = ext_token::ext_awaitable(token).ft_balance_of(me).await;
         U128(a.ok().and_then(Result::ok).map_or(0, |v| v.0) + b.ok().and_then(Result::ok).map_or(0, |v| v.0))
     }
+
+    /// A read, then `Err`: step 1's report goes in a `__flow_note` receipt as
+    /// the flow fails there.
+    pub async fn reported_failure(&mut self, token: AccountId) -> Result<U128, String> {
+        let _ = ext_token::ext_awaitable(token).ft_balance_of(env::current_account_id()).await;
+        Err("probe: asked to fail".to_owned())
+    }
+
+    /// A read, then a tail call: step 1's report goes in a `__flow_note`
+    /// receipt beside `__flow_wrap`.
+    pub async fn reported_forward(&mut self, token: AccountId) -> U128 {
+        let me = env::current_account_id();
+        let _ = ext_token::ext_awaitable(token.clone()).ft_balance_of(me.clone()).await;
+        return ext_token::ext_awaitable(token).ft_balance_of(me).forward();
+    }
 }

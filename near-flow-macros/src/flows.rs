@@ -132,13 +132,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         ));
     }
 
+    let self_ty = item.self_ty.clone();
     let mut helpers = TokenStream::new();
     let mut new_items = Vec::new();
     let mut errors = Vec::new();
     for it in std::mem::take(&mut item.items) {
         match it {
             ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
-                match expand_flow(f, &args, lockfile.as_ref().map(|l| &l.0), &schema_base) {
+                match expand_flow(f, &args, lockfile.as_ref().map(|l| &l.0), &schema_base, &self_ty) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -307,6 +308,30 @@ pub(crate) fn canonical(tokens: TokenStream) -> String {
     out
 }
 
+/// A function that warns, as deprecated code does, when `condition` (a
+/// constant the compiler evaluates) holds.
+fn compile_warning(
+    name: &proc_macro2::Ident,
+    condition: TokenStream,
+    note: &str,
+    at: proc_macro2::Span,
+) -> TokenStream {
+    quote_spanned! {at=>
+        #[allow(dead_code)]
+        fn #name() {
+            struct Warn<const ON: bool>;
+            impl Warn<true> {
+                #[deprecated(note = #note)]
+                const NOTE: () = ();
+            }
+            impl Warn<false> {
+                const NOTE: () = ();
+            }
+            let () = Warn::<{ #condition }>::NOTE;
+        }
+    }
+}
+
 pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -321,6 +346,7 @@ fn expand_flow(
     args: &Args,
     lockfile: Option<&near_flow_profile::Lockfile>,
     schema_base: &str,
+    self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
     let (cap, manual_gas, warn_budget_above) = (&args.cap, args.manual_gas, args.warn_budget_above);
     let report_gas_above = args.report_gas_above;
@@ -361,8 +387,13 @@ fn expand_flow(
     let prefix = format!("__FLOW_{upper}_");
     let lowered = lower(&params, &f.block, &rw, &meta_path, cap, &prefix)?;
     let name_str = name.to_string();
-    let gas =
-        crate::gas::plan(&name_str, &lowered.edges, &lowered.loops, lockfile.map(|l| l.flows.get(&name_str)));
+    // Without a lockfile, every site is a gap, as with an empty one.
+    let lock = match lockfile {
+        Some(l) => Some(l.flows.get(&name_str)),
+        None if manual_gas => None,
+        None => Some(None),
+    };
+    let gas = crate::gas::plan(&name_str, &lowered.edges, &lowered.loops, lock);
     let cap_message = format!(
         "this flow's most expensive path needs more than the {} prepaid gas limit; split it into smaller flows",
         crate::gas::tgas(crate::gas::MAX_PREPAID_GAS)
@@ -412,21 +443,38 @@ fn expand_flow(
         )
     };
     let mut notes = gaps;
-    if !gas.low_overrides.is_empty() {
-        notes.push(format!(
-            "overrides gas below what {} measured for {}",
-            near_flow_profile::FILE_NAME,
-            gas.low_overrides.join(", ")
+    // Warnings on values only the compiler knows (constant expressions):
+    // each is a deprecated item the compiler picks only when its condition
+    // holds.
+    let mut checks = TokenStream::new();
+    for (i, check) in gas.override_checks.iter().enumerate() {
+        let measured = check.measured;
+        let sum = check.overrides.iter().map(|e| quote!(+ ::near_flow::__private::near_sdk::Gas::as_gas(#e)));
+        let note = format!(
+            "near-flow: flow `{name}` overrides gas for {} below the {} that {} measured for it",
+            check.what,
+            crate::gas::tgas(measured),
+            near_flow_profile::FILE_NAME
+        );
+        let at = check.overrides[0].span();
+        checks.extend(compile_warning(
+            &format_ident!("__flow_{}_override_{}", name, i),
+            quote_spanned!(at=> (0u64 #(#sum)*) < #measured),
+            &note,
+            at,
         ));
     }
-    if gas.min_budget() > warn_budget_above {
-        notes.push(format!(
-            "needs at least {} of prepaid gas, above the {} that `warn_budget_above` allows, which leaves a \
-             calling contract little room",
-            crate::gas::tgas(gas.min_budget()),
-            crate::gas::tgas(warn_budget_above)
-        ));
-    }
+    let budget_note = format!(
+        "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_budget_above` allows, which leaves \
+         a calling contract little room",
+        crate::gas::tgas(warn_budget_above)
+    );
+    checks.extend(compile_warning(
+        &format_ident!("__flow_{}_budget_warning", name),
+        quote!(<#self_ty>::#budget_const > #warn_budget_above),
+        &budget_note,
+        f.sig.ident.span(),
+    ));
     if manual_gas && gas.unset_calls > 0 {
         notes.push(format!(
             "has {} cross-contract call(s) with no `.gas_hint(..)` or `.gas_override(..)`; with `gas = \"manual\"` \
@@ -530,6 +578,9 @@ fn expand_flow(
 
         #cfgs
         #gas_warning
+
+        #cfgs
+        #checks
 
         #cfgs
         #gap_error
@@ -658,6 +709,35 @@ fn expand_flow(
 #[cfg(test)]
 mod tests {
     use quote::quote;
+
+    #[test]
+    fn gas_arguments_parse_and_are_checked() {
+        let args = super::parse_args(quote!(warn_budget_above = 200, report_gas_above = 75)).unwrap();
+        assert_eq!((args.warn_budget_above, args.report_gas_above), (200 * crate::gas::TGAS, 75));
+        let err = super::parse_args(quote!(report_gas_above = 0)).err().unwrap().to_string();
+        assert!(err.contains("a percentage, 1 to 100"), "{err}");
+        assert!(super::parse_args(quote!(report_gas_above = 101)).is_err());
+        assert!(super::parse_args(quote!(warn_budget_above = "x")).is_err());
+    }
+
+    /// Without a lockfile (this crate has none), every site is a gap: native
+    /// builds warn, a wasm build that isn't profiling fails.
+    #[test]
+    fn a_missing_lockfile_makes_every_site_a_gap() {
+        let item = quote! {
+            #[near]
+            impl C {
+                pub async fn f(&mut self, t: AccountId) -> u64 {
+                    let _ = X::at(&t).go().await;
+                    1
+                }
+            }
+        };
+        let out = super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string();
+        assert!(out.contains("the entry (never profiled)"), "{out}");
+        assert!(out.contains("cfg (target_arch = \"wasm32\")") && out.contains("PROFILE"), "{out}");
+        assert!(out.contains("warn_budget_above"), "the budget warning is emitted: {out}");
+    }
 
     #[test]
     fn hashed_tokens_ignore_spacing_but_not_tokens() {

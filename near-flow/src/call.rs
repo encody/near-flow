@@ -398,6 +398,18 @@ impl Pending {
         }
     }
 
+    /// The static gas it is built with given `min`: [`Pending::build_with_min_gas`]'s,
+    /// or 0 for a promise near-sdk's builder built.
+    pub(crate) fn static_gas(&self, min: Gas) -> Gas {
+        match &self.source {
+            Source::Lazy { config, .. } => self
+                .exact
+                .unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))))
+                .max(config.static_gas),
+            Source::Built(_) => Gas::from_gas(0),
+        }
+    }
+
     /// Built with at least `min` static gas, or the call's gas hint if larger,
     /// or exactly its gas override (unless near-sdk's builder already built
     /// it).

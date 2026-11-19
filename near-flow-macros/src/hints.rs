@@ -47,6 +47,25 @@ pub fn call_gas(call: &Expr) -> CallGas {
     }
 }
 
+/// The gas settings on the call a `join_at_most` is built from: the
+/// outermost call chain in its operand that has any, as for any other call.
+pub fn join_item_gas(operand: &Expr) -> CallGas {
+    struct Finder(Option<CallGas>);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+            let setting = matches!(m.method.to_string().as_str(), "gas_hint" | "gas_override" | "gas");
+            if self.0.is_none() && setting {
+                self.0 = Some(call_gas(&Expr::MethodCall(m.clone())));
+                return;
+            }
+            syn::visit::visit_expr_method_call(self, m);
+        }
+    }
+    let mut finder = Finder(None);
+    finder.visit_expr(operand);
+    finder.0.unwrap_or_default()
+}
+
 /// The bound `N` of an awaited `join_at_most::<N, _>(..)`: `None` for other
 /// operands, an error when `N` isn't written.
 pub fn join_at_most_bound(operand: &Expr) -> Option<syn::Result<Expr>> {

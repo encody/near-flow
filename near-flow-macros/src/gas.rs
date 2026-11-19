@@ -245,8 +245,9 @@ pub struct Plan {
     pub gaps: Vec<String>,
     /// Steps whose lockfile bounds are for different code.
     pub stale: Vec<u16>,
-    /// Overrides below the bound the lockfile measured for the same item.
-    pub low_overrides: Vec<String>,
+    /// Every override of an item the lockfile measured: the build warns when
+    /// one is below the measurement.
+    pub override_checks: Vec<OverrideCheck>,
     /// Awaited, forwarded and detached calls with no `.gas_hint(..)` or
     /// `.gas_override(..)`.
     pub unset_calls: usize,
@@ -352,32 +353,26 @@ struct Planner<'a> {
     iterations: BTreeMap<usize, G>,
     numbers: Numbers,
     steps: Vec<StepPlan>,
-    low_overrides: Vec<String>,
+    override_checks: Vec<OverrideCheck>,
 }
 
-/// The gas a `Gas::from_tgas(N)`, `from_ggas(N)` or `from_gas(N)` literal
-/// stands for; other expressions are left to the compiler.
-fn literal_gas(e: &Expr) -> Option<u64> {
-    let Expr::Call(call) = e else { return None };
-    let Expr::Path(f) = &*call.func else { return None };
-    let unit = match f.path.segments.last()?.ident.to_string().as_str() {
-        "from_tgas" => TGAS,
-        "from_ggas" => TGAS / 1000,
-        "from_gas" => 1,
-        _ => return None,
-    };
-    let Some(Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. })) = call.args.first() else { return None };
-    n.base10_parse::<u64>().ok()?.checked_mul(unit)
+/// Overrides of an item the lockfile measured, which the compiler compares
+/// with the measurement: their values can be any constant expression.
+#[derive(Clone)]
+pub struct OverrideCheck {
+    pub what: String,
+    pub overrides: Vec<Expr>,
+    pub measured: u64,
 }
 
 impl<'a> Planner<'a> {
-    /// Notes an override written below what the lockfile measured for it.
+    /// Records overrides of an item the lockfile measured, for the build to
+    /// compare.
     fn check_override(&mut self, what: impl FnOnce() -> String, overrides: &[Expr], measured: Option<u64>) {
-        let Some(measured) = measured else { return };
-        let values: Option<Vec<u64>> = overrides.iter().map(literal_gas).collect();
-        let Some(total) = values.filter(|v| !v.is_empty()).map(|v| v.iter().sum::<u64>()) else { return };
-        if total < measured {
-            self.low_overrides.push(format!("{} ({}, measured {})", what(), tgas(total), tgas(measured)));
+        let (Some(measured), false) = (measured, overrides.is_empty()) else { return };
+        let what = what();
+        if !self.override_checks.iter().any(|c| c.what == what) {
+            self.override_checks.push(OverrideCheck { what, overrides: overrides.to_vec(), measured });
         }
     }
 
@@ -439,8 +434,13 @@ impl<'a> Planner<'a> {
         let mut path = vec![receipt, finalize.clone(), G::Lit(2 * RECEIPT_GAS)];
         match self.edges[a].join_at_most.clone() {
             Some(count) => {
-                // Calls of one type: each gets the worst any of them used.
-                let item = G::floor(there.and_then(|s| s.calls.iter().copied().max()), [], 0);
+                // Calls of one type: each gets the worst any of them used, or
+                // the settings written on the call the join is built from.
+                let worst = there.and_then(|s| s.calls.iter().copied().max());
+                let settings = self.edges[a].join_call.clone();
+                let exact: Vec<Expr> = settings.exact.iter().cloned().collect();
+                self.check_override(|| format!("the calls step {a} joins"), &exact, worst);
+                let item = G::call(worst, &settings);
                 let prebuilt = there.is_some_and(|s| !s.prebuilt.is_empty());
                 path.push(G::Times(count.clone(), Box::new(G::Lit(RECEIPT_GAS))));
                 path.push(G::Times(count.clone(), Box::new(item.clone())));
@@ -502,6 +502,18 @@ impl<'a> Planner<'a> {
             })
             .collect();
 
+        if let Some(s) = n {
+            for (i, call) in detached.iter().enumerate() {
+                let exact: Vec<Expr> = call.exact.iter().cloned().collect();
+                let measured = measured_detached.get(i).copied();
+                self.check_override(|| format!("step {s}'s detached call {i}"), &exact, measured);
+            }
+            for call in &forwards {
+                let exact: Vec<Expr> = call.exact.iter().cloned().collect();
+                let measured = here.and_then(|h| h.forward);
+                self.check_override(|| format!("step {s}'s forwarded call"), &exact, measured);
+            }
+        }
         let mut options = Vec::new();
         for a in awaits {
             options.push(self.await_option(a as usize, mode, detached_count));
@@ -583,14 +595,17 @@ impl<'a> Planner<'a> {
             .iter()
             .any(|&g| !self.edges[g].hints.is_empty() || !self.edges[g].overrides.is_empty());
         let mut out = Vec::new();
-        if !measured(step.receipt) && !set_here {
+        // A receipt that always panics reverts whatever it spent: only the
+        // finalizer after it, and the calls before it, need bounds.
+        let panics = self.edges[n].panics;
+        if !measured(step.receipt) && !set_here && !panics {
             out.push(if n == 0 { "the entry receipt".to_owned() } else { format!("{who}'s resume receipt") });
         }
         if n > 0 && !measured(step.finalize) {
-            out.push(format!("{who}'s finalizer"));
+            out.push(format!("{who}'s finalizer (which takes no gas setting: profile it)"));
         }
         if self.edges[n].join_at_most.is_some() {
-            if !step.calls.iter().any(|&g| g > 0) {
+            if !step.calls.iter().any(|&g| g > 0) && !self.edges[n].join_call.is_set() {
                 out.push(format!("the calls {who} joins"));
             }
         } else {
@@ -599,6 +614,9 @@ impl<'a> Planner<'a> {
                     out.push(format!("call {i} that {who} resumes from"));
                 }
             }
+        }
+        if panics {
+            return out;
         }
         let detached: Vec<&CallGas> = region.segments.iter().flat_map(|&g| &self.edges[g].detached).collect();
         for (i, call) in detached.iter().enumerate() {
@@ -653,7 +671,7 @@ pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option
         iterations: BTreeMap::new(),
         numbers: Numbers::default(),
         steps: vec![StepPlan::default(); len],
-        low_overrides: Vec::new(),
+        override_checks: Vec::new(),
     };
     let mut stale = Vec::new();
     let mut gaps = Vec::new();
@@ -680,7 +698,7 @@ pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option
         numbers: planner.numbers,
         gaps,
         stale,
-        low_overrides: planner.low_overrides,
+        override_checks: planner.override_checks,
         unset_calls,
     }
 }
@@ -796,7 +814,7 @@ mod tests {
             p.gaps,
             [
                 "the entry's detached call 0",
-                "step 1's finalizer",
+                "step 1's finalizer (which takes no gas setting: profile it)",
                 "call 0 that step 1 resumes from",
                 "step 1's forwarded call",
             ]
@@ -804,13 +822,17 @@ mod tests {
         g[0].detached[0].hint = Some(syn::parse_quote!(Gas::from_tgas(1)));
         g[1].calls[0].exact = Some(syn::parse_quote!(Gas::from_tgas(1)));
         let p = plan("f", &g, &[], Some(Some(&flow)));
-        assert_eq!(p.gaps, ["step 1's finalizer", "step 1's forwarded call"]);
+        assert_eq!(
+            p.gaps,
+            ["step 1's finalizer (which takes no gas setting: profile it)", "step 1's forwarded call"]
+        );
     }
 
     #[test]
-    fn overrides_below_the_measurement_are_noted() {
-        let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
-        g[1].calls[0].exact = Some(syn::parse_quote!(Gas::from_tgas(2)));
+    fn overrides_of_measured_items_are_checked() {
+        let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 1)]);
+        g[1].calls[0].exact = Some(syn::parse_quote!(Gas::from_tgas(MAX / 2)));
+        g[1].forwards[0].exact = Some(syn::parse_quote!(Gas::from_tgas(1)));
         let mut flow = FlowGas::default();
         flow.steps.extend([
             lock_step(&g, 0, StepGas { receipt: Some(TGAS), ..Default::default() }),
@@ -821,12 +843,52 @@ mod tests {
                     receipt: Some(TGAS),
                     finalize: Some(TGAS),
                     calls: vec![5 * TGAS],
+                    forward: Some(3 * TGAS),
                     ..Default::default()
                 },
             ),
         ]);
         let p = plan("f", &g, &[], Some(Some(&flow)));
-        assert_eq!(p.low_overrides, ["call 0 that step 1 resumes from (2.0 Tgas, measured 5.0 Tgas)"]);
+        // Constant expressions too: the compiler compares them.
+        let mut checks: Vec<(&str, u64)> =
+            p.override_checks.iter().map(|c| (c.what.as_str(), c.measured)).collect();
+        checks.sort();
+        assert_eq!(
+            checks,
+            [("call 0 that step 1 resumes from", 5 * TGAS), ("step 1's forwarded call", 3 * TGAS)]
+        );
+    }
+
+    #[test]
+    fn a_receipt_that_panics_needs_no_bound_but_its_finalizer_does() {
+        let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
+        g[1].panics = true;
+        let mut flow = FlowGas::default();
+        flow.steps.extend([lock_step(&g, 0, StepGas { receipt: Some(TGAS), ..Default::default() })]);
+        flow.steps.insert(
+            "1".into(),
+            StepGas { layout: Some(layout_hex(layout_hash("f", 1, &g))), ..Default::default() },
+        );
+        let p = plan("f", &g, &[], Some(Some(&flow)));
+        assert_eq!(
+            p.gaps,
+            [
+                "step 1's finalizer (which takes no gas setting: profile it)",
+                "call 0 that step 1 resumes from"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_join_takes_the_settings_of_the_call_it_joins() {
+        let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
+        g[1].calls.clear();
+        g[1].join_at_most = Some(Count::Lit(3));
+        g[1].join_call.hint = Some(syn::parse_quote!(Gas::from_tgas(4)));
+        let p = plan("f", &g, &[], Some(Some(&FlowGas::default())));
+        assert!(!p.gaps.iter().any(|gap| gap.contains("joins")), "{:?}", p.gaps);
+        let consts = p.cost_consts(&Names { prefix: "F_" }).to_string();
+        assert!(consts.contains("Gas :: from_tgas (4)"), "{consts}");
     }
 
     #[test]

@@ -304,19 +304,50 @@ async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
     let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
-    let res = record(
-        probe.call("reported_reads").args_json(json!({ "token": ft.id() })).max_gas().transact().await?,
-    );
+    let run =
+        |method: &'static str| probe.call(method).args_json(json!({ "token": ft.id() })).max_gas().transact();
+    let res = record(run("reported_reads").await?);
     assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
     let lines = logs(&res);
-    for what in ["step 1 used", "step 2 used", "finalizer of step 1 used", "finalizer of step 2 used"] {
-        assert!(
-            lines.iter().any(|l| l.contains(what) && l.contains("% of its reserved")),
-            "{what}: {lines:#?}"
-        );
+    // A resume step's report starts its line's text or follows another note
+    // in it; a finalizer's says so.
+    let reported = |lines: &[String], what: &str| {
+        let at = [format!(": {what} used"), format!(", {what} used")];
+        lines
+            .iter()
+            .any(|l| at.iter().any(|a| l.contains(a.as_str())) && l.contains("reserved for its own code"))
+    };
+    for what in ["step 1", "step 2", "finalizer of step 1", "finalizer of step 2"] {
+        assert!(reported(&lines, what), "{what}: {lines:#?}");
     }
-    let prefix = |l: &String| l.split(": ").next().map(str::to_owned);
-    assert!(lines.windows(2).all(|w| prefix(&w[0]) == prefix(&w[1])), "one prefix for the flow: {lines:#?}");
+    let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':');
+    let prefix = format!("near-flow: reported_reads {id}: ");
+    assert!(
+        lines.iter().all(|l| l.starts_with(&prefix)),
+        "every line has the flow's prefix, {prefix:?}: {lines:#?}"
+    );
+
+    // A flow that fails, and one that forwards, in the step after its read.
+    for method in ["reported_failure", "reported_forward"] {
+        let lines = logs(&record(run(method).await?));
+        assert!(reported(&lines, "step 1"), "{method}: {lines:#?}");
+    }
+    Ok(())
+}
+
+/// At the default threshold, a flow within its reservation reports nothing.
+#[tokio::test]
+async fn nothing_is_reported_within_the_default_threshold() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    let res =
+        record(probe.call("three_reads").args_json(json!({ "token": ft.id() })).max_gas().transact().await?);
+    assert!(res.is_success(), "{res:#?}");
+    let lines = logs(&res);
+    assert!(!lines.iter().any(|l| l.contains("reserved for its own code")), "{lines:#?}");
     Ok(())
 }
 

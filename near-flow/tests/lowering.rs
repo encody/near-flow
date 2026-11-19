@@ -1,5 +1,8 @@
 //! Flow bodies of various shapes, driven off-chain with `FlowTester`.
 
+// These contracts have no `flow-gas.lock`, so every flow warns of its gaps.
+#![allow(deprecated)]
+
 use near_flow::prelude::*;
 use near_flow::Unreadable;
 use near_flow::{FlowTester, RunOutcome};

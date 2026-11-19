@@ -173,9 +173,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   A budget above 500 Tgas gives a compile warning, since a contract calling the flow needs
   room for its own receipts (`#[flows(warn_budget_above = <Tgas>)]`). In production, a
-  resume receipt or finalizer that uses more than 90% of its reserved gas
-  (`#[flows(report_gas_above = <percent>)]`) logs `near-flow: <flow> <id>: step 2 used 93% of
-  its reserved 4.1 Tgas`: a finalizer directly, a resume step in the next resume's first line
+  resume receipt or finalizer whose own code uses more than 90% of what its reservation left
+  it, past the static gas and fees of the receipts it creates
+  (`#[flows(report_gas_above = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
+  the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next resume's first line
   or, when the flow ends there, in a `__flow_note` receipt, whose gas every flow reserves on
   its ending paths. It catches state, inputs or callees outgrowing what was profiled.
 

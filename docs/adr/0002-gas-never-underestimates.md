@@ -84,6 +84,12 @@ An override is the user's to set, including below the measurement. One below the
 
 The `near_flow::config` defaults remain only for `#[flows(gas = "manual")]`, where every call already needs a hint or override.
 
+*As implemented*:
+- A `.gas(..)`, `.gas_hint(..)` or `.gas_override(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen override below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `gas_hint!`/`gas_override!` statements outside a flow's code are compile errors.
+- Without a lockfile, every site is a gap, as with an empty one: a native build warns, and a wasm build that isn't profiling fails.
+- The warnings for an override below its measurement and for `warn_budget_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a hint, or a loop bound named by a constant counts at its value.
+- A receipt whose code panics before anything else can happen (a `panic!`-like statement at the top of its code, with no `return`, `?`, `break` or `.await` before it) needs no measurement; its finalizer still does.
+
 ### C. Size-dependent costs are bounded by caps
 
 Every cost that grows with a byte count gets a cap that makes it bounded, and the budget charges the cap:
@@ -119,11 +125,13 @@ The budget and the compile-time 1 PGas check use the caps. Each resume's reserva
 
 ### E. Production reports steps close to their reservation
 
-After each resume step and finalizer, near-flow compares `env::used_gas()` with that receipt's reservation. Above 90% (configurable), it reports one line:
+After each resume step and finalizer, near-flow compares what the receipt's own code used with what its reservation left it, past the static gas and fees of the receipts it creates, which are known exactly. Above 90% (configurable), it reports one line:
 
 ```text
-near-flow: withdraw 7f3a…: step 2 used 93% of its reserved 4.1 Tgas
+near-flow: withdraw 7f3a…: step 2 used 93% of the 1.2 Tgas reserved for its own code
 ```
+
+*As implemented*: comparing with the whole reservation reports a step at its profiled worst, since the receipts it creates (a call's static gas, the next step's reservation) are most of it. A `Promise` creates its receipt only when dropped, so awaited and forwarded calls are still to come when the report is made, and detached ones, dropped at once, already charged.
 
 The prefix is the debug trace's (`near-flow: <flow> <trace id>:`), so both are found by one search; without the `trace` feature, the flow id stands in for the trace id.
 
