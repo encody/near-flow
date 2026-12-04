@@ -7,11 +7,31 @@
 //! 1. [`start`]: new flows are rejected from now on (methods that aren't flows
 //!    are unaffected);
 //! 2. poll [`is_complete`] until it is true (normally a few seconds);
-//! 3. deploy the new code;
-//! 4. [`stop`]: flows may start again.
+//! 3. deploy the new code in one transaction with a call to a migration
+//!    method in it that calls [`assert_drained`] and then [`stop`], so flows
+//!    may start again as soon as the new code is live.
 //!
 //! near-flow doesn't decide who may do this: expose these functions in the
-//! contract's own admin methods.
+//! contract's own admin methods. [`stop`] on its own is for calling off an
+//! upgrade.
+//!
+//! ```ignore
+//! /// Upgrade, step 3: deployed in one transaction with the new code.
+//! #[private]
+//! pub fn migrate() {
+//!     near_flow::drain::assert_drained();
+//!     // ... migrate the contract's own state here, if it changed ...
+//!     near_flow::drain::stop();
+//! }
+//! ```
+//!
+//! Step 3 is what makes an upgrade safe. A NEAR transaction's actions succeed
+//! or fail together, so when [`assert_drained`] panics the deploy is undone
+//! and the old code stays. Without it, nothing stops a deploy while flows are
+//! in flight: their continuations are then refused when only the flow's own
+//! code changed, but a change outside the flow, such as to a type it carries
+//! across an `.await`, is only caught if the contract bumps
+//! `#[flows(schema_version = N)]` (ADR 0005).
 //!
 //! ## Stuck flows
 //!
@@ -94,6 +114,30 @@ pub fn is_draining() -> bool {
 /// ([`DEFAULT_STALE_AFTER_BLOCKS`] unless the contract knows better).
 pub fn is_complete(stale_after_blocks: u64) -> bool {
     in_flight().iter().all(|r| r.is_stuck(stale_after_blocks))
+}
+
+/// Panics unless a drain is in progress and no flow is in flight, stuck ones
+/// included ([`abandon`] those first). Call it from the migration method
+/// that is deployed in the same transaction as the new code, so a deploy
+/// that didn't drain is undone (see the module docs).
+///
+/// It runs in the new code, on records the old code wrote, so it doesn't
+/// trust decoding them: any record of a flow in flight refuses the upgrade,
+/// even one this code can't read.
+pub fn assert_drained() {
+    if !is_draining() {
+        env::panic_str("near-flow: not upgrading: no drain is in progress (call `drain::start()` first)");
+    }
+    // The index is removed when its last flow ends.
+    if env::storage_has_key(INDEX_KEY) {
+        let flows: Vec<String> = in_flight()
+            .iter()
+            .map(|r| format!("{} (`{}`, last step at block {})", r.id, r.flow, r.last_step_height))
+            .collect();
+        let listed =
+            if flows.is_empty() { "records this code can't read".to_owned() } else { flows.join(", ") };
+        env::panic_str(&format!("near-flow: not upgrading: flows are still in flight: {listed}"));
+    }
 }
 
 /// Every flow recorded as in flight, stuck ones included.

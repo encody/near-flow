@@ -28,6 +28,14 @@ impl Probe {
         Self { reserved: 0, refunded: 0, writes: 0, locks: Locks::new(b"l".to_vec()) }
     }
 
+    /// The sandbox tests deploy the probe's code onto another contract in one
+    /// transaction with this call, to show a refused upgrade is undone.
+    #[private]
+    pub fn migrate() {
+        near_flow::drain::assert_drained();
+        near_flow::drain::stop();
+    }
+
     /// `(reserved, refunded, writes)`.
     pub fn state(&self) -> (U128, U128, u64) {
         (U128(self.reserved), U128(self.refunded), self.writes)

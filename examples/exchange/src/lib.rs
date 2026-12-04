@@ -91,7 +91,17 @@ impl Exchange {
         near_flow::drain::is_complete(near_flow::drain::DEFAULT_STALE_AFTER_BLOCKS)
     }
 
-    /// Upgrade, step 3: after deploying, let flows start again.
+    /// Upgrade, step 3: deploy the new code in one transaction with a call to
+    /// this method. If flows are still in flight it panics, which undoes the
+    /// deploy; otherwise flows may start again once the new code is live.
+    #[private]
+    pub fn migrate() {
+        near_flow::drain::assert_drained();
+        // A contract whose state changed migrates it here.
+        near_flow::drain::stop();
+    }
+
+    /// Calls off an upgrade: lets flows start again without deploying.
     #[private]
     pub fn stop_drain(&mut self) {
         near_flow::drain::stop();

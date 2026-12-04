@@ -13,30 +13,53 @@ struct Args {
     cap: TokenStream,
     /// `gas = "manual"`: no `flow-gas.lock`.
     manual_gas: bool,
+    /// Every argument, as `key = value` sorted by key: all of them are part
+    /// of `SCHEMA_HASH`, but not their order or how a number is written.
+    text: String,
 }
 
-/// `#[flows(max_result_len = N, gas = "manual")]`, both optional.
+const ARGS_EXPECTED: &str =
+    "near-flow: expected `max_result_len = <bytes>`, `gas = \"manual\"` or `schema_version = <n>`";
+
+/// `#[flows(max_result_len = N, gas = "manual", schema_version = N)]`, all
+/// optional, each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
-    let mut args = Args { cap: quote!(::core::option::Option::None), manual_gas: false };
+    let mut args = Args { cap: quote!(::core::option::Option::None), manual_gas: false, text: String::new() };
+    let mut given = std::collections::BTreeMap::new();
     let parser = syn::punctuated::Punctuated::<syn::MetaNameValue, syn::Token![,]>::parse_terminated;
     for nv in syn::parse::Parser::parse2(parser, attr)? {
-        if nv.path.is_ident("max_result_len") {
+        let key = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
+        // A number counts by its value: `1`, `01` and `1u32` are one version.
+        let value = match &nv.value {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) => n.base10_digits().to_owned(),
+            other => canonical(other.to_token_stream()),
+        };
+        if key == "max_result_len" {
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
             let n: usize = lit.base10_parse()?;
             args.cap = quote!(::core::option::Option::Some(#n));
-        } else if nv.path.is_ident("gas") {
+        } else if key == "gas" {
             let lit: syn::LitStr = syn::parse2(nv.value.to_token_stream())?;
             if lit.value() != "manual" {
                 return Err(syn::Error::new(lit.span(), "near-flow: expected `gas = \"manual\"`"));
             }
             args.manual_gas = true;
+        } else if key == "schema_version" {
+            // Only checked here: like every argument, it reaches
+            // `SCHEMA_HASH` through `text`.
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            lit.base10_parse::<u32>()?;
         } else {
+            return Err(syn::Error::new(nv.path.span(), ARGS_EXPECTED));
+        }
+        if given.insert(key.clone(), value).is_some() {
             return Err(syn::Error::new(
                 nv.path.span(),
-                "near-flow: expected `max_result_len = <bytes>` or `gas = \"manual\"`",
+                format!("near-flow: `{key}` is given more than once"),
             ));
         }
     }
+    args.text = given.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
     Ok(args)
 }
 
@@ -64,6 +87,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let args = parse_args(attr)?;
     let cap = args.cap;
     let lockfile = if args.manual_gas { None } else { load_lockfile()? };
+    // What every step's `SCHEMA_HASH` shares: near-flow's format and the
+    // `#[flows(..)]` arguments, `schema_version` included (ADR 0005).
+    let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);
     let mut item: ItemImpl = syn::parse2(item)?;
     if item.trait_.is_some() {
         return Err(syn::Error::new(
@@ -88,7 +114,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     for it in std::mem::take(&mut item.items) {
         match it {
             ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
-                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas) {
+                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas, &schema_base) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -217,6 +243,46 @@ fn result_parts(ty: &Type) -> Option<(Type, Type)> {
     Some((ok, err))
 }
 
+/// Tokens as hashed: each token's own text, one space between tokens unless
+/// a punctuation mark joins the next, and groups by their delimiters. Unlike
+/// `TokenStream::to_string`, whose spacing may change between toolchains, it
+/// depends only on the tokens.
+pub(crate) fn canonical(tokens: TokenStream) -> String {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    let mut out = String::new();
+    for tt in tokens {
+        match tt {
+            TokenTree::Group(g) => {
+                let (open, close) = match g.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                out.push_str(&canonical(g.stream()));
+                out.push_str(close);
+                out.push(' ');
+            }
+            TokenTree::Punct(p) => {
+                out.push(p.as_char());
+                if p.spacing() == Spacing::Alone {
+                    out.push(' ');
+                }
+            }
+            TokenTree::Ident(i) => {
+                out.push_str(&i.to_string());
+                out.push(' ');
+            }
+            TokenTree::Literal(l) => {
+                out.push_str(&l.to_string());
+                out.push(' ');
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
@@ -231,6 +297,7 @@ fn expand_flow(
     cap: &TokenStream,
     lockfile: Option<&near_flow_profile::Lockfile>,
     manual_gas: bool,
+    schema_base: &str,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
     let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
@@ -251,7 +318,8 @@ fn expand_flow(
     check_forbidden(&f.block)?;
     // A captured local's type may be inferred in any step, so a continuation
     // is only safe to resume on exactly the flow that created it.
-    let flow_code = format!("{} {}", f.sig.to_token_stream(), f.block.to_token_stream());
+    let flow_code =
+        format!("{} {}", canonical(f.sig.to_token_stream()), canonical(f.block.to_token_stream()));
 
     let name = f.sig.ident.clone();
     let upper = name.to_string().to_uppercase();
@@ -337,7 +405,7 @@ fn expand_flow(
     let exit_kinds = exits.iter().map(|(k, _)| k.clone());
     let exit_locations = exits.iter().map(|(_, l)| l.clone());
     let schemas = (0..lowered.segments.len()).map(|n| {
-        let h = fnv64(&format!("near-flow/{name_str}/{n}/{flow_code}"));
+        let h = fnv64(&format!("{schema_base}/{name_str}/{n}/{flow_code}"));
         quote!([#(#h),*])
     });
     let resume_str = resume_method.to_string();
@@ -530,6 +598,14 @@ fn expand_flow(
 mod tests {
     use quote::quote;
 
+    #[test]
+    fn hashed_tokens_ignore_spacing_but_not_tokens() {
+        let canonical = |s: &str| super::canonical(s.parse().unwrap());
+        assert_eq!(canonical("a  ::  b( c ,d ) { x }"), canonical("a::b(c,d){x}"));
+        assert_ne!(canonical("a::b"), canonical("a: :b"), "`::` is one token, `: :` two");
+        assert_ne!(canonical("a b"), canonical("ab"));
+    }
+
     fn expand_err(body: proc_macro2::TokenStream) -> String {
         let item = quote! {
             #[near]
@@ -664,6 +740,80 @@ mod tests {
         let a = schemas(quote! { let amount = 5u64; });
         let b = schemas(quote! { let amount = 5u128; });
         assert_ne!(a, b);
+    }
+
+    /// Every step's `SCHEMA_HASH`, for a flow with `body` in an impl block
+    /// with `attr`.
+    fn schemas(attr: proc_macro2::TokenStream, body: proc_macro2::TokenStream) -> String {
+        let item = quote! {
+            #[near]
+            impl C {
+                pub async fn f(&mut self, t: AccountId) -> u64 {
+                    #body
+                }
+            }
+        };
+        let out = super::expand(attr, item).unwrap().to_string();
+        let (start, end) = (out.find("schemas :").unwrap(), out.find("entry :").unwrap());
+        out[start..end].to_owned()
+    }
+
+    #[test]
+    fn flows_arguments_are_in_every_step_hash() {
+        let schemas = |attr| schemas(attr, quote! { let _ = X::at(&t).go().await; 1 });
+        let plain = schemas(quote!(gas = "manual"));
+        assert_ne!(plain, schemas(quote!(gas = "manual", max_result_len = 64)));
+        let v1 = schemas(quote!(gas = "manual", schema_version = 1));
+        assert_ne!(plain, v1, "adding a schema version rejects continuations written before");
+        assert_ne!(v1, schemas(quote!(gas = "manual", schema_version = 2)), "so does bumping it");
+        assert_eq!(v1, schemas(quote!(gas = "manual", schema_version = 1)));
+        // How the arguments are written doesn't count.
+        assert_eq!(v1, schemas(quote!(schema_version = 1, gas = "manual")), "order");
+        assert_eq!(v1, schemas(quote!(gas = "manual", schema_version = 1,)), "a trailing comma");
+        assert_eq!(v1, schemas(quote!(gas = "manual", schema_version = 01)), "leading zeros");
+        assert_eq!(v1, schemas(quote!(gas = "manual", schema_version = 1u32)), "a suffix");
+    }
+
+    /// Reformatting a flow doesn't change its hashes: they cover its tokens.
+    #[test]
+    fn formatting_does_not_change_a_flow_hash() {
+        let written = schemas(
+            quote!(gas = "manual"),
+            "let x = -1i64; let y = !true && x == -1;\n\n  let _ = X::at(&t).go().await; if y { 1 } else { 2 }"
+                .parse()
+                .unwrap(),
+        );
+        let packed = schemas(
+            quote!(gas = "manual"),
+            "let x=-1i64;let y=!true&&x==-1;let _=X::at(&t).go().await;if y{1}else{2}".parse().unwrap(),
+        );
+        assert_eq!(written, packed);
+        let changed = schemas(
+            quote!(gas = "manual"),
+            "let x=-1i64;let y=!true&&x==-2;let _=X::at(&t).go().await;if y{1}else{2}".parse().unwrap(),
+        );
+        assert_ne!(written, changed, "a changed token does");
+    }
+
+    #[test]
+    fn rejects_bad_and_repeated_arguments() {
+        let item = quote! {
+            #[near]
+            impl C {}
+        };
+        let err = |attr| super::expand(attr, item.clone()).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!err(quote!(schema_version = "2")).is_empty(), "a string");
+        assert!(!err(quote!(schema_version = -1)).is_empty(), "a negative number");
+        assert!(!err(quote!(schema_version = 4294967296)).is_empty(), "over u32");
+        assert!(
+            err(quote!(version = 1)).contains("`schema_version = <n>`"),
+            "an unknown name lists the known ones"
+        );
+        for repeated in
+            [quote!(schema_version = 1, schema_version = 2), quote!(gas = "manual", gas = "manual")]
+        {
+            assert!(err(repeated.clone()).contains("is given more than once"), "{repeated}");
+        }
     }
 
     #[test]

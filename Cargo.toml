@@ -34,7 +34,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 near-sdk = { version = "5.30", default-features = false }
 near-flow = { path = "near-flow", version = "0.1.0" }
-near-flow-macros = { path = "near-flow-macros", version = "0.1.0" }
+near-flow-macros = { path = "near-flow-macros", version = "=0.1.0" }
 near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }
 
 [profile.release]
