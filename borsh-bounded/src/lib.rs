@@ -8,6 +8,10 @@
 //! and serde) and refuse, when built or decoded, more than their capacity.
 //! `#[derive(MaxBorshSize)]` covers structs and enums made of such types.
 //!
+//! [`MaxBorshSize::BORSH_LAYOUT`] is a hash of the shape of a type's
+//! encoding, so that bytes written for one shape can be refused by code
+//! expecting another (see [`layout`]).
+//!
 //! [`MaxJsonLen`] is the same bound for serde_json's compact encoding, with
 //! `#[derive(MaxJsonLen)]`.
 
@@ -34,6 +38,46 @@ extern crate self as borsh_bounded;
 pub trait MaxBorshSize {
     /// The most bytes `borsh::to_vec(&value)` returns for any value.
     const MAX_BORSH_SIZE: usize;
+
+    /// A hash of the shape of the encoding: which values it holds, in which
+    /// order, of which types, and under which field and variant names.
+    /// Values encoded for one layout should not be decoded as another.
+    ///
+    /// `#[derive(MaxBorshSize)]` computes it. A hand-written impl builds it
+    /// with [`layout`], and must change it whenever the encoding changes.
+    const BORSH_LAYOUT: u64;
+}
+
+/// A layout hash: `name`, then `parts` (the layouts of what it contains), in
+/// order. For a hand-written [`MaxBorshSize`] impl, name the encoding and
+/// list the layouts of its parts, such as
+/// `layout("Fee { amount, token }", &[u128::BORSH_LAYOUT, AccountId::BORSH_LAYOUT])`,
+/// and change `name` when the encoding changes in a way `parts` don't show.
+pub const fn layout(name: &str, parts: &[u64]) -> u64 {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(PRIME);
+        i += 1;
+    }
+    // Ends the name, so that parts can't be confused with its bytes.
+    h ^= 0xff;
+    h = h.wrapping_mul(PRIME);
+    let mut j = 0;
+    while j < parts.len() {
+        let part = parts[j].to_le_bytes();
+        let mut k = 0;
+        while k < 8 {
+            h ^= part[k] as u64;
+            h = h.wrapping_mul(PRIME);
+            k += 1;
+        }
+        j += 1;
+    }
+    h
 }
 
 #[doc(hidden)]
@@ -65,7 +109,10 @@ pub mod __private {
 
 macro_rules! fixed {
     ($($t:ty => $n:expr),* $(,)?) => {
-        $(impl MaxBorshSize for $t { const MAX_BORSH_SIZE: usize = $n; })*
+        $(impl MaxBorshSize for $t {
+            const MAX_BORSH_SIZE: usize = $n;
+            const BORSH_LAYOUT: u64 = layout(stringify!($t), &[]);
+        })*
     };
 }
 
@@ -76,29 +123,37 @@ fixed! {
 
 impl<T: MaxBorshSize, const N: usize> MaxBorshSize for [T; N] {
     const MAX_BORSH_SIZE: usize = T::MAX_BORSH_SIZE.saturating_mul(N);
+    const BORSH_LAYOUT: u64 = layout("[T; N]", &[T::BORSH_LAYOUT, N as u64]);
 }
 
 impl<T: MaxBorshSize> MaxBorshSize for Option<T> {
     const MAX_BORSH_SIZE: usize = 1usize.saturating_add(T::MAX_BORSH_SIZE);
+    const BORSH_LAYOUT: u64 = layout("Option", &[T::BORSH_LAYOUT]);
 }
 
 impl<T: MaxBorshSize, E: MaxBorshSize> MaxBorshSize for Result<T, E> {
     const MAX_BORSH_SIZE: usize =
         1usize.saturating_add(__private::max(&[T::MAX_BORSH_SIZE, E::MAX_BORSH_SIZE]));
+    const BORSH_LAYOUT: u64 = layout("Result", &[T::BORSH_LAYOUT, E::BORSH_LAYOUT]);
 }
 
 impl<T: MaxBorshSize + ?Sized> MaxBorshSize for Box<T> {
     const MAX_BORSH_SIZE: usize = T::MAX_BORSH_SIZE;
+    // Encoded as `T` is.
+    const BORSH_LAYOUT: u64 = T::BORSH_LAYOUT;
 }
 
 impl<T: ?Sized> MaxBorshSize for std::marker::PhantomData<T> {
     const MAX_BORSH_SIZE: usize = 0;
+    // Encoded as nothing, like `()`.
+    const BORSH_LAYOUT: u64 = <() as MaxBorshSize>::BORSH_LAYOUT;
 }
 
 macro_rules! tuples {
     ($($name:ident)+) => {
         impl<$($name: MaxBorshSize),+> MaxBorshSize for ($($name,)+) {
             const MAX_BORSH_SIZE: usize = __private::sum(&[$($name::MAX_BORSH_SIZE),+]);
+            const BORSH_LAYOUT: u64 = layout("tuple", &[$($name::BORSH_LAYOUT),+]);
         }
     };
 }
@@ -118,7 +173,7 @@ tuples!(A B C D E F G H I J K L);
 
 #[cfg(feature = "near-sdk")]
 mod near {
-    use super::MaxBorshSize;
+    use super::{layout, MaxBorshSize};
 
     fixed! {
         // Encoded as a string: its length, then at most 64 bytes.
@@ -165,7 +220,8 @@ fn invalid(e: TooLong) -> borsh::io::Error {
 macro_rules! bounded {
     (
         $(#[$doc:meta])*
-        $name:ident<$($p:ident),*>($inner:ty), deref $target:ty, len $len:expr, max $max:expr
+        $name:ident<$($p:ident),*>($inner:ty), deref $target:ty, len $len:expr, max $max:expr,
+        layout $layout:expr
         $(, where $($bound:tt)*)?
     ) => {
         $(#[$doc])*
@@ -263,6 +319,9 @@ macro_rules! bounded {
 
         impl<$($p: MaxBorshSize,)* const N: usize> MaxBorshSize for $name<$($p,)* N> {
             const MAX_BORSH_SIZE: usize = $max;
+            // Encoded as the unbounded collection; the capacity isn't part of
+            // the encoding.
+            const BORSH_LAYOUT: u64 = $layout;
         }
     };
 }
@@ -270,24 +329,28 @@ macro_rules! bounded {
 bounded! {
     /// A `Vec<T>` of at most `N` items.
     BoundedVec<T>(Vec<T>), deref [T], len Vec::len,
-    max 4usize.saturating_add(T::MAX_BORSH_SIZE.saturating_mul(N))
+    max 4usize.saturating_add(T::MAX_BORSH_SIZE.saturating_mul(N)),
+    layout layout("Vec", &[T::BORSH_LAYOUT])
 }
 
 bounded! {
     /// A `String` of at most `N` bytes of UTF-8.
-    BoundedString<>(String), deref str, len String::len, max 4usize.saturating_add(N)
+    BoundedString<>(String), deref str, len String::len, max 4usize.saturating_add(N),
+    layout layout("String", &[])
 }
 
 bounded! {
     /// A `BTreeMap<K, V>` of at most `N` entries.
     BoundedBTreeMap<K, V>(BTreeMap<K, V>), deref BTreeMap<K, V>, len BTreeMap::len,
-    max 4usize.saturating_add(K::MAX_BORSH_SIZE.saturating_add(V::MAX_BORSH_SIZE).saturating_mul(N))
+    max 4usize.saturating_add(K::MAX_BORSH_SIZE.saturating_add(V::MAX_BORSH_SIZE).saturating_mul(N)),
+    layout layout("BTreeMap", &[K::BORSH_LAYOUT, V::BORSH_LAYOUT])
 }
 
 bounded! {
     /// A `BTreeSet<T>` of at most `N` items.
     BoundedBTreeSet<T>(BTreeSet<T>), deref BTreeSet<T>, len BTreeSet::len,
-    max 4usize.saturating_add(T::MAX_BORSH_SIZE.saturating_mul(N))
+    max 4usize.saturating_add(T::MAX_BORSH_SIZE.saturating_mul(N)),
+    layout layout("BTreeSet", &[T::BORSH_LAYOUT])
 }
 
 impl<T, const N: usize> BoundedVec<T, N> {

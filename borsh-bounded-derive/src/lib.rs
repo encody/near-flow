@@ -1,5 +1,7 @@
 //! `#[derive(MaxBorshSize)]`: a struct's bound is the sum of its fields'; an
-//! enum's is its one-byte tag plus its largest variant's.
+//! enum's is its one-byte tag plus its largest variant's. The layout hash
+//! covers each field's name and type in order, and each variant's name and
+//! discriminant.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -14,6 +16,11 @@ use syn::{parse_macro_input, Attribute, Data, DeriveInput, Field, Fields};
 /// `#[max_borsh_size(N)]`. The trait is named through the deriving crate's
 /// dependency on `borsh-bounded`, or else on `near-flow`, which re-exports
 /// it; `#[max_borsh_size(crate = "path")]` on the type names it otherwise.
+///
+/// `BORSH_LAYOUT` hashes each field's name and `BORSH_LAYOUT`, in order, and
+/// for an enum each variant's name and explicit discriminant. A skipped
+/// field doesn't count; a field with a written bound counts by its name and
+/// bound only, so a change to its `serialize_with` function isn't seen.
 #[proc_macro_derive(MaxBorshSize, attributes(max_borsh_size))]
 pub fn derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -23,15 +30,31 @@ pub fn derive(input: TokenStream) -> TokenStream {
 fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let krate = crate_path(&input.attrs)?;
     let mut bounds = Vec::new();
-    let size = match &input.data {
-        Data::Struct(s) => fields_size(&s.fields, &krate, &mut bounds)?,
+    let (size, layout) = match &input.data {
+        Data::Struct(s) => {
+            let size = fields_size(&s.fields, &krate, &mut bounds)?;
+            let fields = fields_layout(&s.fields, &krate)?;
+            (size, quote!(#krate::layout("struct", &[#(#fields),*])))
+        }
         Data::Enum(e) => {
             let variants = e
                 .variants
                 .iter()
                 .map(|v| fields_size(&v.fields, &krate, &mut bounds))
                 .collect::<syn::Result<Vec<_>>>()?;
-            quote!(1usize.saturating_add(#krate::__private::max(&[#(#variants),*])))
+            let size = quote!(1usize.saturating_add(#krate::__private::max(&[#(#variants),*])));
+            let mut layouts = Vec::new();
+            for v in &e.variants {
+                let mut name = v.ident.to_string();
+                if let Some((_, disc)) = &v.discriminant {
+                    name.push_str(" = ");
+                    name.push_str(&token_text(disc.to_token_stream()));
+                }
+                let fields = fields_layout(&v.fields, &krate)?;
+                layouts.push(quote!(#krate::layout(#name, &[#(#fields),*])));
+            }
+            let kind = if uses_discriminant(&input.attrs)? { "enum use_discriminant" } else { "enum" };
+            (size, quote!(#krate::layout(#kind, &[#(#layouts),*])))
         }
         Data::Union(u) => {
             return Err(syn::Error::new(u.union_token.span(), "MaxBorshSize: unions aren't Borsh types"))
@@ -47,8 +70,75 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         impl #impl_generics #krate::MaxBorshSize for #name #ty_generics #where_clause {
             const MAX_BORSH_SIZE: usize = #size;
+            const BORSH_LAYOUT: u64 = #layout;
         }
     })
+}
+
+/// One layout per encoded field: its name (or index) and its type's layout.
+fn fields_layout(fields: &Fields, krate: &TokenStream2) -> syn::Result<Vec<TokenStream2>> {
+    let mut out = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        let name = field.ident.as_ref().map_or_else(|| i.to_string(), ToString::to_string);
+        match field_bound(field)? {
+            FieldBound::Skip => {}
+            FieldBound::Written(n) => {
+                let name = format!("{name}: max_borsh_size({})", n.base10_digits());
+                out.push(quote!(#krate::layout(#name, &[])));
+            }
+            FieldBound::Type => {
+                let ty = &field.ty;
+                out.push(quote!(#krate::layout(#name, &[<#ty as #krate::MaxBorshSize>::BORSH_LAYOUT])));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `#[borsh(use_discriminant = true)]` encodes variants by their
+/// discriminants rather than their index.
+fn uses_discriminant(attrs: &[Attribute]) -> syn::Result<bool> {
+    let mut uses = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("borsh")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("use_discriminant") {
+                uses = meta.value()?.parse::<syn::LitBool>()?.value;
+            } else if meta.input.peek(syn::Token![=]) {
+                let _ = meta.value()?.parse::<syn::Expr>()?;
+            } else if meta.input.peek(syn::token::Paren) {
+                meta.parse_nested_meta(|inner| {
+                    if inner.input.peek(syn::Token![=]) {
+                        let _ = inner.value()?.parse::<syn::Expr>()?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(uses)
+}
+
+/// Tokens as text that depends only on the tokens, not on how a toolchain
+/// prints them.
+fn token_text(tokens: TokenStream2) -> String {
+    use proc_macro2::{Delimiter, TokenTree};
+    let mut out = Vec::new();
+    for tt in tokens {
+        out.push(match tt {
+            TokenTree::Group(g) => {
+                let (open, close) = match g.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                format!("{open}{}{close}", token_text(g.stream()))
+            }
+            other => other.to_string(),
+        });
+    }
+    out.join(" ")
 }
 
 fn fields_size(

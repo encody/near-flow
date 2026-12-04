@@ -619,6 +619,14 @@ impl<'a> Lowerer<'a> {
         let w = await_witness(aw);
         let stash = self.stash_carried(&captured);
         let (fits, continuation) = self.fits(&captured, operand_span, aw);
+        // The layout of what this `.await` carries, mixed into the
+        // continuation's schema; none when a local is carried unbounded.
+        let layout = if captured.iter().any(|&id| self.vars[id].unbounded) {
+            quote!(0u64)
+        } else {
+            let c = carried_witness(aw);
+            quote!(#c.layout())
+        };
         self.continuations[next as usize] = Some(continuation);
         let meta = self.opts.meta;
         let pre = quote_spanned! {operand_span=>
@@ -629,10 +637,10 @@ impl<'a> Lowerer<'a> {
             let (__flow_sizes, __flow_costs) = __flow_plan();
             let __flow_planned = &__flow_sizes[Self::#sizes_at..Self::#sizes_end];
             let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, __flow_planned, &#meta);
-            return #meta.await_exit(#next, #stash, __flow_meta, #reserve, __flow_calls, __flow_planned[0]);
+            return #meta.await_exit(#next, #layout, #stash, __flow_meta, #reserve, __flow_calls, __flow_planned[0]);
         };
 
-        let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, &__flow_schema););
+        let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, #layout, &__flow_schema););
         body.extend(self.restore(&captured));
         let ph = placeholder(aw);
         body.extend(quote! {

@@ -1294,6 +1294,34 @@ mod tests {
         assert!(out.contains("There is no flow-gas.lock") && out.contains("#[flow(unprofiled)]"), "{out}");
     }
 
+    /// An `.await` carrying only bounded locals writes and checks their
+    /// layout; one carrying an unbounded local has none to give.
+    #[test]
+    fn carried_layouts_reach_the_schema() {
+        let out = |body: proc_macro2::TokenStream| {
+            let item = quote! {
+                #[near]
+                impl C {
+                    pub async fn f(&mut self, t: AccountId) -> u64 {
+                        #body
+                    }
+                }
+            };
+            super::expand(quote!(gas = "manual"), item).unwrap().to_string()
+        };
+        let bounded = out(quote! { let n = 1u64; let _ = X::at(&t).go().await; n });
+        assert!(bounded.contains("await_exit (1u16 , __flow_cw0 . layout ()"), "{bounded}");
+        assert!(
+            bounded.contains("check_layout (& Self :: __FLOW_F_META , 1u16 , __flow_cw0 . layout ()"),
+            "{bounded}"
+        );
+        let unbounded = out(
+            quote! { #[flow::unbounded] let s = String::new(); let _ = X::at(&t).go().await; s.len() as u64 },
+        );
+        assert!(unbounded.contains("await_exit (1u16 , 0u64"), "{unbounded}");
+        assert!(unbounded.contains("1u16 , 0u64 , & __flow_schema"), "{unbounded}");
+    }
+
     #[test]
     fn hashed_tokens_ignore_spacing_but_not_tokens() {
         let canonical = |s: &str| super::canonical(s.parse().unwrap());
