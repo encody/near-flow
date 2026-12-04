@@ -612,16 +612,15 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
     let withdraw = json!({ "token": env.ft.id(), "amount": "1" });
     let exchange_code = wasm("near-flow-example-exchange");
     let upgrade = |code: Vec<u8>| {
-        let exchange = env.exchange.as_account();
+        let (worker, exchange) = (&env.worker, env.exchange.as_account());
         async move {
-            Ok::<_, anyhow::Error>(record(
-                exchange
-                    .batch(exchange.id())
-                    .deploy(&code)
-                    .call(Function::new("migrate").args_json(json!({})).gas(Gas::from_tgas(50)))
-                    .transact()
-                    .await?,
-            ))
+            let res = exchange
+                .batch(exchange.id())
+                .deploy(&code)
+                .call(Function::new("migrate").args_json(json!({})).gas(Gas::from_tgas(50)))
+                .transact()
+                .await?;
+            Ok::<_, anyhow::Error>(record(worker, res).await)
         }
     };
 

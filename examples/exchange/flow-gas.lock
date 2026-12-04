@@ -2,117 +2,58 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 3
-code_size = 271090
-note = 782400953402
-reject = 939817938896
+code_size = 272981
+note = 784439418591
+reject = 941867099913
 
 [flows.audit.steps.0]
-<<<<<<< HEAD
-layout = "fede9f3a8a51e330"
-receipt = 5089806450738
+layout = "d0aeef42f465a40e"
+receipt = 2196726494223
 
 [flows.audit.steps.1]
 layout = "af2d270104486f54"
-receipt = 3353367695410
-finalize = 2309711545905
-calls = [2398161635671, 2379350104814]
+receipt = 1470399585062
+finalize = 687202236528
+calls = [536835334565, 517944819132]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 3001263416844
-forward = 2169220312709
+receipt = 1132022174109
+forward = 531076574103
 
 [flows.holdings_untyped.steps.0]
-layout = "90654f29f8daa581"
-receipt = 4332188284258
+layout = "23cd255c258dc62c"
+receipt = 1747497149433
 
 [flows.holdings_untyped.steps.1]
 layout = "4c18eb532f199f47"
-receipt = 3036125218072
-finalize = 2316499159295
-calls = [2398161635671]
+receipt = 1155548699728
+finalize = 694017088272
+calls = [536835334565]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
-layout = "3f480077b1b8a922"
-receipt = 4347691359463
+layout = "f38e61d219a0fa23"
+receipt = 1765111833851
 
 [flows.withdraw.steps.1]
-layout = "e7c7b6c6a0a68907"
-receipt = 3056264618032
-finalize = 2651959788891
-calls = [2625496368126]
+layout = "4f70b26ba3e863e6"
+receipt = 1364853374353
+finalize = 721703192010
+calls = [662944764204]
 
 [flows.withdraw_checked.steps.0]
-layout = "d4ab24dbb99372ea"
-receipt = 4359304025211
+layout = "d33c33e0b652d60a"
+receipt = 1780633377675
 
 [flows.withdraw_checked.steps.1]
-layout = "d1d51311ccac76b6"
-receipt = 4168220200750
-finalize = 2316499159295
-calls = [2398161635671]
+layout = "862c6a183e420c1a"
+receipt = 1405331263890
+finalize = 694017088272
+calls = [536835334565]
 
 [flows.withdraw_checked.steps.3]
-layout = "a5046183a0d5f726"
-<<<<<<< HEAD
-receipt = 3063757625796
-finalize = 2263298226152
-calls = [2528847471372]
-=======
-receipt = 3068780857593
-finalize = 2265125050889
-calls = [2524405948236]
-=======
-layout = "8329f56e08b5c370"
-receipt = 2162891892170
-
-[flows.audit.steps.1]
-layout = "b94908a7757485a6"
-receipt = 1450488069049
-finalize = 685238642135
-calls = [535448765715, 516547554454]
-
-[flows.holdings.steps.0]
-layout = "567a96e624d850c3"
-receipt = 1130182815872
-forward = 529690005253
-
-[flows.holdings_untyped.steps.0]
-layout = "314d868734365b72"
-receipt = 1724598648922
-
-[flows.holdings_untyped.steps.1]
-layout = "2233ad7488a306e3"
-receipt = 1144671617091
-finalize = 692053493879
-calls = [535448765715]
-prebuilt = [0]
-
-[flows.withdraw.steps.0]
-layout = "c0b729a5a85eb72b"
-receipt = 1762873010136
-
-[flows.withdraw.steps.1]
-layout = "61c36b633a4c9688"
-receipt = 1349480466684
-finalize = 719768394077
-calls = [656998195354]
-
-[flows.withdraw_checked.steps.0]
-layout = "6b4e1378f12b22ae"
-receipt = 1757537415724
-
-[flows.withdraw_checked.steps.1]
-layout = "3b05eab83371ecbe"
-receipt = 1394761891997
-finalize = 692053493879
-calls = [535448765715]
-
-[flows.withdraw_checked.steps.3]
-layout = "ea359817a04a159b"
-receipt = 1357380129072
-finalize = 640601739992
-calls = [656998195354]
->>>>>>> 8146963 (Gas: size caps, type-bounded sizes, exact receipt fees, profiled receipts)
->>>>>>> 4a64461 (Gas: size caps, type-bounded sizes, exact receipt fees, profiled receipts)
+layout = "2e6bef875a1ea85b"
+receipt = 1372753036741
+finalize = 642647255919
+calls = [662944764204]
