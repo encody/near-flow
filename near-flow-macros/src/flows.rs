@@ -1071,6 +1071,7 @@ mod tests {
             prefix: "P_",
             trace_labels: 8,
             trace_notes: 4,
+            max_continuation_len: 4096,
             unbounded: &unbounded,
         };
         super::lower(&sig.params, &f.block, &rw, &opts).unwrap()
