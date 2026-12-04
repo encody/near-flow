@@ -87,6 +87,7 @@ The `near_flow::config` defaults remain only for `#[flows(gas = "manual")]`, whe
 *As implemented*:
 - A `.gas(..)`, `.gas_hint(..)` or `.gas_override(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen override below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `gas_hint!`/`gas_override!` statements outside a flow's code are compile errors.
 - Without a lockfile, every site is a gap, as with an empty one: a native build warns, and a wasm build that isn't profiling fails.
+- A step's layout hash covers its code but not where the flow sits in its file: the locations that bounded loops and `join_at_most` trace are kept in the flow's metadata, not in the step code. An edit elsewhere in the file doesn't make a step stale, now that stale steps fail the build.
 - The warnings for an override below its measurement and for `warn_budget_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a hint, or a loop bound named by a constant counts at its value.
 - A receipt whose code panics before anything else can happen (a `panic!`-like statement at the top of its code, with no `return`, `?`, `break` or `.await` before it) needs no measurement; its finalizer still does.
 

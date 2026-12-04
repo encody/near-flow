@@ -143,9 +143,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   worst gas observed plus a margin: 20% by default, but at least 1 Tgas. Each step's bounds
   carry a hash of its code. A wasm build fails if the lockfile has no bound for a receipt,
   finalizer or call the flow creates, or if a step changed since it was profiled, unless a gas
-  setting (below) stands in for the measurement: defaults would only be guesses. Native builds
-  (unit tests) get a warning instead and use the defaults in `near_flow::config`. `--check` writes nothing and
-  fails if a measurement exceeds its bound or a gas hint, for CI. In this repository:
+  setting (below) stands in for the measurement: defaults would only be guesses. Moving a flow
+  within its file doesn't count as a change. Native builds (unit tests) get a warning instead
+  and use the defaults in `near_flow::config`. `--check` writes nothing and fails if a
+  measurement exceeds its bound or a gas hint, for CI. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
   `near_flow_profile::profiling()` is true, and pass every transaction result to
@@ -176,9 +177,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   resume receipt or finalizer whose own code uses more than 90% of what its reservation left
   it, past the static gas and fees of the receipts it creates
   (`#[flows(report_gas_above = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
-  the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next resume's first line
-  or, when the flow ends there, in a `__flow_note` receipt, whose gas every flow reserves on
-  its ending paths. It catches state, inputs or callees outgrowing what was profiled.
+  the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next
+  resume's first line or, when the flow ends there, in a `__flow_note` receipt, whose gas
+  every flow reserves on its ending paths. It catches state, inputs or callees outgrowing
+  what was profiled.
 
   `#[near_flow::flows(gas = "manual")]` opts a contract out of the lockfile: nothing is
   profiled or required, and gas comes from overrides, hints and `near_flow::config`'s

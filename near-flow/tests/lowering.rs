@@ -251,6 +251,17 @@ impl Lab {
         val(a) + val(b)
     }
 
+    /// near-sdk's `.gas(..)`, written in the awaited expression: counted.
+    pub async fn fixed_gas(&mut self, svc: AccountId) -> u64 {
+        val(ext_svc::ext_awaitable(svc).get("f".into()).gas(Gas::from_tgas(25)).await)
+    }
+
+    /// A gas setting `#[flows]` can't see, in a helper: more than the flow
+    /// reserved for the call, so scheduling it panics.
+    pub async fn hidden_gas(&mut self, svc: AccountId) -> u64 {
+        val(hidden(svc).await)
+    }
+
     pub fn acquire_outside_flow(&mut self) {
         let _ = self.locks.acquire(&"o".to_string());
     }
@@ -258,6 +269,10 @@ impl Lab {
     pub fn log(&self) -> Vec<String> {
         self.log.clone()
     }
+}
+
+fn hidden(svc: AccountId) -> near_flow::Call<u64> {
+    ext_svc::ext_awaitable(svc).get("h".into()).gas_hint(Gas::from_tgas(200))
 }
 
 fn svc() -> AccountId {
@@ -659,6 +674,19 @@ fn gas_settings_count_in_the_budget() {
         .build());
     let mut t = FlowTester::new(Lab::new());
     t.start(|c| c.hinted(svc()));
+}
+
+#[test]
+fn near_sdk_gas_counts_as_a_setting() {
+    let mut t = tester();
+    let run = t.start(|c| c.fixed_gas(svc()));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(25).as_gas());
+}
+
+#[test]
+#[should_panic(expected = "asks for 200000000000000 gas but its flow reserved")]
+fn a_gas_setting_the_flow_cannot_see_panics_when_scheduled() {
+    tester().start(|c| c.hidden_gas(svc()));
 }
 
 fn at_block(height: u64) {

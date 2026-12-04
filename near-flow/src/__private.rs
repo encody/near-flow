@@ -214,6 +214,106 @@ pub struct InfallibleReturn;
 /// ```
 pub struct ResultReturnMustBeSpelledOut;
 
+/// Doctests of what `#[flows]` refuses, or warns of, at compile time. A gas
+/// statement written directly in a flow's code compiles:
+///
+/// ```
+/// use near_sdk::{near, Gas, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(gas = "manual")]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         near_flow::gas_hint!(Gas::from_tgas(5));
+///         near_flow::gas_override!(Gas::from_tgas(5));
+///         1
+///     }
+/// }
+/// ```
+///
+/// In a nested block, `#[flows]` doesn't count it, so it doesn't compile:
+///
+/// ```compile_fail
+/// use near_sdk::{near, Gas, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(gas = "manual")]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         {
+///             near_flow::gas_hint!(Gas::from_tgas(5));
+///         }
+///         1
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use near_sdk::{near, Gas, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(gas = "manual")]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         if true {
+///             near_flow::gas_override!(Gas::from_tgas(5));
+///         }
+///         1
+///     }
+/// }
+/// ```
+///
+/// A budget within `warn_budget_above` gives no warning:
+///
+/// ```
+/// #![deny(deprecated)]
+/// use near_sdk::{near, Gas, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(gas = "manual", warn_budget_above = 1000)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         1
+///     }
+/// }
+/// ```
+///
+/// One above it does:
+///
+/// ```compile_fail
+/// #![deny(deprecated)]
+/// use near_sdk::{near, Gas, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(gas = "manual", warn_budget_above = 1)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         1
+///     }
+/// }
+/// ```
+pub struct CompileTimeChecks;
+
 impl<T, E> ReturnProbe<Result<T, E>> {
     pub fn kind(&self) -> ResultReturnMustBeSpelledOut {
         ResultReturnMustBeSpelledOut
@@ -263,6 +363,9 @@ pub struct FlowMeta {
     pub steps: &'static [&'static str],
     /// Exit points: (kind, `file:line`), indexed by `FlowOutcome`'s `exit`.
     pub exits: &'static [(&'static str, &'static str)],
+    /// Bounded loops and `join_at_most`s: what each is, and where, indexed as
+    /// the step code passes them to [`trace_bound`].
+    pub bounds: &'static [&'static str],
     /// A receipt using more than this percentage of its reservation is
     /// reported (`#[flows(report_gas_above = ..)]`).
     pub report_gas_above: u8,
@@ -828,12 +931,9 @@ fn send_notes(meta: &FlowMeta, flow: u64) {
 /// The longest report line [`report_usage`] notes, for the bound on its cost.
 const MAX_REPORT_NOTE: u64 = 96;
 
-/// Notes this receipt when it used more than `report_gas_above` percent of
-/// its `reserve`: what it has used so far plus `still_charged`, a bound on
-/// what it is charged after this point. Not in tests, which have no real gas.
 /// `used` as a percentage of `reserve` when it is above `threshold` percent,
 /// compared exactly: 90.5% is above 90.
-fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u128> {
+pub(crate) fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u128> {
     let (used, reserve) = (u128::from(used), u128::from(reserve.max(1)));
     (used * 100 > reserve * u128::from(threshold)).then(|| used * 100 / reserve)
 }
@@ -846,7 +946,7 @@ fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u128> {
 /// work after this point (returning, near-sdk's `STATE` write). Until ADR
 /// 0002 A's regions measure it, the Wasm after this point (encoding the
 /// continuation and `self`, building the promises) isn't counted, so a
-/// report can come a little low.
+/// report can come a little low. Not in tests, which have no real gas.
 fn report_usage(meta: &FlowMeta, step: u16, reserve: u64, children: u64, own_rest: u64) {
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {
@@ -885,17 +985,18 @@ pub fn note_now() {
 
 /// A loop or `join_at_most` (`what`, with its location) reached its bound
 /// `n`: the trace says so, since anything past it is dropped silently.
-pub fn trace_bound(_meta: &FlowMeta, what: &str, n: u64) {
+pub fn trace_bound(meta: &FlowMeta, bound: usize, n: u64) {
+    let what = meta.bounds.get(bound).copied().unwrap_or("a bound");
     trace_note(format!("{what} reached its bound ({n})"));
 }
 
 pub fn trace_join_bound<A: Awaitable, const N: usize>(
     meta: &FlowMeta,
-    what: &str,
+    bound: usize,
     join: &crate::JoinAtMost<A, N>,
 ) {
     if join.len() == N {
-        trace_bound(meta, what, N as u64);
+        trace_bound(meta, bound, N as u64);
     }
 }
 
@@ -1243,4 +1344,18 @@ pub(crate) fn detach(p: Pending) {
         return crate::tester::record_detached(p);
     }
     p.detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::over_threshold;
+
+    #[test]
+    fn the_report_threshold_is_exact() {
+        assert_eq!(over_threshold(900, 1000, 90), None, "90% is not above 90");
+        assert_eq!(over_threshold(901, 1000, 90), Some(90), "90.1% is");
+        assert_eq!(over_threshold(1001, 1000, 100), Some(100));
+        assert_eq!(over_threshold(5, 0, 90), Some(500), "no room left: any use is reported");
+        assert_eq!(over_threshold(u64::MAX, u64::MAX, 100), None, "no overflow");
+    }
 }

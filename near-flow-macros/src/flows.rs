@@ -426,11 +426,21 @@ fn expand_flow(
     let (gap_error, gap_check) = if gaps.is_empty() {
         (TokenStream::new(), TokenStream::new())
     } else {
-        let message = format!(
-            "near-flow: flow `{name}` {}. Add a test that reaches each one and run `cargo near-flow profile`, \
-             or write a `gas_hint!`/`.gas_hint(..)` there.",
-            gaps.join(", and it ")
-        );
+        // Only re-profiling fixes a stale step; a gap also takes a gas setting.
+        let advice = if lockfile.is_none() {
+            format!(
+                "There is no {}: run `cargo near-flow profile` with tests that reach every flow, or opt out \
+                 with `#[near_flow::flows(gas = \"manual\")]`.",
+                near_flow_profile::FILE_NAME
+            )
+        } else if gas.gaps.is_empty() {
+            "Run `cargo near-flow profile` to measure it again.".to_owned()
+        } else {
+            "Add a test that reaches each one and run `cargo near-flow profile`, or write a \
+             `gas_hint!`/`.gas_hint(..)` there."
+                .to_owned()
+        };
+        let message = format!("near-flow: flow `{name}` {}. {advice}", gaps.join(", and it "));
         (
             quote! {
                 #[cfg(target_arch = "wasm32")]
@@ -507,6 +517,7 @@ fn expand_flow(
     let exits = rw.exits.borrow().clone();
     let exit_kinds = exits.iter().map(|(k, _)| k.clone());
     let exit_locations = exits.iter().map(|(_, l)| l.clone());
+    let bound_labels = &lowered.bounds;
     let schemas = (0..lowered.segments.len()).map(|n| {
         let h = fnv64(&format!("{schema_base}/{name_str}/{n}/{flow_code}"));
         quote!([#(#h),*])
@@ -570,6 +581,7 @@ fn expand_flow(
             entry: #entry_location,
             steps: &[#(#step_locations),*],
             exits: &[#((#exit_kinds, #exit_locations)),*],
+            bounds: &[#(#bound_labels),*],
             report_gas_above: #report_gas_above,
         };
 
@@ -709,6 +721,72 @@ fn expand_flow(
 #[cfg(test)]
 mod tests {
     use quote::quote;
+
+    /// Lowers `f`, written after `offset` blank lines.
+    fn lowered(f: &str, offset: usize) -> crate::lower::Lowered {
+        let f: syn::ImplItemFn = syn::parse_str(&format!("{}{f}", "\n".repeat(offset))).unwrap();
+        let sig = super::analyze_sig(&f).unwrap();
+        let rw = super::Rewriter::new(quote::ToTokens::to_token_stream(&sig.ok_ty));
+        super::lower(&sig.params, &f.block, &rw, &quote!(M), &quote!(None), "P_").unwrap()
+    }
+
+    /// The lockfile keys a step's code: moving the flow in its file, as an
+    /// edit above it does, must not change it, though the trace's locations do.
+    #[test]
+    fn moving_a_flow_keeps_its_step_layouts() {
+        let f = "pub async fn f(&mut self, t: AccountId, xs: Vec<u64>) -> u64 {
+            let mut n = 0;
+            #[max_iterations(3)]
+            for x in xs { n += X::at(&t).go(x).await.unwrap_or(0); }
+            let all = join_at_most::<2, _>(xs.iter().map(|x| X::at(&t).go(*x))).await;
+            n + all.len() as u64
+        }";
+        let (a, b) = (lowered(f, 0), lowered(f, 7));
+        let codes = |l: &crate::lower::Lowered| l.edges.iter().map(|e| e.code.clone()).collect::<Vec<_>>();
+        assert_eq!(codes(&a), codes(&b));
+        assert_eq!(a.bounds.len(), 2, "{:?}", a.bounds);
+        assert_ne!(a.bounds, b.bounds, "the trace still says where");
+        assert!(a.bounds[0].starts_with("loop at ") && a.bounds[1].starts_with("join_at_most at "));
+    }
+
+    /// A step that panics before anything else needs no measurement; one
+    /// that may first return, or run a macro that might, does.
+    #[test]
+    fn a_step_that_only_panics_is_found() {
+        let step_panics = |after: &str| {
+            let f = format!(
+                "pub async fn f(&mut self, t: AccountId) -> Result<u64, String> {{
+                    let a = X::at(&t).go().await;
+                    {after}
+                }}"
+            );
+            lowered(&f, 0).edges[1].panics
+        };
+        assert!(step_panics("panic!(\"no\")"));
+        assert!(step_panics("let b = 1; env::panic_str(\"no\")"));
+        assert!(step_panics("unreachable!()"));
+        assert!(!step_panics("Ok(1)"));
+        assert!(!step_panics("a.map_err(|e| e.to_string())?; panic!()"));
+        assert!(!step_panics("if a.is_ok() { return Ok(1); } panic!()"));
+        assert!(!step_panics("leave_early!(a); panic!()"), "a macro may expand to `return`");
+        assert!(!step_panics("{ panic!() }"), "only the step's own statements count");
+    }
+
+    /// The build error says how to fix what it found.
+    #[test]
+    fn a_missing_lockfile_suggests_profiling_or_manual_gas() {
+        let item = quote! {
+            #[near]
+            impl C {
+                pub async fn f(&mut self, t: AccountId) -> u64 {
+                    let _ = X::at(&t).go().await;
+                    1
+                }
+            }
+        };
+        let out = super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string();
+        assert!(out.contains("There is no flow-gas.lock") && out.contains(r#"gas = \"manual\""#), "{out}");
+    }
 
     #[test]
     fn gas_arguments_parse_and_are_checked() {

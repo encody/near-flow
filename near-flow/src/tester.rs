@@ -158,13 +158,14 @@ fn capture(p: Promise) -> CallInfo {
     info
 }
 
-/// As `schedule_step` builds them on chain: with the gas reserved for them.
+/// As `schedule_step` builds them on chain: with the gas reserved for them,
+/// panicking for a setting above it that `#[flows]` didn't see.
 fn capture_all(meta: &FlowMeta, next_step: u16, calls: Vec<Pending>) -> Vec<CallInfo> {
     let reserved = meta.gas.get(next_step as usize).map(|g| g.calls).unwrap_or_default();
     calls
         .into_iter()
         .enumerate()
-        .map(|(i, p)| capture(p.build_with_min_gas(Gas::from_gas(reserved.get(i).copied().unwrap_or(0)))))
+        .map(|(i, p)| capture(p.build_planned(Gas::from_gas(reserved.get(i).copied().unwrap_or(0)))))
         .collect()
 }
 
@@ -186,9 +187,7 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
         Outcome::Forward(p, exit) => {
             let forward = handle.meta.gas.first().map_or(0, |g| g.forward);
             (
-                RunState::Finished(RunOutcome::Forwarded(capture(
-                    p.build_with_min_gas(Gas::from_gas(forward)),
-                ))),
+                RunState::Finished(RunOutcome::Forwarded(capture(p.build_planned(Gas::from_gas(forward))))),
                 None,
                 exit,
             )
@@ -455,9 +454,7 @@ fn state_from_result(meta: &FlowMeta, step: u16, result: StepResult) -> (RunStat
         StepResult::Forward(p, exit) => {
             let forward = meta.gas.get(step as usize).map_or(0, |g| g.forward);
             (
-                RunState::Finished(RunOutcome::Forwarded(capture(
-                    p.build_with_min_gas(Gas::from_gas(forward)),
-                ))),
+                RunState::Finished(RunOutcome::Forwarded(capture(p.build_planned(Gas::from_gas(forward))))),
                 exit,
             )
         }

@@ -130,6 +130,10 @@ pub struct Lowered {
     pub witnesses: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
+    /// What each bounded loop and `join_at_most` is, with its location, for
+    /// the trace line when it reaches its bound. Kept out of the steps' code,
+    /// so that moving a flow in its file doesn't change its lockfile keys.
+    pub bounds: Vec<String>,
 }
 
 struct Lowerer<'a> {
@@ -146,6 +150,8 @@ struct Lowerer<'a> {
     detaches: Vec<Vec<CallGas>>,
     /// Per segment: whether it panics before it can do anything else.
     panics: Vec<bool>,
+    /// See [`Lowered::bounds`].
+    bounds: Vec<String>,
     /// The next `lower_block` lowers a segment's own statements, not a
     /// nested block's.
     at_segment_root: bool,
@@ -183,6 +189,13 @@ impl Scope {
 }
 
 impl<'a> Lowerer<'a> {
+    /// Records a bounded loop's or `join_at_most`'s label, returning its
+    /// index in [`Lowered::bounds`].
+    fn bound(&mut self, label: String) -> usize {
+        self.bounds.push(label);
+        self.bounds.len() - 1
+    }
+
     fn declare(&mut self, b: &Binding, scope: &mut Scope) -> usize {
         let id = self.vars.len();
         self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, join: false });
@@ -535,7 +548,7 @@ impl<'a> Lowerer<'a> {
                         "near-flow: `join_at_most` can wait for at most 128 receipts (the most a callback can wait for)",
                     ));
                 }
-                let at = format!("join_at_most at {await_location}");
+                let at = self.bound(format!("join_at_most at {await_location}"));
                 quote!(::near_flow::__private::trace_join_bound(&#meta, #at, &__flow_call);)
             }
             None => {
@@ -694,7 +707,7 @@ impl<'a> Lowerer<'a> {
         let mut body_scope = Scope { vars: head_inputs.clone() };
         let mut code = self.restore(&head_inputs);
         let meta = self.meta;
-        let at = format!("loop at {}", crate::analysis::location(span));
+        let at = self.bound(format!("loop at {}", crate::analysis::location(span)));
         let reached = quote!(::near_flow::__private::trace_bound(&#meta, #at, #count_tokens););
         // First, so that a loop at its bound never evaluates its condition.
         let check_count = quote!(if #iter >= #count_tokens { #reached #to_exit });
@@ -966,15 +979,8 @@ fn body_bindings(body: &syn::Block) -> Vec<String> {
     f.0
 }
 
-/// Whether a statement obviously diverges (`return`, `break`, `continue`,
-/// `panic!`-like macros, `env::panic_str`).
 /// A statement that panics: `panic!` and its kin, `env::panic_str`, `abort`.
 fn panics(stmt: &Stmt) -> bool {
-    let panicking_macro = |m: &syn::Macro| {
-        m.path.segments.last().is_some_and(|s| {
-            matches!(s.ident.to_string().as_str(), "panic" | "unreachable" | "todo" | "unimplemented")
-        })
-    };
     match stmt {
         Stmt::Expr(Expr::Macro(m), _) => panicking_macro(&m.mac),
         Stmt::Expr(Expr::Call(c), _) => matches!(&*c.func, Expr::Path(p)
@@ -984,8 +990,17 @@ fn panics(stmt: &Stmt) -> bool {
     }
 }
 
+/// `panic!` and its kin.
+fn panicking_macro(m: &syn::Macro) -> bool {
+    m.path.segments.last().is_some_and(|s| {
+        matches!(s.ident.to_string().as_str(), "panic" | "unreachable" | "todo" | "unimplemented")
+    })
+}
+
 /// Whether a statement can leave its block other than by running on:
-/// `return`, `?`, `break`, `continue` or an `.await` anywhere in it.
+/// `return`, `?`, `break`, `continue` or an `.await` anywhere in it, or a
+/// macro call, which may expand to any of them (a `panic!`-like one
+/// excepted).
 fn may_leave_stmt(stmt: &Stmt) -> bool {
     struct Finder(bool);
     impl<'ast> syn::visit::Visit<'ast> for Finder {
@@ -996,12 +1011,17 @@ fn may_leave_stmt(stmt: &Stmt) -> bool {
             );
             syn::visit::visit_expr(self, e);
         }
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            self.0 |= !panicking_macro(m);
+        }
     }
     let mut f = Finder(false);
     syn::visit::Visit::visit_stmt(&mut f, stmt);
     f.0
 }
 
+/// Whether a statement obviously diverges (`return`, `break`, `continue`,
+/// `panic!`-like macros, `env::panic_str`).
 fn diverges(stmt: &Stmt) -> bool {
     fn macro_diverges(m: &syn::Macro) -> bool {
         m.path.segments.last().is_some_and(|s| {
@@ -1072,6 +1092,7 @@ fn run_pass<'a>(
         operands: Vec::new(),
         detaches: Vec::new(),
         panics: Vec::new(),
+        bounds: Vec::new(),
         at_segment_root: false,
         loops: Vec::new(),
         loop_stack: Vec::new(),
@@ -1195,5 +1216,5 @@ pub fn lower(
             body: (b.head..=b.body_end).collect(),
         })
         .collect();
-    Ok(Lowered { loops, segments, edges, witnesses, join_consts })
+    Ok(Lowered { loops, segments, edges, witnesses, join_consts, bounds: l.bounds })
 }
