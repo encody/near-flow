@@ -943,7 +943,16 @@ mod tests {
         let f: syn::ImplItemFn = syn::parse_str(&format!("{}{f}", "\n".repeat(offset))).unwrap();
         let sig = super::analyze_sig(&f).unwrap();
         let rw = super::Rewriter::new(quote::ToTokens::to_token_stream(&sig.ok_ty));
-        super::lower(&sig.params, &f.block, &rw, &quote!(M), &quote!(None), "P_").unwrap()
+        let (meta, cap, unbounded) = (quote!(M), quote!(None), std::collections::HashSet::new());
+        let opts = crate::lower::Options {
+            meta: &meta,
+            cap: &cap,
+            prefix: "P_",
+            trace_labels: 8,
+            trace_notes: 4,
+            unbounded: &unbounded,
+        };
+        super::lower(&sig.params, &f.block, &rw, &opts).unwrap()
     }
 
     /// The lockfile keys a step's code: moving the flow in its file, as an
