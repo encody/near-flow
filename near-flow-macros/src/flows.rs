@@ -17,7 +17,7 @@ struct Args {
     text: String,
 }
 
-/// `#[flows(max_result_len = N, gas = "manual")]`, both optional.
+/// `#[flows(max_result_len = N, gas = "manual", version = N)]`, all optional.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args =
         Args { cap: quote!(::core::option::Option::None), manual_gas: false, text: canonical(attr.clone()) };
@@ -33,10 +33,15 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                 return Err(syn::Error::new(lit.span(), "near-flow: expected `gas = \"manual\"`"));
             }
             args.manual_gas = true;
+        } else if nv.path.is_ident("version") {
+            // Only checked here: like every argument, it reaches `SCHEMA_HASH`
+            // through `text`.
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            lit.base10_parse::<u32>()?;
         } else {
             return Err(syn::Error::new(
                 nv.path.span(),
-                "near-flow: expected `max_result_len = <bytes>` or `gas = \"manual\"`",
+                "near-flow: expected `max_result_len = <bytes>`, `gas = \"manual\"` or `version = <n>`",
             ));
         }
     }
@@ -63,35 +68,13 @@ fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>>
     Ok(Some((lock, path.display().to_string())))
 }
 
-/// What every step's `SCHEMA_HASH` shares: near-flow's format, the crate's
-/// source and the `#[flows(..)]` arguments.
-struct Schema {
-    base: String,
-    features: Vec<String>,
-}
-
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args = parse_args(attr)?;
     let cap = args.cap;
     let lockfile = if args.manual_gas { None } else { load_lockfile()? };
-    let source = match std::env::var("CARGO_MANIFEST_DIR") {
-        Ok(dir) => Some(crate::source::hash_crate(std::path::Path::new(&dir)).map_err(|e| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!("near-flow: hashing the crate's source: {e}"),
-            )
-        })?),
-        Err(_) => None,
-    };
-    let schema = Schema {
-        base: format!(
-            "near-flow/{}/{:?}/{}",
-            crate::FORMAT_VERSION,
-            source.as_ref().map(|s| s.hash),
-            args.text
-        ),
-        features: source.as_ref().map(|s| s.features.clone()).unwrap_or_default(),
-    };
+    // What every step's `SCHEMA_HASH` shares: near-flow's format and the
+    // `#[flows(..)]` arguments, `version` included (ADR 0005).
+    let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);
     let mut item: ItemImpl = syn::parse2(item)?;
     if item.trait_.is_some() {
         return Err(syn::Error::new(
@@ -116,7 +99,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     for it in std::mem::take(&mut item.items) {
         match it {
             ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
-                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas, &schema) {
+                match expand_flow(f, &cap, lockfile.as_ref().map(|l| &l.0), args.manual_gas, &schema_base) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -132,11 +115,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
     let self_ty = &item.self_ty;
-    // Rebuilds the contract when a hashed file changes.
-    let sources = source.iter().flat_map(|s| &s.files).map(|f| f.display().to_string());
-    let sources = quote!(#(const _: &[u8] = ::core::include_bytes!(#sources);)*);
     let track = match lockfile {
-        Some(_) => TokenStream::new(),
+        // Rebuilds the contract when the lockfile changes.
+        Some((_, path)) => quote!(
+            const _: &[u8] = ::core::include_bytes!(#path);
+        ),
         None if args.manual_gas => TokenStream::new(),
         None => quote! {
             #[cfg(target_arch = "wasm32")]
@@ -151,7 +134,6 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     Ok(quote! {
         #item
 
-        #sources
         #track
 
         #[doc(hidden)]
@@ -300,7 +282,7 @@ fn expand_flow(
     cap: &TokenStream,
     lockfile: Option<&near_flow_profile::Lockfile>,
     manual_gas: bool,
-    schema: &Schema,
+    schema_base: &str,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
     let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
@@ -407,10 +389,9 @@ fn expand_flow(
     let exits = rw.exits.borrow().clone();
     let exit_kinds = exits.iter().map(|(k, _)| k.clone());
     let exit_locations = exits.iter().map(|(_, l)| l.clone());
-    let features = &schema.features;
     let schemas = (0..lowered.segments.len()).map(|n| {
-        let h = fnv64(&format!("{}/{name_str}/{n}/{flow_code}", schema.base));
-        quote!(::near_flow::__private::with_features([#(#h),*], &[#(::core::cfg!(feature = #features)),*]))
+        let h = fnv64(&format!("{schema_base}/{name_str}/{n}/{flow_code}"));
+        quote!([#(#h),*])
     });
     let resume_str = resume_method.to_string();
     let finalize_str = finalize_method.to_string();
@@ -747,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn flows_arguments_and_features_are_in_every_step_hash() {
+    fn flows_arguments_are_in_every_step_hash() {
         let schemas = |attr: proc_macro2::TokenStream| {
             let item = quote! {
                 #[near]
@@ -764,7 +745,20 @@ mod tests {
         };
         let plain = schemas(quote!(gas = "manual"));
         assert_ne!(plain, schemas(quote!(gas = "manual", max_result_len = 64)));
-        assert!(plain.contains("with_features"), "{plain}");
+        let v1 = schemas(quote!(gas = "manual", version = 1));
+        assert_ne!(plain, v1, "adding a version rejects continuations written before");
+        assert_ne!(v1, schemas(quote!(gas = "manual", version = 2)), "so does bumping it");
+        assert_eq!(v1, schemas(quote!(gas = "manual", version = 1)));
+    }
+
+    #[test]
+    fn rejects_a_version_that_is_not_a_number() {
+        let item = quote! {
+            #[near]
+            impl C {}
+        };
+        assert!(super::expand(quote!(version = "2"), item.clone()).is_err());
+        assert!(super::expand(quote!(version = -1), item).is_err());
     }
 
     #[test]

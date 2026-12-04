@@ -6,7 +6,6 @@ mod flows;
 mod gas;
 mod hints;
 mod lower;
-mod source;
 
 use proc_macro::TokenStream;
 

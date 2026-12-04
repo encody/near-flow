@@ -1,6 +1,6 @@
 # ADR 0004: The schema hash covers the contract's whole source
 
-- **Status:** Proposed
+- **Status:** Superseded by [ADR 0005](0005-flow-compatibility-is-declared.md)
 - **Date:** 2026-11-18
 - **Amends:** [ADR 0001](0001-near-flow.md), section Upgrades (strict detection)
 
