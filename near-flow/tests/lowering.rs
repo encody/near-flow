@@ -736,6 +736,23 @@ fn stuck_flows_age_out_and_can_be_abandoned() {
 }
 
 #[test]
+fn assert_drained_needs_a_drain_with_nothing_in_flight() {
+    use near_flow::drain;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let refuses = || catch_unwind(AssertUnwindSafe(drain::assert_drained)).is_err();
+    let mut t = tester();
+    assert!(refuses(), "no drain started");
+    let _run = t.start(|c| c.locked(svc(), "k".into(), 0));
+    drain::start();
+    assert!(refuses(), "a flow is in flight");
+    at_block(500);
+    assert!(drain::is_complete(500));
+    assert!(refuses(), "a stuck flow must be abandoned first");
+    drain::abandon(drain::in_flight()[0].id, 500).unwrap();
+    drain::assert_drained();
+}
+
+#[test]
 fn a_continuation_written_by_other_code_is_refused() {
     let mut t = tester();
     let run = t.start(|c| c.sum_two(svc()));

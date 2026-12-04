@@ -54,7 +54,19 @@ The developer bumps it when a change outside a flow makes continuations written 
 
 ### Upgrades
 
-The procedure is unchanged: drain, deploy, stop the drain (ADR 0001). The hash remains a backstop for a deploy that skipped the drain. When a drain can't be done, the developer reviews the change and bumps `version` if old continuations aren't safe.
+The procedure is ADR 0001's (drain, deploy, stop the drain) with one addition: **the deploy is checked.** `near_flow::drain::assert_drained()` panics unless a drain is in progress and no flow is in flight, stuck ones included (they must be abandoned first). The contract calls it from a migration method, and the upgrade deploys the new code and calls that method in one transaction. A NEAR transaction's actions succeed or fail together, so a deploy while flows are in flight is undone and the old code stays.
+
+near-flow doesn't enforce this beyond providing the function: a deploy without the call, such as a plain `near deploy` with the account's key, isn't checked. The function's docs, the `drain` module docs and the README state that it is required for a safe upgrade, and the example contract's `migrate` shows it.
+
+### When to bump `version`
+
+Only a contract that deploys without `assert_drained`, or whose flows can outlast a drain (v0.3's long waits), needs `version`. Such a contract bumps it whenever a change outside its flows:
+
+1. **changes the encoding of anything a flow carries across an `.await`:** a carried type's fields or variants, their order or types, a hand-written Borsh impl, a type alias, or a dependency upgrade that changes a carried type;
+2. **changes what a carried value means without changing its type:** units, the meaning of an index or of an enum variant;
+3. **changes code a flow runs before an `.await` and relies on after it,** such as a helper that now reserves a balance that the code after the `.await` releases.
+
+A change inside a flow, to the `#[flows(..)]` arguments or to near-flow's encoding needs no bump: it changes the hash by itself.
 
 ### Kept from ADR 0004's implementation
 
@@ -63,6 +75,7 @@ The procedure is unchanged: drain, deploy, stop the drain (ADR 0001). The hash r
 
 ## Consequences
 
+- An upgrade that follows the documented procedure can't deploy while flows are in flight, so `version` matters only to contracts that deploy another way.
 - A change outside every flow, if deployed without a drain, no longer fails the flows in flight. An emergency hotfix keeps in-flight flows running.
 - A forgotten bump on an incompatible change outside a flow can resume old continuations on new code. Most such changes still fail to decode and fail the step, releasing its locks. A same-size change of meaning runs on wrong values. This is the same risk as a forgotten `spec_version` bump in Substrate, and it exists only when the drain was skipped too.
 - There is no build wrapper, no file walk and no rebuild tracking beyond `flow-gas.lock`. Builds and reproducible builds are unaffected by near-flow.
@@ -81,4 +94,5 @@ The procedure is unchanged: drain, deploy, stop the drain (ADR 0001). The hash r
 
 1. Remove the source walk, the feature hash and source tracking from `#[flows]`.
 2. Add `version = N` to `#[flows(..)]`, with tests that adding or changing it changes every step's hash.
-3. Mark ADR 0004 superseded, and document `version` in the README's Upgrades section.
+3. Add `drain::assert_drained()`, with a test, and a `migrate` method calling it in the example contract.
+4. Mark ADR 0004 superseded, and document the checked deploy and when to bump `version` in the README's Upgrades section.

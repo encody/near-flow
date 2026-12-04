@@ -7,11 +7,20 @@
 //! 1. [`start`]: new flows are rejected from now on (methods that aren't flows
 //!    are unaffected);
 //! 2. poll [`is_complete`] until it is true (normally a few seconds);
-//! 3. deploy the new code;
+//! 3. deploy the new code, in one transaction with a call to a migration
+//!    method that calls [`assert_drained`];
 //! 4. [`stop`]: flows may start again.
 //!
 //! near-flow doesn't decide who may do this: expose these functions in the
 //! contract's own admin methods.
+//!
+//! Step 3 is what makes an upgrade safe. A NEAR transaction's actions succeed
+//! or fail together, so when [`assert_drained`] panics the deploy is undone
+//! and the old code stays. Without it, nothing stops a deploy while flows are
+//! in flight: their continuations are then refused when only the flow's own
+//! code changed, but a change outside the flow, such as to a type it carries
+//! across an `.await`, is only caught if the contract bumps
+//! `#[flows(version = N)]` (ADR 0005).
 //!
 //! ## Stuck flows
 //!
@@ -94,6 +103,28 @@ pub fn is_draining() -> bool {
 /// ([`DEFAULT_STALE_AFTER_BLOCKS`] unless the contract knows better).
 pub fn is_complete(stale_after_blocks: u64) -> bool {
     in_flight().iter().all(|r| r.is_stuck(stale_after_blocks))
+}
+
+/// Panics unless a drain is in progress and no flow is in flight, stuck ones
+/// included ([`abandon`] those first). Call it from the migration method
+/// that is deployed in the same transaction as the new code, so a deploy
+/// that didn't drain is undone (see the module docs).
+pub fn assert_drained() {
+    if !is_draining() {
+        env::panic_str("near-flow: not upgrading: no drain is in progress (call `drain::start()` first)");
+    }
+    let in_flight = in_flight();
+    if !in_flight.is_empty() {
+        let flows: Vec<String> = in_flight
+            .iter()
+            .map(|r| format!("{} (`{}`, last step at block {})", r.id, r.flow, r.last_step_height))
+            .collect();
+        env::panic_str(&format!(
+            "near-flow: not upgrading: {} flow(s) still in flight: {}",
+            in_flight.len(),
+            flows.join(", ")
+        ));
+    }
 }
 
 /// Every flow recorded as in flight, stuck ones included.

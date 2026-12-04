@@ -168,22 +168,33 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   profiled or required, and gas comes from overrides, hints and `near_flow::config`'s
   defaults. Each awaited, forwarded or detached call without a hint or override gets a
   compile warning, since it would only get leftover gas.
-- **Upgrades.** A continuation only resumes the flow code that created it. Its schema hash
-  covers the flow's own code and step, the `#[flows(..)]` arguments and near-flow's encoding.
-  Any change to them makes in-flight continuations fail (locks released, the caller sees a
-  failure) instead of running different code. Changes outside the flow, such as a carried
-  type defined elsewhere or a helper it calls, aren't detected: when one makes old
-  continuations unsafe, bump `#[near_flow::flows(version = N)]`, which rejects every
-  continuation the impl block's flows wrote before (ADR 0005). Either way, upgrade a
-  contract by draining its flows first, with
-  the primitives in `near_flow::drain`, exposed in the contract's own admin methods (see
-  `examples/exchange`): `drain::start()` rejects new flows (other methods are unaffected), poll
-  `drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS)` until true (normally seconds), deploy,
-  then `drain::stop()`. Each flow in flight has a storage record with its latest step's block
-  height; a flow with no progress for `stale_after_blocks` (500 by default) is *stuck*, which
-  almost always means a bug in near-flow or the contract. It no longer holds up a drain;
-  `drain::stuck(..)` lists such flows and `drain::abandon(id, ..)` releases one's locks and
-  stops it for good.
+- **Upgrades.** Drain a contract's flows before deploying new code, with the primitives in
+  `near_flow::drain`, exposed in the contract's own admin methods (see `examples/exchange`):
+  1. `drain::start()` rejects new flows (other methods are unaffected);
+  2. poll `drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS)` until true (normally seconds);
+  3. deploy, in one transaction with a call to a migration method that calls
+     `drain::assert_drained()`. It panics if flows are still in flight, and a panic undoes the
+     deploy, so this step is what makes the upgrade safe;
+  4. `drain::stop()`.
+
+  Each flow in flight has a storage record with its latest step's block height; a flow with no
+  progress for `stale_after_blocks` (500 by default) is *stuck*, which almost always means a bug
+  in near-flow or the contract. It no longer holds up `is_complete`, but `assert_drained` still
+  refuses it: `drain::stuck(..)` lists such flows and `drain::abandon(id, ..)` releases one's
+  locks and stops it for good.
+
+  A deploy that skips this has only the schema hash to protect flows in flight. It covers each
+  flow's own code and step, the `#[flows(..)]` arguments and near-flow's encoding; a change to
+  them makes the flow's continuations fail (locks released, the caller sees a failure) instead
+  of running different code. Changes outside the flow aren't detected. So a contract that
+  deploys without `assert_drained` must bump `#[near_flow::flows(version = N)]` whenever a
+  change outside its flows (ADR 0005):
+  - changes the encoding of a type a flow carries across an `.await` (fields, variants, a
+    hand-written Borsh impl, a dependency's type);
+  - changes what a carried value means without changing its type;
+  - changes code that a flow runs before an `.await` and relies on after it.
+
+  Bumping it rejects every continuation the impl block's flows wrote before.
 - **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
   off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
   calls are read back from near-sdk's mocked receipts. `t.trace()` / `t.print_trace()`
