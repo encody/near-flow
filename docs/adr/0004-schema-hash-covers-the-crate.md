@@ -44,8 +44,8 @@ The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`)
 - every `.rs` file under `src/`, skipping hidden files and directories, and `build.rs` if present;
 - `Cargo.toml` and `flow-gas.lock`;
 - the workspace root's `Cargo.toml`, whose profiles change behaviour (`overflow-checks` decides whether arithmetic panics or wraps) and whose `[patch]` sections redirect dependencies;
-- `.cargo/config.toml`, or the legacy `.cargo/config` (which Cargo reads instead when both exist), in the package and in each directory above it up to the workspace root, which can also set profiles, `[patch]` and `rustflags`. It is named explicitly, so the rule that skips hidden directories doesn't apply;
-- the whole `Cargo.lock` that the build uses, the workspace root's (Cargo ignores a member's own), which pins every registry and git dependency by version, checksum or commit. A workspace shares one lockfile, so a dependency change in any member, a test crate's included, changes the hash; trimming it to the contract's own dependency graph would mean parsing and walking the lockfile, for no more than fewer needless rejections at a deploy that drains anyway;
+- `.cargo/config.toml`, or the legacy `.cargo/config` that Cargo reads in its absence, in the package and in each directory above it up to the workspace root, which can also set profiles, `[patch]` and `rustflags`. It is named explicitly, so the rule that skips hidden directories doesn't apply;
+- the whole `Cargo.lock` that the build uses (the package's own, or the workspace root's), which pins every registry and git dependency by version, checksum or commit. A workspace shares one lockfile, so a dependency change in any member, a test crate's included, changes the hash; trimming it to the contract's own dependency graph would mean parsing and walking the lockfile, for no more than fewer needless rejections at a deploy that drains anyway;
 - for each path dependency, and each `[patch]` that points to a path, found through the manifests above, the same files: `.rs` sources under its `src/`, `build.rs` and `Cargo.toml`, recursively. `Cargo.lock` doesn't checksum path dependencies, so their sources are read directly.
 
 It also hashes which of the crate's own features are enabled. Features are passed on the command line, not in files, so the generated code combines the macro's hash with one `cfg!(feature = "..")` per feature declared in `Cargo.toml`, in a `const` expression.
@@ -58,9 +58,7 @@ The hash is compiled into the Wasm, so a reproducible build (cargo-near's, verif
 
 - **Only files the build can read are hashed**: `.rs` sources and the named manifests, not editor backups, `.DS_Store` or other clutter. An untracked `.rs` file in a developer's `src/` still counts; a verified deploy is built from the committed snapshot, which doesn't have it.
 - **Line endings are normalized** to LF before hashing, since git's `autocrlf` checks the same commit out differently per platform. This is the only normalization.
-- **Paths are relative and use `/`**: each file is named, and ordered, by its path relative to the workspace root, so where and on which OS the repository is checked out doesn't matter, even for a path dependency outside the root.
-- **The workspace root is Cargo's**: `package.workspace` when set, else the nearest `[workspace]` above unless it excludes the package. Each path dependency's `workspace = true` dependencies resolve in its own workspace.
-- **Tokens hashed canonically**: a flow's code and its `#[flows(..)]` arguments are hashed as their tokens, not as `TokenStream`'s printed form, whose spacing may change between toolchains.
+- **Paths are relative and use `/`**: each file is named relative to its package, and each path dependency relative to the workspace root, so where and on which OS the repository is checked out doesn't matter.
 
 A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked editor backup (`src/lib.rs~`) and `.DS_Store` in `src/`, and asserts the two `SCHEMA_HASH`es are equal.
 

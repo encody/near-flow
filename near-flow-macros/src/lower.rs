@@ -1112,8 +1112,8 @@ pub fn lower(
                 detached: l.detaches[n].clone(),
                 code: format!(
                     "{} / {}",
-                    crate::flows::canonical(segments[n].body.clone()),
-                    operand.map(|o| crate::flows::canonical(o.to_token_stream())).unwrap_or_default()
+                    segments[n].body,
+                    operand.map(|o| o.to_token_stream().to_string()).unwrap_or_default()
                 ),
             }
         })
