@@ -1,8 +1,11 @@
 //! Guards `FORMAT_VERSION`: changing how near-flow encodes a message fails
 //! here until the version in `near-flow-macros` is bumped and these fixtures
-//! are recorded again.
+//! are recorded again. The drain's storage records count too: new code reads
+//! the records old code wrote when `drain::assert_drained()` checks an
+//! upgrade.
 
 use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapArgs};
+use near_flow::drain::InFlight;
 
 const RECORDED_FOR: u32 = 1;
 
@@ -26,6 +29,11 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ("WrapArgs", borsh::to_vec(&wrap).unwrap()),
         ("FlowOutcome::Done", borsh::to_vec(&FlowOutcome::Done { value: vec![1], exit: 4 }).unwrap()),
         ("FlowOutcome::Failed", borsh::to_vec(&FlowOutcome::Failed { error: vec![2], exit: 5 }).unwrap()),
+        (
+            "drain::InFlight",
+            borsh::to_vec(&InFlight { id: 7, flow: "f".into(), last_step_height: 9 }).unwrap(),
+        ),
+        ("drain index", borsh::to_vec(&vec![7u64]).unwrap()),
     ]
 }
 
@@ -38,6 +46,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("WrapArgs", "03000100000070"),
     ("FlowOutcome::Done", "0001000000010400"),
     ("FlowOutcome::Failed", "0101000000020500"),
+    ("drain::InFlight", "070000000000000001000000660900000000000000"),
+    ("drain index", "010000000700000000000000"),
 ];
 
 fn hex(bytes: &[u8]) -> String {

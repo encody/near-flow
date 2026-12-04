@@ -735,21 +735,59 @@ fn stuck_flows_age_out_and_can_be_abandoned() {
     assert!(run.error().unwrap().contains("was abandoned"), "{:?}", run.error());
 }
 
+/// Why `drain::assert_drained()` refuses, or `None` if it lets the upgrade
+/// through.
+fn upgrade_refused() -> Option<String> {
+    let err = std::panic::catch_unwind(near_flow::drain::assert_drained).err()?;
+    Some(
+        err.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default(),
+    )
+}
+
 #[test]
 fn assert_drained_needs_a_drain_with_nothing_in_flight() {
     use near_flow::drain;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-    let refuses = || catch_unwind(AssertUnwindSafe(drain::assert_drained)).is_err();
     let mut t = tester();
-    assert!(refuses(), "no drain started");
+    let refused = upgrade_refused().unwrap();
+    assert!(refused.contains("no drain is in progress"), "{refused}");
+
     let _run = t.start(|c| c.locked(svc(), "k".into(), 0));
+    let id = drain::in_flight()[0].id;
+    let refused = upgrade_refused().unwrap();
+    assert!(refused.contains("no drain is in progress"), "a drain comes first: {refused}");
     drain::start();
-    assert!(refuses(), "a flow is in flight");
+    let refused = upgrade_refused().unwrap();
+    assert!(
+        refused.contains(&format!("{id} (`locked`, last step at block")),
+        "the flow is listed: {refused}"
+    );
+
     at_block(500);
     assert!(drain::is_complete(500));
-    assert!(refuses(), "a stuck flow must be abandoned first");
-    drain::abandon(drain::in_flight()[0].id, 500).unwrap();
-    drain::assert_drained();
+    let refused = upgrade_refused().unwrap();
+    assert!(refused.contains("still in flight"), "a stuck flow must be abandoned first: {refused}");
+    drain::abandon(id, 500).unwrap();
+    assert_eq!(upgrade_refused(), None);
+}
+
+/// `assert_drained` runs in new code on records old code wrote: one it can't
+/// decode still refuses the upgrade.
+#[test]
+fn assert_drained_refuses_records_it_cannot_read() {
+    use near_flow::drain;
+    let mut t = tester();
+    let _run = t.start(|c| c.locked(svc(), "k".into(), 0));
+    let id = drain::in_flight()[0].id;
+    drain::start();
+    // The record's key, as near-flow writes it; bytes no `InFlight` decodes from.
+    let key = [b"__nf:flow:".as_slice(), &id.to_le_bytes()].concat();
+    near_sdk::env::storage_write(&key, &[0xff]);
+    assert!(drain::in_flight().is_empty(), "the record no longer decodes");
+    let refused = upgrade_refused().unwrap();
+    assert!(refused.contains("records this code can't read"), "{refused}");
 }
 
 #[test]
@@ -762,4 +800,16 @@ fn a_continuation_written_by_other_code_is_refused() {
     let error = run.error().unwrap();
     assert!(error.contains("panicked"), "the resume refuses to run: {error}");
     assert!(t.trace().iter().any(|l| l.contains("it was started by other code")), "{:?}", t.trace());
+}
+
+#[test]
+#[should_panic(expected = "the run is not waiting for calls")]
+fn only_a_pending_run_can_continue_on_other_code() {
+    let mut t = tester();
+    let run = t.start(|c| c.sum_two(svc()));
+    run.resolve(0, Ok(json!(2)));
+    t.settle();
+    run.resolve(0, Ok(json!(40)));
+    t.settle();
+    run.continue_on_other_code();
 }

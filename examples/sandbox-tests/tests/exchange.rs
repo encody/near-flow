@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use near_workspaces::network::Sandbox;
+use near_workspaces::operations::Function;
 use near_workspaces::result::ExecutionFinalResult;
 use near_workspaces::types::{Gas, NearToken};
 use near_workspaces::{Account, Contract, Worker};
@@ -449,11 +450,32 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The upgrade procedure: drain, deploy, stop draining.
+/// The upgrade procedure: drain, then deploy in one transaction with a call
+/// to `migrate`, which checks the drain and stops it.
 #[tokio::test]
 async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
     let env = setup().await?;
     let withdraw = json!({ "token": env.ft.id(), "amount": "1" });
+    let exchange_code = wasm("near-flow-example-exchange");
+    let upgrade = |code: Vec<u8>| {
+        let exchange = env.exchange.as_account();
+        async move {
+            Ok::<_, anyhow::Error>(record(
+                exchange
+                    .batch(exchange.id())
+                    .deploy(&code)
+                    .call(Function::new("migrate").args_json(json!({})).gas(Gas::from_tgas(50)))
+                    .transact()
+                    .await?,
+            ))
+        }
+    };
+
+    // Without a drain, `migrate` refuses, and the deploy in the same
+    // transaction is undone: the account still runs the exchange's code.
+    let res = upgrade(wasm("near-flow-example-probe")).await?;
+    assert!(failure_text(&res).contains("no drain is in progress"), "{}", failure_text(&res));
+    assert!(env.exchange.view_code().await? == exchange_code, "the refused deploy was undone");
 
     let res = env.call("start_drain", json!({})).await?;
     assert!(failure_text(&res).contains("private"), "only the contract may drain: {}", failure_text(&res));
@@ -464,8 +486,9 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
     assert_eq!(env.exchange_balance().await?, "100", "methods that aren't flows still work");
     assert!(env.exchange.view("drain_complete").await?.json::<bool>()?);
 
-    env.exchange.as_account().deploy(&wasm("near-flow-example-exchange")).await?.into_result()?;
-    env.exchange.call("stop_drain").transact().await?.into_result()?;
+    // Drained: the upgrade goes through, and `migrate` let flows start again.
+    let res = upgrade(exchange_code.clone()).await?;
+    assert!(res.is_success(), "{res:#?}");
     let res = env.call("withdraw", withdraw).await?;
     assert!(res.is_success(), "{res:#?}");
     Ok(())

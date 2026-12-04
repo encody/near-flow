@@ -31,14 +31,14 @@ Against those costs, the benefit is narrow. The hash only matters when a deploy 
 
 Each step's `SCHEMA_HASH` is the hash of:
 - near-flow's `FORMAT_VERSION` (ADR 0003);
-- every `#[flows(..)]` argument on the impl block (ADR 0003), `version` included;
+- every `#[flows(..)]` argument on the impl block (ADR 0003), `schema_version` included, as `key = value` pairs sorted by key, with numbers by value: reordering the arguments or writing `01` for `1` changes nothing. An argument given twice is a compile error;
 - the flow's name, signature and body, and the step's number (ADR 0001).
 
 Tokens are hashed canonically: each token's own text, with spacing set only by the tokens. `TokenStream`'s printed form, whose spacing may change between toolchains, is not used. So a compiler upgrade alone rejects nothing, as ADR 0001 requires.
 
-### `#[flows(version = N)]`
+### `#[flows(schema_version = N)]`
 
-`version = N`, a `u32`, is a new optional `#[flows(..)]` argument. Like every argument, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
+`schema_version = N`, a `u32`, is a new optional `#[flows(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like every argument, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
 
 The developer bumps it when a change outside a flow makes continuations written before unsafe to resume. Examples:
 - a carried type's fields, their order or their meaning change;
@@ -50,17 +50,19 @@ The developer bumps it when a change outside a flow makes continuations written 
 | A flow's signature or body | Automatically, that flow's |
 | `#[flows(..)]` arguments | Automatically, the impl block's flows |
 | near-flow's encoding (`FORMAT_VERSION`) | Automatically, every flow |
-| Anything else: types, helpers, dependencies, build settings | Only if the developer bumps `version` |
+| Anything else: types, helpers, dependencies, build settings | Only if the developer bumps `schema_version` |
 
 ### Upgrades
 
-The procedure is ADR 0001's (drain, deploy, stop the drain) with one addition: **the deploy is checked.** `near_flow::drain::assert_drained()` panics unless a drain is in progress and no flow is in flight, stuck ones included (they must be abandoned first). The contract calls it from a migration method, and the upgrade deploys the new code and calls that method in one transaction. A NEAR transaction's actions succeed or fail together, so a deploy while flows are in flight is undone and the old code stays.
+The procedure is ADR 0001's (drain, deploy, stop the drain) with one addition: **the deploy is checked.** `near_flow::drain::assert_drained()` panics unless a drain is in progress and no flow is in flight, stuck ones included (they must be abandoned first). The contract calls it from a migration method in the new code, then `drain::stop()`, and the upgrade deploys the new code and calls that method in one transaction. A NEAR transaction's actions succeed or fail together, so a deploy while flows are in flight is undone and the old code stays; a sandbox test deploys other code with a refusing `migrate` and checks that the account's code didn't change. Stopping the drain in the same call means a successful upgrade can't leave the contract refusing flows.
+
+`assert_drained` runs in the new code on records the old code wrote, so it doesn't rely on decoding them: while the index of flows in flight exists, it refuses, listing the flows it can read. The records' encoding is also in near-flow's golden format test, so a change to it needs a `FORMAT_VERSION` bump.
 
 near-flow doesn't enforce this beyond providing the function: a deploy without the call, such as a plain `near deploy` with the account's key, isn't checked. The function's docs, the `drain` module docs and the README state that it is required for a safe upgrade, and the example contract's `migrate` shows it.
 
-### When to bump `version`
+### When to bump `schema_version`
 
-Only a contract that deploys without `assert_drained`, or whose flows can outlast a drain (v0.3's long waits), needs `version`. Such a contract bumps it whenever a change outside its flows:
+Only a contract that deploys without `assert_drained`, or whose flows can outlast a drain (v0.3's long waits), needs `schema_version`. Such a contract bumps it whenever a change outside its flows:
 
 1. **changes the encoding of anything a flow carries across an `.await`:** a carried type's fields or variants, their order or types, a hand-written Borsh impl, a type alias, or a dependency upgrade that changes a carried type;
 2. **changes what a carried value means without changing its type:** units, the meaning of an index or of an enum variant;
@@ -75,7 +77,7 @@ A change inside a flow, to the `#[flows(..)]` arguments or to near-flow's encodi
 
 ## Consequences
 
-- An upgrade that follows the documented procedure can't deploy while flows are in flight, so `version` matters only to contracts that deploy another way.
+- An upgrade that follows the documented procedure can't deploy while flows are in flight, so `schema_version` matters only to contracts that deploy another way.
 - A change outside every flow, if deployed without a drain, no longer fails the flows in flight. An emergency hotfix keeps in-flight flows running.
 - A forgotten bump on an incompatible change outside a flow can resume old continuations on new code. Most such changes still fail to decode and fail the step, releasing its locks. A same-size change of meaning runs on wrong values. This is the same risk as a forgotten `spec_version` bump in Substrate, and it exists only when the drain was skipped too.
 - There is no build wrapper, no file walk and no rebuild tracking beyond `flow-gas.lock`. Builds and reproducible builds are unaffected by near-flow.
@@ -86,13 +88,13 @@ A change inside a flow, to the `#[flows(..)]` arguments or to near-flow's encodi
 - **Hash the crate's source (ADR 0004).** It re-implements Cargo's rules for which files and settings reach the build, and keeps finding cases it gets wrong (Context). It also rejects every flow on any change.
 - **Hash the first build's Wasm, with a build wrapper.** This is complete and simple to compute, but every build has to go through near-flow's tooling, including cargo-near's reproducible-build container. A build without the wrapper silently gets no hash. The hash also changes with every commit (NEP-330 metadata) and every toolchain upgrade.
 - **`build.rs` and `cargo metadata`.** Cargo answers the workspace questions, but there's still a file walk, and every contract needs a build script.
-- **A layout hash through `MaxBorshSize`.** Carried locals already implement `MaxBorshSize` (ADR 0003), so it could carry a hash of each type's structure, composed as `MAX_SIZE` is. It would catch a carried type gaining a field without a bump. It is deferred: it is invisible to the developer and misses hand-written impls and helpers. It can be added later without changing `version`.
-- **Per-flow versions, `#[flow(version = N)]`.** Finer than the impl block, so fewer flows rejected. It is deferred to the `#[flow(..)]` options planned with v0.3.
+- **A layout hash through `MaxBorshSize`.** Carried locals already implement `MaxBorshSize` (ADR 0003), so it could carry a hash of each type's structure, composed as `MAX_SIZE` is. It would catch a carried type gaining a field without a bump. It is deferred: it is invisible to the developer and misses hand-written impls and helpers. It can be added later without changing `schema_version`.
+- **Per-flow versions, `#[flow(schema_version = N)]`.** Finer than the impl block, so fewer flows rejected. It is deferred to the `#[flow(..)]` options planned with v0.3.
 - **No developer version at all.** It leaves no way to declare an incompatible change outside a flow, short of editing the flow.
 
 ## Rollout
 
 1. Remove the source walk, the feature hash and source tracking from `#[flows]`.
-2. Add `version = N` to `#[flows(..)]`, with tests that adding or changing it changes every step's hash.
-3. Add `drain::assert_drained()`, with a test, and a `migrate` method calling it in the example contract.
-4. Mark ADR 0004 superseded, and document the checked deploy and when to bump `version` in the README's Upgrades section.
+2. Add `schema_version = N` to `#[flows(..)]`, with tests that adding or changing it changes every step's hash.
+3. Add `drain::assert_drained()`, with tests (including one with records it can't decode, and a sandbox test that a refused upgrade is undone), and a `migrate` method in the example contract that calls it and then `drain::stop()`.
+4. Mark ADR 0004 superseded, and document the checked deploy and when to bump `schema_version` in the README's Upgrades section.
