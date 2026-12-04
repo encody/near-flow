@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::mock::MockAction;
-use near_sdk::{AccountId, Gas, Promise, PromiseOrValue};
+use near_sdk::{AccountId, Promise, PromiseOrValue};
 
 use crate::__private::{Continuation, FlowHandle, FlowMeta, Outcome, RawResult, StepResult};
 use crate::call::Pending;
@@ -161,11 +161,10 @@ fn capture(p: Promise) -> CallInfo {
 /// As `schedule_step` builds them on chain: with the gas reserved for them,
 /// panicking for a setting above it that `#[flows]` didn't see.
 fn capture_all(meta: &FlowMeta, next_step: u16, calls: Vec<Pending>) -> Vec<CallInfo> {
-    let reserved = meta.gas.get(next_step as usize).map(|g| g.calls).unwrap_or_default();
     calls
         .into_iter()
         .enumerate()
-        .map(|(i, p)| capture(p.build_planned(Gas::from_gas(reserved.get(i).copied().unwrap_or(0)))))
+        .map(|(i, p)| capture(p.build_in(Some(meta.planned_call(next_step, i)))))
         .collect()
 }
 
@@ -185,12 +184,8 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
             (RunState::Pending { calls, next, results }, None, 0)
         }
         Outcome::Forward(p, exit) => {
-            let forward = handle.meta.gas.first().map_or(0, |g| g.forward);
-            (
-                RunState::Finished(RunOutcome::Forwarded(capture(p.build_planned(Gas::from_gas(forward))))),
-                None,
-                exit,
-            )
+            let forward = handle.meta.planned_forward(0);
+            (RunState::Finished(RunOutcome::Forwarded(capture(p.build_in(Some(forward))))), None, exit)
         }
     };
     let mut line = format!("started at {}, {}", handle.meta.entry, describe_end(handle.meta, &state, exit));
@@ -451,13 +446,10 @@ fn state_from_result(meta: &FlowMeta, step: u16, result: StepResult) -> (RunStat
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, 0)
         }
-        StepResult::Forward(p, exit) => {
-            let forward = meta.gas.get(step as usize).map_or(0, |g| g.forward);
-            (
-                RunState::Finished(RunOutcome::Forwarded(capture(p.build_planned(Gas::from_gas(forward))))),
-                exit,
-            )
-        }
+        StepResult::Forward(p, exit) => (
+            RunState::Finished(RunOutcome::Forwarded(capture(p.build_in(Some(meta.planned_forward(step)))))),
+            exit,
+        ),
         StepResult::Done(v, exit) => (RunState::Finished(RunOutcome::Done(v)), exit),
         StepResult::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), exit),
     }

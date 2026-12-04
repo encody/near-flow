@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
-use near_flow_profile::{Lockfile, Margin, Observation, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV};
+use near_flow_profile::{
+    Lockfile, Margin, Observation, DEFAULT_MARGIN_FLOOR, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV,
+};
+
+const TGAS: f64 = 1e12;
 use serde::Deserialize;
 
 #[derive(Parser)]
@@ -40,7 +44,7 @@ struct Args {
     #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_MARGIN_PERCENT)]
     margin: u64,
     /// The least margin added to any bound, in Tgas.
-    #[arg(long, value_name = "TGAS", default_value_t = 1.0)]
+    #[arg(long, value_name = "TGAS", default_value_t = DEFAULT_MARGIN_FLOOR as f64 / TGAS)]
     margin_floor: f64,
     /// Arguments for `cargo test`, after `--`.
     #[arg(last = true, value_name = "CARGO_TEST_ARGS")]
@@ -136,7 +140,7 @@ fn run(args: Args) -> Result<(), String> {
         }
         let created = existing.is_none();
         let mut lock = existing.unwrap_or_else(Lockfile::new);
-        let floor = (args.margin_floor * 1e12).round() as u64;
+        let floor = (args.margin_floor * TGAS).round() as u64;
         lock.apply(&observations, Margin { percent: args.margin, floor });
         std::fs::write(&path, lock.render()).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("wrote {}", path.display());

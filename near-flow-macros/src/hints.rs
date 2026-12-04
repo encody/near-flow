@@ -22,17 +22,33 @@ impl CallGas {
     }
 }
 
+/// A call's gas setting methods.
+enum Setting {
+    Hint,
+    Exact,
+    Fixed,
+}
+
+fn setting(m: &syn::ExprMethodCall) -> Option<Setting> {
+    match m.method.to_string().as_str() {
+        "gas_hint" => Some(Setting::Hint),
+        "gas_override" => Some(Setting::Exact),
+        "gas" => Some(Setting::Fixed),
+        _ => None,
+    }
+}
+
 pub fn call_gas(call: &Expr) -> CallGas {
     let mut out = CallGas::default();
     let mut e = call;
     loop {
         match e {
             Expr::MethodCall(m) => {
-                let slot = match m.method.to_string().as_str() {
-                    "gas_hint" => Some(&mut out.hint),
-                    "gas_override" => Some(&mut out.exact),
-                    "gas" => Some(&mut out.fixed),
-                    _ => None,
+                let slot = match setting(m) {
+                    Some(Setting::Hint) => Some(&mut out.hint),
+                    Some(Setting::Exact) => Some(&mut out.exact),
+                    Some(Setting::Fixed) => Some(&mut out.fixed),
+                    None => None,
                 };
                 if let (Some(slot), Some(arg)) = (slot, m.args.first()) {
                     // The outermost setting wins, as at run time.
@@ -53,8 +69,7 @@ pub fn join_item_gas(operand: &Expr) -> CallGas {
     struct Finder(Option<CallGas>);
     impl<'ast> Visit<'ast> for Finder {
         fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-            let setting = matches!(m.method.to_string().as_str(), "gas_hint" | "gas_override" | "gas");
-            if self.0.is_none() && setting {
+            if self.0.is_none() && setting(m).is_some() {
                 self.0 = Some(call_gas(&Expr::MethodCall(m.clone())));
                 return;
             }

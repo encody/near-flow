@@ -42,7 +42,9 @@ pub const NOTE_GAS: Gas = Gas::from_tgas(3);
 
 /// Protocol fees (protocol version 88's runtime config, rounded up) that a
 /// receipt is still charged after near-flow measures it, for reports of
-/// receipts close to their reservation.
+/// receipts close to their reservation. Finer than [`RECEIPT_GAS`], the flat
+/// fee budgets reserve per receipt: a report subtracts what is actually
+/// still to be charged, with argument and dependency costs included.
 pub(crate) mod fees {
     /// Creating a receipt and its function call: send and execution, with the
     /// host calls that build it.

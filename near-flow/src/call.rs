@@ -398,42 +398,44 @@ impl Pending {
         }
     }
 
+    /// The static gas asked for given `min`: at least `min` or the call's
+    /// gas hint if larger, or exactly its gas override.
+    fn asked(&self, min: Gas) -> Gas {
+        self.exact.unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))))
+    }
+
     /// The static gas it is built with given `min`: [`Pending::build_with_min_gas`]'s,
     /// or 0 for a promise near-sdk's builder built.
     pub(crate) fn static_gas(&self, min: Gas) -> Gas {
         match &self.source {
-            Source::Lazy { config, .. } => self
-                .exact
-                .unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))))
-                .max(config.static_gas),
+            Source::Lazy { config, .. } => self.asked(min).max(config.static_gas),
             Source::Built(_) => Gas::from_gas(0),
         }
     }
 
-    /// Built with at least `min` static gas, or the call's gas hint if larger,
-    /// or exactly its gas override (unless near-sdk's builder already built
-    /// it).
+    /// Built with [`Pending::static_gas`] (unless near-sdk's builder already
+    /// built it).
     pub(crate) fn build_with_min_gas(self, min: Gas) -> Promise {
-        let gas = self.exact.unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))));
+        let gas = self.asked(min);
         self.source.build_with_gas(gas)
     }
 
-    /// Built in a flow step with the gas its flow reserved for it, `planned`.
-    /// A gas setting above that is one `#[flows]` didn't see; attaching it
+    /// Built in a flow step with the gas its flow reserved for it,
+    /// `planned`, or outside one (`None`) with no floor. In a step, a gas
+    /// setting above `planned` is one `#[flows]` didn't see; attaching it
     /// would take gas the rest of the flow is counting on.
-    pub(crate) fn build_planned(self, planned: Gas) -> Promise {
-        if let Source::Lazy { config, .. } = &self.source {
-            let asked = [self.exact, self.hint, Some(config.static_gas)].into_iter().flatten().max();
-            if let Some(asked) = asked.filter(|&g| g > planned) {
-                near_sdk::env::panic_str(&format!(
-                    "near-flow: call to {} asks for {} gas but its flow reserved {}: write `.gas(..)`, \
-                     `.gas_hint(..)` or `.gas_override(..)` in the awaited, forwarded or detached expression \
-                     itself, so that `#[flows]` counts it",
-                    self.label(),
-                    asked.as_gas(),
-                    planned.as_gas()
-                ));
-            }
+    pub(crate) fn build_in(self, planned: Option<Gas>) -> Promise {
+        let Some(planned) = planned else { return self.build_with_min_gas(Gas::from_gas(0)) };
+        let asked = self.static_gas(planned);
+        if asked > planned {
+            near_sdk::env::panic_str(&format!(
+                "near-flow: call to {} asks for {} gas but its flow reserved {}: write `.gas(..)`, \
+                 `.gas_hint(..)` or `.gas_override(..)` in the awaited, forwarded or detached expression \
+                 itself, so that `#[flows]` counts it",
+                self.label(),
+                asked.as_gas(),
+                planned.as_gas()
+            ));
         }
         self.build_with_min_gas(planned)
     }

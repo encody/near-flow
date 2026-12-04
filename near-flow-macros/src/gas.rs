@@ -240,8 +240,8 @@ pub struct Plan {
     receipts: BTreeMap<(Mode, u16), G>,
     loops: BTreeMap<usize, G>,
     numbers: Numbers,
-    /// With a lockfile: what it has no bounds for and no gas setting stands
-    /// in for.
+    /// Unless gas is manual: what the lockfile (or its absence) has no bounds
+    /// for and no gas setting stands in for.
     pub gaps: Vec<String>,
     /// Steps whose lockfile bounds are for different code.
     pub stale: Vec<u16>,
@@ -365,9 +365,27 @@ pub struct OverrideCheck {
     pub measured: u64,
 }
 
+/// Receipt `n`, in messages.
+fn who(n: usize) -> String {
+    if n == 0 {
+        "the entry".to_owned()
+    } else {
+        format!("step {n}")
+    }
+}
+
+/// Receipt `n`'s own code, in messages.
+fn receipt_label(n: usize) -> String {
+    if n == 0 {
+        "the entry receipt".to_owned()
+    } else {
+        format!("step {n}'s resume receipt")
+    }
+}
+
 impl<'a> Planner<'a> {
     /// Records overrides of an item the lockfile measured, for the build to
-    /// compare.
+    /// compare. Plans in several modes visit an item more than once.
     fn check_override(&mut self, what: impl FnOnce() -> String, overrides: &[Expr], measured: Option<u64>) {
         let (Some(measured), false) = (measured, overrides.is_empty()) else { return };
         let what = what();
@@ -438,8 +456,11 @@ impl<'a> Planner<'a> {
                 // the settings written on the call the join is built from.
                 let worst = there.and_then(|s| s.calls.iter().copied().max());
                 let settings = self.edges[a].join_call.clone();
-                let exact: Vec<Expr> = settings.exact.iter().cloned().collect();
-                self.check_override(|| format!("the calls step {a} joins"), &exact, worst);
+                self.check_override(
+                    || format!("the calls {} joins", who(a)),
+                    settings.exact.as_slice(),
+                    worst,
+                );
                 let item = G::call(worst, &settings);
                 let prebuilt = there.is_some_and(|s| !s.prebuilt.is_empty());
                 path.push(G::Times(count.clone(), Box::new(G::Lit(RECEIPT_GAS))));
@@ -463,8 +484,8 @@ impl<'a> Planner<'a> {
                     .collect();
                 for (i, call) in settings.iter().enumerate() {
                     let measured = there.and_then(|s| s.calls.get(i).copied());
-                    let exact: Vec<Expr> = call.exact.iter().cloned().collect();
-                    self.check_override(|| format!("call {i} that step {a} resumes from"), &exact, measured);
+                    let what = || format!("call {i} that {} resumes from", who(a));
+                    self.check_override(what, call.exact.as_slice(), measured);
                 }
                 let prebuilt = |i: usize| there.is_some_and(|s| s.prebuilt.contains(&i));
                 let own: Vec<G> = (0..count).filter(|&i| !prebuilt(i)).map(|i| items[i].clone()).collect();
@@ -504,14 +525,20 @@ impl<'a> Planner<'a> {
 
         if let Some(s) = n {
             for (i, call) in detached.iter().enumerate() {
-                let exact: Vec<Expr> = call.exact.iter().cloned().collect();
                 let measured = measured_detached.get(i).copied();
-                self.check_override(|| format!("step {s}'s detached call {i}"), &exact, measured);
+                self.check_override(
+                    || format!("{}'s detached call {i}", who(s)),
+                    call.exact.as_slice(),
+                    measured,
+                );
             }
             for call in &forwards {
-                let exact: Vec<Expr> = call.exact.iter().cloned().collect();
                 let measured = here.and_then(|h| h.forward);
-                self.check_override(|| format!("step {s}'s forwarded call"), &exact, measured);
+                self.check_override(
+                    || format!("{}'s forwarded call", who(s)),
+                    call.exact.as_slice(),
+                    measured,
+                );
             }
         }
         let mut options = Vec::new();
@@ -561,7 +588,7 @@ impl<'a> Planner<'a> {
                 region.segments.iter().flat_map(|&g| self.edges[g].overrides.clone()).collect();
             let default = if s == 0 { ENTRY_GAS } else { RESUME_GAS };
             let measured = self.profiled(s).and_then(|p| p.receipt);
-            self.check_override(|| format!("step {s}'s receipt"), &overrides, measured);
+            self.check_override(|| receipt_label(s), &overrides, measured);
             let burn = if overrides.is_empty() {
                 G::floor(self.profiled(s).and_then(|p| p.receipt), hints.clone(), default)
             } else {
@@ -586,7 +613,7 @@ impl<'a> Planner<'a> {
     /// What receipt `n`'s lockfile entry lacks, where no gas setting stands
     /// in for a measurement.
     fn gaps(&self, n: usize) -> Vec<String> {
-        let who = if n == 0 { "the entry".to_owned() } else { format!("step {n}") };
+        let who = who(n);
         let Some(step) = self.profiled(n) else { return vec![format!("{who} (never profiled)")] };
         let measured = |v: Option<u64>| v.is_some_and(|g| g > 0);
         let region = self.region(n, n, Mode::Flow, false);
@@ -599,7 +626,7 @@ impl<'a> Planner<'a> {
         // finalizer after it, and the calls before it, need bounds.
         let panics = self.edges[n].panics;
         if !measured(step.receipt) && !set_here && !panics {
-            out.push(if n == 0 { "the entry receipt".to_owned() } else { format!("{who}'s resume receipt") });
+            out.push(receipt_label(n));
         }
         if n > 0 && !measured(step.finalize) {
             out.push(format!("{who}'s finalizer (which takes no gas setting: profile it)"));
@@ -681,10 +708,11 @@ pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option
         if planner.locked(n).is_some() && planner.profiled(n).is_none() {
             stale.push(n as u16);
         } else if lock.is_some() {
-            gaps.extend(planner.gaps(n).into_iter().rev());
+            gaps.push(planner.gaps(n));
         }
     }
     gaps.reverse();
+    let gaps = gaps.concat();
     stale.reverse();
     let unset_calls = edges
         .iter()

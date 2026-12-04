@@ -132,14 +132,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         ));
     }
 
-    let self_ty = item.self_ty.clone();
+    let self_ty = &*item.self_ty;
     let mut helpers = TokenStream::new();
     let mut new_items = Vec::new();
     let mut errors = Vec::new();
     for it in std::mem::take(&mut item.items) {
         match it {
             ImplItem::Fn(f) if f.sig.asyncness.is_some() => {
-                match expand_flow(f, &args, lockfile.as_ref().map(|l| &l.0), &schema_base, &self_ty) {
+                match expand_flow(f, &args, lockfile.as_ref().map(|l| &l.0), &schema_base, self_ty) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -154,7 +154,6 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     item.items = new_items;
 
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
-    let self_ty = &item.self_ty;
     let track = match lockfile {
         // Rebuilds the contract when the lockfile changes.
         Some((_, path)) => quote!(
@@ -348,8 +347,7 @@ fn expand_flow(
     schema_base: &str,
     self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
-    let (cap, manual_gas, warn_budget_above) = (&args.cap, args.manual_gas, args.warn_budget_above);
-    let report_gas_above = args.report_gas_above;
+    let (cap, manual_gas) = (&args.cap, args.manual_gas);
     let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
         if a.path().is_ident("flow") {
@@ -477,11 +475,14 @@ fn expand_flow(
     let budget_note = format!(
         "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_budget_above` allows, which leaves \
          a calling contract little room",
-        crate::gas::tgas(warn_budget_above)
+        crate::gas::tgas(args.warn_budget_above)
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
-        quote!(<#self_ty>::#budget_const > #warn_budget_above),
+        {
+            let above = args.warn_budget_above;
+            quote!(<#self_ty>::#budget_const > #above)
+        },
         &budget_note,
         f.sig.ident.span(),
     ));
@@ -499,19 +500,15 @@ fn expand_flow(
         if !manual_gas && !(gas.gaps.is_empty() && gas.stale.is_empty()) {
             note.push_str(" Run `cargo near-flow profile`.");
         }
-        let warn_const = format_ident!("__FLOW_{}_GAS_WARNING", upper);
-        let warn_fn = format_ident!("__flow_{}_gas_warning", name);
-        quote! {
-            #[deprecated(note = #note)]
-            #[allow(dead_code)]
-            const #warn_const: () = ();
-            #[allow(dead_code)]
-            fn #warn_fn() {
-                Self::#warn_const
-            }
-        }
+        compile_warning(
+            &format_ident!("__flow_{}_gas_warning", name),
+            quote!(true),
+            &note,
+            f.sig.ident.span(),
+        )
     };
 
+    let report_gas_above = args.report_gas_above;
     let entry_location = crate::analysis::location(f.sig.ident.span());
     let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
     let exits = rw.exits.borrow().clone();
@@ -699,9 +696,9 @@ fn expand_flow(
         ) {
             let results = ::near_flow::__private::read_results(&cont.caps);
             ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
-            let (step, flow, reserve) = (cont.step, cont.flow, cont.reserve);
+            let reporting = ::near_flow::__private::Reporting::of(&cont);
             let result = self.#resume_core(cont, results);
-            ::near_flow::__private::finish_resume(&Self::#meta_const, result, step, flow, reserve)
+            ::near_flow::__private::finish_resume(&Self::#meta_const, result, reporting)
         }
     };
     let finalize_doc = format!(
@@ -772,22 +769,6 @@ mod tests {
         assert!(!step_panics("{ panic!() }"), "only the step's own statements count");
     }
 
-    /// The build error says how to fix what it found.
-    #[test]
-    fn a_missing_lockfile_suggests_profiling_or_manual_gas() {
-        let item = quote! {
-            #[near]
-            impl C {
-                pub async fn f(&mut self, t: AccountId) -> u64 {
-                    let _ = X::at(&t).go().await;
-                    1
-                }
-            }
-        };
-        let out = super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string();
-        assert!(out.contains("There is no flow-gas.lock") && out.contains(r#"gas = \"manual\""#), "{out}");
-    }
-
     #[test]
     fn gas_arguments_parse_and_are_checked() {
         let args = super::parse_args(quote!(warn_budget_above = 200, report_gas_above = 75)).unwrap();
@@ -799,7 +780,8 @@ mod tests {
     }
 
     /// Without a lockfile (this crate has none), every site is a gap: native
-    /// builds warn, a wasm build that isn't profiling fails.
+    /// builds warn, a wasm build that isn't profiling fails, and the error
+    /// says how to fix it.
     #[test]
     fn a_missing_lockfile_makes_every_site_a_gap() {
         let item = quote! {
@@ -815,6 +797,7 @@ mod tests {
         assert!(out.contains("the entry (never profiled)"), "{out}");
         assert!(out.contains("cfg (target_arch = \"wasm32\")") && out.contains("PROFILE"), "{out}");
         assert!(out.contains("warn_budget_above"), "the budget warning is emitted: {out}");
+        assert!(out.contains("There is no flow-gas.lock") && out.contains(r#"gas = \"manual\""#), "{out}");
     }
 
     #[test]

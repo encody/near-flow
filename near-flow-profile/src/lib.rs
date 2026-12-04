@@ -31,12 +31,6 @@ pub struct Margin {
     pub floor: u64,
 }
 
-impl Default for Margin {
-    fn default() -> Self {
-        Margin { percent: DEFAULT_MARGIN_PERCENT, floor: DEFAULT_MARGIN_FLOOR }
-    }
-}
-
 impl Margin {
     pub fn bound(&self, gas: u64) -> u64 {
         let scaled = (u128::from(gas) * u128::from(self.percent)).div_ceil(100);
