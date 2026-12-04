@@ -4,227 +4,111 @@
 version = 2
 
 [flows.balances_at_once.steps.0]
-<<<<<<< HEAD
-<<<<<<< HEAD
-layout = "3678288635299553"
-receipt = 6115931739928
+layout = "ad5d2681847658dd"
+receipt = 6137260483180
 
 [flows.balances_at_once.steps.1]
 layout = "583244ce40d0455c"
-receipt = 3209926795361
-finalize = 2327075739361
+receipt = 3221236864449
+finalize = 2333008854525
 calls = [2399124260191, 2399124260191, 2399124260191, 2399124260191, 2399124260191]
 
 [flows.balances_except.steps.0]
-layout = "0bbebaeb758df0cf"
-receipt = 4355517696990
+layout = "6c302c78139b9371"
+receipt = 4366804218640
 
 [flows.balances_except.steps.2]
-layout = "a511122f35f4eb84"
-receipt = 4145098319731
-finalize = 2326448895798
+layout = "f606608b1f4c5c2d"
+receipt = 4159605351829
+finalize = 2332396820570
 calls = [2386918513712]
 
 [flows.balances_in_turn.steps.0]
-layout = "a495ff02a5d9955b"
-receipt = 4380366328875
+layout = "08a2aec04cbafe4c"
+receipt = 4391866814188
 
 [flows.balances_in_turn.steps.2]
-layout = "b76ed977539f439c"
-receipt = 4168425580452
-finalize = 2327075739361
+layout = "fa9a8823861eff84"
+receipt = 4182730214574
+finalize = 2333008854525
 calls = [2399124260191]
 
 [flows.read_then_forward.steps.0]
-layout = "8137089fe8203e87"
-receipt = 4320464848060
+layout = "c6ed06e67fa26326"
+receipt = 4331492201570
 
 [flows.read_then_forward.steps.1]
 layout = "7c5e17adc1a42095"
-receipt = 3827529040683
-finalize = 2668957924001
+receipt = 3841355097619
+finalize = 2674564405033
 calls = [2399124260191]
 forward = 2399124260191
 
 [flows.reported_failure.steps.0]
-layout = "e862d1c4d3b1c8b6"
-receipt = 4308598174853
+layout = "059b899e1539040c"
+receipt = 4319579454027
 
 [flows.reported_failure.steps.1]
 layout = "d5c27ade5996543a"
-receipt = 3384703953101
-finalize = 2730380853304
+receipt = 3399487200343
+finalize = 2733707430357
 calls = [2379350104814]
 
 [flows.reported_forward.steps.0]
-layout = "d2affdb0ae8bf56d"
-receipt = 4314937066823
+layout = "906bced65bd6eb32"
+receipt = 4325526714141
 
 [flows.reported_forward.steps.1]
 layout = "74dfad93e07e51e7"
-receipt = 4177760053436
-finalize = 2392670783746
+receipt = 4194052188079
+finalize = 2396227732479
 calls = [2379350104814]
-forward = 2498485994839
+forward = 2506026944062
 
 [flows.reported_reads.steps.0]
-layout = "57c0f150bc3efc8d"
-receipt = 4279071423928
+layout = "d2f081d19784c1c6"
+receipt = 4290282252026
 
 [flows.reported_reads.steps.1]
-layout = "bfa26da06f43ea78"
-receipt = 4125219334627
-finalize = 2388912475079
+layout = "b382f6b484cdb483"
+receipt = 4134528194317
+finalize = 2392776311800
 calls = [2379350104814]
 
 [flows.reported_reads.steps.2]
 layout = "59a0c19fb627fb64"
-receipt = 3407934558291
-finalize = 2337249640145
+receipt = 3422628125129
+finalize = 2342875820218
 calls = [2379350104814]
 
 [flows.reserve_and_check.steps.0]
-layout = "cb3b63682ce1e6ea"
-receipt = 4626106423671
+layout = "cc5132ad09efbb6d"
+receipt = 4637165041909
 
 [flows.reserve_and_check.steps.1]
-layout = "978abb1964e16a46"
-receipt = 3297597741634
-finalize = 3223527293032
+layout = "466f358c4b49beed"
+receipt = 3309898456049
+finalize = 3229269528804
 calls = [2387078536687]
 
 [flows.three_reads.steps.0]
-layout = "00ffc19f50d6cc54"
-receipt = 4309618370735
+layout = "2d1b994cf4fbe64d"
+receipt = 4320598004397
 
 [flows.three_reads.steps.1]
-layout = "fcd1c93e59bdb32d"
-receipt = 4115806940947
-finalize = 2323657831718
+layout = "c78849a92a044109"
+receipt = 4129672223365
+finalize = 2329590946882
 calls = [2399124260191]
 
 [flows.three_reads.steps.2]
-layout = "c8879281de89869d"
-receipt = 4113708299981
-finalize = 2273281712120
+layout = "88995b2a3b4dc00c"
+receipt = 4127411499467
+finalize = 2280968120320
 calls = [2399124260191]
 
 [flows.three_reads.steps.3]
 layout = "94d7f491abd976b2"
-receipt = 3031795253943
-finalize = 2273281712120
+receipt = 3044056476070
+finalize = 2280968120320
 calls = [2399124260191]
-=======
-layout = "ca9a0838a969fe42"
-receipt = 6116517245182
-=======
-layout = "df1501e89e9bae47"
-receipt = 6148984582226
->>>>>>> e1a9870 (Bounded locals: address review of #21)
-
-[flows.balances_at_once.steps.1]
-layout = "b63b53e511ebc988"
-receipt = 3231349684577
-finalize = 2329064029649
-calls = [2397678452909, 2397678452909, 2397678452909, 2397678452909, 2397678452909]
-
-[flows.balances_except.steps.0]
-layout = "ae4208d871cbef37"
-receipt = 4363455891864
-
-[flows.balances_except.steps.2]
-layout = "5563c23c5f14b353"
-receipt = 4156228228593
-finalize = 2328451995694
-calls = [2385531944862]
-
-[flows.balances_in_turn.steps.0]
-layout = "f8d32886ca7e51b0"
-receipt = 4401847522262
-
-[flows.balances_in_turn.steps.2]
-layout = "7cdc21078265a786"
-receipt = 4188441003854
-finalize = 2329064029649
-calls = [2397678452909]
-
-[flows.read_then_forward.steps.0]
-layout = "df07e054e97e7f78"
-receipt = 4345464762136
-
-[flows.read_then_forward.steps.1]
-layout = "a0c0f702a40e4d01"
-receipt = 3851461335699
-finalize = 2670648376617
-calls = [2397678452909]
-forward = 2397678452909
-
-[flows.reported_failure.steps.0]
-layout = "96a439490f3a0676"
-receipt = 4315767915623
-
-[flows.reported_failure.steps.1]
-layout = "bc009c81188ff268"
-receipt = 3395881350939
-finalize = 2729823489425
-calls = [2377952840136]
-
-[flows.reported_forward.steps.0]
-layout = "938569ce3bc40718"
-receipt = 4322292750449
-
-[flows.reported_forward.steps.1]
-layout = "0f6017cc99bfc37f"
-receipt = 4190619117435
-finalize = 2392314995087
-calls = [2377952840136]
-forward = 2502017944218
-
-[flows.reported_reads.steps.0]
-layout = "b1e16c21fd567bdc"
-receipt = 4286553811978
-
-[flows.reported_reads.steps.1]
-layout = "c365f85fa0dcad41"
-receipt = 4131026834925
-finalize = 2388863574408
-calls = [2377952840136]
-
-[flows.reported_reads.steps.2]
-layout = "0f82f0a949e90444"
-receipt = 3419116069909
-finalize = 2338941691170
-calls = [2377952840136]
-
-[flows.reserve_and_check.steps.0]
-layout = "21bf4becb3203bcb"
-receipt = 4633726211973
-
-[flows.reserve_and_check.steps.1]
-layout = "956290c6095d8f5f"
-receipt = 3306309884521
-finalize = 3225469508984
-calls = [2385691967837]
-
-[flows.three_reads.steps.0]
-layout = "7633632f8e6618b1"
-receipt = 4317133669025
-
-[flows.three_reads.steps.1]
-layout = "2b3675e3b6024d3b"
-receipt = 4135297446021
-finalize = 2325646122006
-calls = [2397678452909]
-
-[flows.three_reads.steps.2]
-layout = "7c6dc615c261fe3c"
-receipt = 4133036722123
-finalize = 2277001903788
-calls = [2397678452909]
-
-[flows.three_reads.steps.3]
-layout = "5642486ef69e999c"
-receipt = 3054083729574
-finalize = 2277001903788
-calls = [2397678452909]
->>>>>>> 043a4c8 (Carried locals have a bounded size)
