@@ -730,9 +730,8 @@ fn gas_settings_reserve_gas_for_calls() {
     let mut t = tester();
     let run = t.start(|c| c.hinted(svc()));
     let static_gas: Vec<u64> = run.pending_calls().iter().map(|c| c.static_gas).collect();
-    // The first also pays for returning its `u64` result (20 bytes).
-    let result = 20 * near_flow::config::prices::RESULT_SEND_BYTE;
-    assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas() + result, Gas::from_tgas(4).as_gas()]);
+    // Not yet profiled: each goes out with its setting as written (ADR 0007).
+    assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas(), Gas::from_tgas(4).as_gas()]);
     assert_eq!(t.take_detached()[0].static_gas, Gas::from_tgas(7).as_gas());
 }
 

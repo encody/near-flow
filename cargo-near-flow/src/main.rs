@@ -185,7 +185,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         by_package.entry(&o.package).or_default().push(o.clone());
     }
 
-    let mut violations = wasm_violations(&meta, &args.wasm)?;
+    let mut violations = wasm_violations(meta, &args.wasm)?;
     let mut changed = false;
     let mut created_any = Vec::new();
     for (package, observations) in by_package {

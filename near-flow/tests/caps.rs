@@ -119,14 +119,14 @@ fn a_result_cap_the_budget_didnt_see_panics() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 30.3 Tgas of prepaid gas (30363391542000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 40.3 Tgas of prepaid gas (40363391542000 gas), got 20.0 Tgas")]
 fn bounded_interfaces_are_charged_at_their_bounds() {
-    // `manual_gas`'s 30.1 Tgas of settings and receipt fees, then 0.2 Tgas
-    // by size: the call's arguments at this contract's 32-byte cap (their
-    // type's bound, `{"key":..}`, is 106), its result at its type's (a
-    // `u64`, 20), the continuation's trace fields, and reading the (empty)
-    // state. `manual_gas`'s flow, with a `String` key under the default
-    // 64 KiB cap, is charged 55.2 Tgas.
+    // An unprofiled flow's 40.1 Tgas of defaults and receipt fees, then 0.2
+    // Tgas by size: the call's arguments at this contract's 32-byte cap
+    // (their type's bound, `{"key":..}`, is 106), its result at its type's
+    // (a `u64`, 20), the continuation's trace fields, and reading the
+    // (empty) state. `unprofiled_gas`'s flow, with a `String` key under the
+    // default 64 KiB cap, is charged 65.2 Tgas.
     let mut t = tester();
     testing_env!(VMContextBuilder::new()
         .current_account_id("caps.near".parse().unwrap())
