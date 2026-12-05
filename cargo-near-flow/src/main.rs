@@ -95,9 +95,19 @@ const MAX_PASSES: usize = 3;
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
     for pass in 1..=MAX_PASSES {
-        let (tests_ok, changed) = profile_pass(&args, &meta)?;
+        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta)?;
         if tests_ok || args.check {
             return Ok(());
+        }
+        if !created.is_empty() {
+            // Its builds don't track a lockfile that didn't exist: another
+            // pass would run the same code.
+            let clean: Vec<String> = created.iter().map(|p| format!("`cargo clean -p {p}`")).collect();
+            return Err(format!(
+                "`cargo test` failed, and profiling created {FILE_NAME} for {}: run {}, then profile again",
+                created.join(", "),
+                clean.join(" and ")
+            ));
         }
         if !changed {
             return Err(format!("`cargo test` failed, and profiling changed no {FILE_NAME}"));
@@ -111,10 +121,20 @@ fn run(args: Args) -> Result<(), String> {
     Err(format!("`cargo test` still fails after {MAX_PASSES} profiling passes"))
 }
 
+/// What one profiling pass did.
+struct Pass {
+    tests_ok: bool,
+    /// Whether any lockfile changed.
+    changed: bool,
+    /// Packages whose lockfile it created.
+    created: Vec<String>,
+}
+
 /// Runs the tests once and applies what they observed, even when they fail:
-/// a failed receipt's logs still say what its settings asked for. Returns
-/// whether the tests passed and whether any lockfile changed.
-fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
+/// a failed receipt's logs still say what its settings asked for. A failed
+/// run may have stopped before an item's worst path, so then bounds only
+/// rise.
+fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
     let dir = meta.target_directory.join("near-flow-profile");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let out = dir.join("observations.jsonl");
@@ -135,7 +155,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
         return Err("`cargo test` failed".to_owned());
     }
 
-    let observations = near_flow_profile::read(&out).unwrap_or_default();
+    let observations = near_flow_profile::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     if observations.is_empty() {
         if !tests_ok {
             return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
@@ -152,6 +172,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
 
     let mut violations = Vec::new();
     let mut changed = false;
+    let mut created_any = Vec::new();
     for (package, observations) in by_package {
         let Some(manifest) = meta.packages.iter().find(|p| p.name == package).map(|p| &p.manifest_path)
         else {
@@ -175,7 +196,12 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
         let created = existing.is_none();
         let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
         let floor = (args.margin_floor * TGAS).round() as u64;
-        lock.apply(&observations, Margin { percent: args.margin, floor });
+        let margin = Margin { percent: args.margin, floor };
+        if tests_ok {
+            lock.apply(&observations, margin);
+        } else {
+            lock.raise(&observations, margin);
+        }
         if existing.as_ref() == Some(&lock) {
             continue;
         }
@@ -183,6 +209,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
         std::fs::write(&path, lock.render()).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("wrote {}", path.display());
         if created {
+            created_any.push(package.to_owned());
             eprintln!(
                 "note: cargo doesn't yet know `{package}` depends on {FILE_NAME}; run `cargo clean -p {package}` \
                  so the next build uses it"
@@ -198,7 +225,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
             violations.join("\n  ")
         ));
     }
-    Ok((tests_ok, changed))
+    Ok(Pass { tests_ok, changed, created: created_any })
 }
 
 fn main() -> ExitCode {

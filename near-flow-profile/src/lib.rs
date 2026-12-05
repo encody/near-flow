@@ -155,6 +155,18 @@ impl Lockfile {
     /// bounds, unless their step's layout changed: then the step's old bounds
     /// are dropped.
     pub fn apply(&mut self, observations: &[Observation], margin: Margin) {
+        self.update(observations, margin, false);
+    }
+
+    /// As [`Lockfile::apply`], but a bound only ever rises: for observations
+    /// from tests that failed, which may have stopped before an item's worst
+    /// path. A step whose layout changed still loses its old bounds, which
+    /// were for other code.
+    pub fn raise(&mut self, observations: &[Observation], margin: Margin) {
+        self.update(observations, margin, true);
+    }
+
+    fn update(&mut self, observations: &[Observation], margin: Margin, raise_only: bool) {
         for o in observations {
             let Some(layout) = &o.layout else { continue };
             let step =
@@ -164,7 +176,8 @@ impl Lockfile {
             }
         }
         for (key, worst) in worst(observations) {
-            let bound = worst.bound(margin);
+            let new = worst.bound(margin);
+            let bound = |old: Option<u64>| if raise_only { old.unwrap_or(0).max(new) } else { new };
             let step = self
                 .flows
                 .entry(key.flow.clone())
@@ -173,21 +186,27 @@ impl Lockfile {
                 .entry(key.step.to_string())
                 .or_default();
             match key.measured {
-                Measured::Receipt => step.receipt = Some(bound),
-                Measured::Finalize => step.finalize = Some(bound),
+                Measured::Receipt => step.receipt = Some(bound(step.receipt)),
+                Measured::Finalize => step.finalize = Some(bound(step.finalize)),
                 Measured::Forward => {
-                    step.forward = Some(bound);
+                    step.forward = Some(bound(step.forward));
                     step.forward_prebuilt = worst.prebuilt;
                 }
                 Measured::Call { index } => {
-                    set_index(&mut step.calls, index, bound);
+                    {
+                        let b = bound(step.calls.get(index).copied());
+                        set_index(&mut step.calls, index, b)
+                    };
                     step.prebuilt.retain(|&i| i != index);
                     if worst.prebuilt {
                         step.prebuilt.push(index);
                         step.prebuilt.sort_unstable();
                     }
                 }
-                Measured::Detached { index } => set_index(&mut step.detached, index, bound),
+                Measured::Detached { index } => {
+                    let b = bound(step.detached.get(index).copied());
+                    set_index(&mut step.detached, index, b)
+                }
             }
         }
     }
@@ -205,10 +224,16 @@ impl Lockfile {
                 Measured::Detached { index } => step.and_then(|s| s.detached.get(index).copied()),
             };
             let gas = worst.gas;
-            match bound {
-                Some(b) if gas <= b => {}
-                Some(b) => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
-                None => out.push(format!("{key}: used {gas} gas, and {FILE_NAME} has no bound for it")),
+            match (bound, worst.hint) {
+                (None, _) => out.push(format!("{key}: used {gas} gas, and {FILE_NAME} has no bound for it")),
+                (Some(b), _) if gas > b => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
+                // A run would panic asking for more than its plan, or a
+                // changed override would be reserved at its old value.
+                (Some(b), Some(h)) if h > b || (worst.exact && h != b) => {
+                    let what = if worst.exact { "gas override" } else { "gas setting" };
+                    out.push(format!("{key}: {what} of {h} gas, but its bound is {b}"))
+                }
+                _ => {}
             }
         }
         out
@@ -267,13 +292,15 @@ impl fmt::Display for Key {
 struct Worst {
     gas: u64,
     hint: Option<u64>,
+    /// Every observation was an override. One that wasn't, a path where the
+    /// override isn't written, keeps its usage in the bound.
     exact: bool,
     prebuilt: bool,
 }
 
 impl Worst {
-    /// An override exactly; otherwise the worst usage plus `margin`, at least
-    /// the largest setting.
+    /// An override exactly, when every observation had one; otherwise the
+    /// worst usage plus `margin`, at least the largest setting.
     fn bound(&self, margin: Margin) -> u64 {
         match self.hint {
             Some(h) if self.exact => h,
@@ -286,10 +313,10 @@ fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
     let mut out: BTreeMap<Key, Worst> = BTreeMap::new();
     for o in observations {
         let key = Key { flow: o.flow.clone(), step: o.step, measured: o.measured };
-        let w = out.entry(key).or_insert(Worst { gas: 0, hint: None, exact: false, prebuilt: false });
+        let w = out.entry(key).or_insert(Worst { gas: 0, hint: None, exact: true, prebuilt: false });
         w.gas = w.gas.max(o.gas);
         w.hint = w.hint.max(o.hint);
-        w.exact |= o.exact;
+        w.exact &= o.exact;
         w.prebuilt |= o.prebuilt;
     }
     out
@@ -436,9 +463,12 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
             };
             match tag.kind {
                 TagKind::Entry | TagKind::Resume => {
-                    // The receipt's own settings are known when it ends.
-                    let end =
-                        r.logs.iter().filter_map(|l| Tag::parse(l)).find(|t| t.kind == TagKind::Schedule);
+                    // The receipt's own settings are known when it ends: on
+                    // its flow's schedule tag, not a nested flow's.
+                    let end = r.logs.iter().filter_map(|l| Tag::parse(l)).find(|t| {
+                        t.kind == TagKind::Schedule
+                            && (&t.package, &t.flow, t.step) == (&tag.package, &tag.flow, tag.step)
+                    });
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
                         hint: end.as_ref().and_then(|t| hint(t.number("hint"))),
@@ -669,6 +699,75 @@ mod tests {
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![50, 5, 12]);
         let weak = weak_hints(&[overridden]);
         assert!(weak[0].contains("gas override of 5 is below the 10 gas it used"), "{weak:?}");
+    }
+
+    /// An override sets a bound only when every run had it: a run without
+    /// one, on a path where it isn't written, keeps its usage in the bound.
+    #[test]
+    fn an_override_on_some_runs_is_a_floor() {
+        let mut overridden = obs("f", 1, Measured::Call { index: 0 }, 4);
+        overridden.hint = Some(5);
+        overridden.exact = true;
+        let mut lock = Lockfile::new();
+        lock.apply(
+            &[overridden, obs("f", 1, Measured::Call { index: 0 }, 20)],
+            Margin { percent: 0, floor: 0 },
+        );
+        assert_eq!(lock.step("f", 1).unwrap().calls, vec![20]);
+    }
+
+    /// A failed run may stop before an item's worst path: its observations
+    /// raise bounds, never lower them.
+    #[test]
+    fn a_failed_run_only_raises_bounds() {
+        let margin = Margin { percent: 0, floor: 0 };
+        let mut lock = Lockfile::new();
+        lock.apply(&[obs("f", 1, Measured::Receipt, 40), obs("f", 1, Measured::Finalize, 10)], margin);
+        lock.raise(&[obs("f", 1, Measured::Receipt, 15), obs("f", 1, Measured::Finalize, 12)], margin);
+        let step = lock.step("f", 1).unwrap();
+        assert_eq!((step.receipt, step.finalize), (Some(40), Some(12)));
+    }
+
+    /// `--check` fails on a setting its bound doesn't cover, which would
+    /// panic in production, and on an override the bound no longer matches.
+    #[test]
+    fn violations_report_settings_over_their_bound() {
+        let margin = Margin { percent: 0, floor: 0 };
+        let mut lock = Lockfile::new();
+        lock.apply(&[obs("f", 1, Measured::Call { index: 0 }, 10)], margin);
+        let mut raised = obs("f", 1, Measured::Call { index: 0 }, 10);
+        raised.hint = Some(50);
+        let v = lock.violations(&[raised]);
+        assert!(v.len() == 1 && v[0].contains("gas setting of 50 gas, but its bound is 10"), "{v:?}");
+        let mut lowered = obs("f", 1, Measured::Call { index: 0 }, 5);
+        lowered.hint = Some(8);
+        lowered.exact = true;
+        let v = lock.violations(&[lowered]);
+        assert!(v.len() == 1 && v[0].contains("gas override of 8 gas"), "{v:?}");
+    }
+
+    /// A flow entered from another flow's step logs its own schedule tag in
+    /// the same receipt: each receipt observation takes its own flow's.
+    #[test]
+    fn a_nested_flows_settings_stay_its_own() {
+        let receipts = vec![receipt(
+            1,
+            &[
+                "near-flow-profile: pkg outer entry 0 layout=00000000000000aa",
+                "near-flow-profile: pkg inner entry 0 layout=00000000000000bb",
+                "near-flow-profile: pkg inner schedule 0 hint=2 exact=1 detached=0 forward=0",
+                "near-flow-profile: pkg outer schedule 0 hint=9 exact=0 detached=0 forward=0",
+            ],
+            &[],
+            10,
+        )];
+        let got = observe(&receipts);
+        let setting = |flow: &str| {
+            let o = got.iter().find(|o| o.flow == flow && o.measured == Measured::Receipt).unwrap();
+            (o.hint, o.exact)
+        };
+        assert_eq!(setting("outer"), (Some(9), false));
+        assert_eq!(setting("inner"), (Some(2), true));
     }
 
     #[test]

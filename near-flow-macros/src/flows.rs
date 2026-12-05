@@ -218,7 +218,9 @@ fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>>
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args = parse_args(attr)?;
-    let lockfile = load_lockfile()?;
+    // A contract with only unprofiled flows needs no lockfile (ADR 0007 D):
+    // one it can't read, stale or of another version, is as good as none.
+    let lockfile = if args.unprofiled { load_lockfile().unwrap_or(None) } else { load_lockfile()? };
     // What every step's `SCHEMA_HASH` shares: near-flow's format and the
     // `#[flows(..)]` arguments, `schema_version` included (ADR 0005).
     let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);

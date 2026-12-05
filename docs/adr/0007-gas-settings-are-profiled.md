@@ -31,12 +31,13 @@ The first need is a correction at one call or step, inside a profiled flow. The 
 
 `.gas(..)`, `.gas_hint(..)`, `.gas_override(..)`, `gas_hint!` and `gas_override!` take any expression and may be written anywhere a step's code runs, helpers included. The macro no longer reads them.
 
-- **Profiling records them.** In a profile build, each receipt logs what it asked for (its `gas_hint!`s and `gas_override!`s) and what each call it created asked for, beside the gas it used. A bound is the larger of the worst usage plus margin (ADR 0002 F) and the largest setting observed, or exactly an override. The lockfile is the plan's only source.
+- **Profiling records them.** In a profile build, each receipt logs what it asked for (its `gas_hint!`s and `gas_override!`s) and what each call it created asked for, beside the gas it used. A bound is the larger of the worst usage plus margin (ADR 0002 F) and the largest setting observed, or exactly an override when every observation of the item had one: a run without it, on a path where it isn't written, keeps its usage in the bound. The lockfile is the plan's only source. A call built with near-sdk's builder is the exception: its `Promise` hides the static gas it was built with, so only its usage is recorded and production can't check it.
 - **Production checks them against the plan.** A call whose setting asks for more than its flow reserved for it panics when it is scheduled, which reverts the step and names the call. This happens when no profiled test made the call with a setting that large. A detached call may ask for up to the largest plan of any call its step detaches, since branches and loops change which detached call comes when.
 - **Unprofiled bounds are not checked.** A bound of 0 means "never profiled": the call is built with its own settings. That is what `FlowTester` unit tests and the first profiling run see.
 - **Profile builds observe, never enforce.** A setting larger than the bound it is about to replace would otherwise fail the run meant to record it.
-- **A setting that grows can need a second pass.** The budget comes only from the lockfile, so the first run after a setting grows can fail a test that runs a flow at exactly its budget. `cargo near-flow profile` keeps what failed tests observed and runs again.
+- **A setting that grows can need a second pass.** The budget comes only from the lockfile, so the first run after a setting grows can fail a test that runs a flow at exactly its budget. `cargo near-flow profile` keeps what failed tests observed and runs again. A failed run may stop before an item's worst path, so what it observed only raises bounds.
 - **An override below what was used** is reported by profiling, against the raw usage, instead of by a compile warning.
+- **`--check` covers settings too.** It fails on a setting above its item's bound, which would panic in production, and on an override the bound no longer equals.
 
 ### B. A gap is closed by a test, or by opting out
 
