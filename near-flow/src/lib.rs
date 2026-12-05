@@ -179,7 +179,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "manual")]
+/// #[near_flow::flows(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: String) -> String {
@@ -205,7 +205,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "manual")]
+/// #[near_flow::flows(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow::unbounded] other: String) -> String {
@@ -230,7 +230,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "manual")]
+/// #[near_flow::flows(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, big: BoundedVec<u8, 20000>) -> u64 {
