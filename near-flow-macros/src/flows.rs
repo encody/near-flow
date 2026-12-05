@@ -1307,7 +1307,7 @@ mod tests {
                     }
                 }
             };
-            super::expand(quote!(gas = "manual"), item).unwrap().to_string()
+            super::expand(quote!(unprofiled), item).unwrap().to_string()
         };
         let bounded = out(quote! { let n = 1u64; let _ = X::at(&t).go().await; n });
         assert!(bounded.contains("await_exit (1u16 , __flow_cw0 . layout ()"), "{bounded}");
