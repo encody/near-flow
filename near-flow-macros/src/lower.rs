@@ -26,7 +26,7 @@ use crate::analysis::{
     cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, LoopTarget, Rewriter,
 };
 use crate::gas::Count;
-use crate::hints::CallGas;
+use crate::hints::CallSite;
 
 pub struct Param {
     pub ident: Ident,
@@ -88,13 +88,13 @@ pub struct Edges {
     /// Join segments this segment jumps to (in the same receipt).
     pub joins: Vec<u16>,
     /// Each `.forward()` this segment may end with.
-    pub forwards: Vec<CallGas>,
+    pub forwards: Vec<CallSite>,
     /// The calls awaited to resume into this segment.
-    pub calls: Vec<CallGas>,
+    pub calls: Vec<CallSite>,
     /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`, and
     /// the result cap and interface method of the call it joins.
     pub join_at_most: Option<Count>,
-    pub join_call: CallGas,
+    pub join_call: CallSite,
     /// The segment panics before it can do anything else, so its receipt
     /// reverts whatever it spent.
     pub panics: bool,
@@ -104,7 +104,7 @@ pub struct Edges {
     /// Whether its code uses `self`, and so the contract's state.
     pub uses_self: bool,
     /// The segment's `.detach()` calls.
-    pub detached: Vec<CallGas>,
+    pub detached: Vec<CallSite>,
     /// The segment's code and the `.await` it resumes from, for its layout
     /// hash.
     pub code: String,
@@ -168,7 +168,7 @@ struct Lowerer<'a> {
     continuations: Vec<Option<TokenStream>>,
     /// Witnesses of what each `.await` with only bounded locals carries.
     carried: Vec<Ident>,
-    detaches: Vec<Vec<CallGas>>,
+    detaches: Vec<Vec<CallSite>>,
     /// Per segment: whether it panics before it can do anything else.
     panics: Vec<bool>,
     /// See [`Lowered::bounds`].
@@ -1290,13 +1290,13 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
                 forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
                 calls: match (operand, &join_at_most) {
                     (Some(o), None) => {
-                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_gas).collect()
+                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_site).collect()
                     }
                     _ => Vec::new(),
                 },
                 join_call: match (operand, &join_at_most) {
                     (Some(o), Some(_)) => crate::hints::join_call(o),
-                    _ => CallGas::default(),
+                    _ => CallSite::default(),
                 },
                 join_at_most,
                 panics: l.panics[n],

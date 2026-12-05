@@ -19,7 +19,7 @@ pub struct Caps {
     log: Vec<String>,
 }
 
-#[near_flow::flows(gas = "unprofiled", max_args_len = 32, max_continuation_len = 4096)]
+#[near_flow::flows(unprofiled, max_args_len = 32, max_continuation_len = 4096)]
 #[near]
 impl Caps {
     #[init]

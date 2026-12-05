@@ -425,7 +425,7 @@ pub struct Rewriter {
     /// Per segment containing a `.forward()` exit: what the plan reads from
     /// each call.
     pub forwards:
-        std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<u16, Vec<crate::hints::CallGas>>>>,
+        std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<u16, Vec<crate::hints::CallSite>>>>,
 }
 
 pub type Exits = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
@@ -493,7 +493,7 @@ impl Rewriter {
         if m.method != "forward" || !m.args.is_empty() {
             return None;
         }
-        let call = crate::hints::call_gas(&m.receiver);
+        let call = crate::hints::call_site(&m.receiver);
         self.forwards.borrow_mut().entry(self.segment.get()).or_default().push(call);
         let mut value = value.clone();
         if let Expr::MethodCall(m) = &mut value {

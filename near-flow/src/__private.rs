@@ -710,23 +710,28 @@ impl FlowMeta {
     /// the call was never profiled, so its settings apply unchecked.
     pub(crate) fn planned_call(&self, next: &Continuation, i: usize) -> Option<near_sdk::Gas> {
         let g = self.gas.get(next.step as usize)?;
-        self.planned(g.calls.get(i).copied().unwrap_or(0)).map(|_| planned_call_gas(g, next, i))
+        self.enforces(g.calls.get(i).copied().unwrap_or(0)).then(|| planned_call_gas(g, next, i))
     }
 
     /// The static gas planned for `step`'s forwarded call, as
     /// [`FlowMeta::planned_call`].
     pub(crate) fn planned_forward(&self, step: u16) -> Option<near_sdk::Gas> {
-        self.planned(self.gas.get(step as usize).map_or(0, |g| g.forward))
+        let bound = self.gas.get(step as usize).map_or(0, |g| g.forward);
+        self.enforces(bound).then(|| near_sdk::Gas::from_gas(bound))
     }
 
-    /// A profiled bound is never 0: 0 is "never profiled". A profiling build
-    /// observes settings rather than enforcing the bounds it is replacing.
-    fn planned(&self, gas: u64) -> Option<near_sdk::Gas> {
-        self.checks_settings().then_some(()).filter(|_| gas > 0).map(|_| near_sdk::Gas::from_gas(gas))
+    /// Whether a call is built within its profiled `bound` rather than with
+    /// its own settings. A profiled bound is never 0: 0 is "never profiled".
+    /// A profiling build observes settings rather than enforcing the bounds
+    /// it is replacing.
+    fn enforces(&self, bound: u64) -> bool {
+        !self.unprofiled && !PROFILE && bound > 0
     }
 
-    fn checks_settings(&self) -> bool {
-        !self.unprofiled && !PROFILE
+    /// Whether this flow's receipts log profiling tags: an unprofiled flow
+    /// has no lockfile bounds to write, and `--check` would fail on them.
+    fn profiles(&self) -> bool {
+        PROFILE && !self.unprofiled
     }
 
     /// The NEP-264 weight of a resume receipt. A profiled resume step's
@@ -1083,7 +1088,9 @@ struct StepState {
     /// profiling.
     hint: u64,
     exact: Option<u64>,
-    /// What each call detached so far asks for, for profiling.
+    /// How many calls the step detached so far.
+    detached: usize,
+    /// What each of them asks for (profiling builds only).
     detached_settings: Vec<(u64, bool)>,
     /// What creating the calls detached so far charged the receipt, as
     /// measured: a detached `Promise` is dropped, and its receipt created, at
@@ -1180,6 +1187,7 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
             trace: cont.trace.clone(),
             hint: 0,
             exact: None,
+            detached: 0,
             detached_settings: Vec::new(),
             detached_gas: 0,
         })
@@ -1205,14 +1213,16 @@ pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
 pub const PROFILE: bool = cfg!(feature = "profile");
 
 fn log_tag(meta: &FlowMeta, kind: &str, step: u16, fields: &str) {
-    // No lockfile bounds to write, and `--check` would fail on them.
-    if meta.unprofiled {
+    if !meta.profiles() {
         return;
     }
     env::log_str(&format!("near-flow-profile: {} {} {kind} {step}{fields}", meta.package, meta.name));
 }
 
 fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
+    if !meta.profiles() {
+        return;
+    }
     let layout = meta.gas.get(step as usize).map_or(0, |g| g.layout);
     log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
@@ -1252,11 +1262,14 @@ fn joined<T: ToString>(items: impl Iterator<Item = T>) -> String {
 /// its detached calls, then its awaited calls (resuming into `next`) or its
 /// forwarded call.
 fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward: Option<&Pending>) {
+    if !step.meta.profiles() {
+        return;
+    }
     let mut fields = format!(
         " setting={} overridden={} detached={}{}",
         step.exact.unwrap_or(step.hint),
         u8::from(step.exact.is_some()),
-        step.detached_settings.len(),
+        step.detached,
         settings_fields("detached", &step.detached_settings)
     );
     if let Some(next) = next {
@@ -2043,7 +2056,6 @@ pub fn reject_now() -> ! {
 /// Schedules a detached call (recorded by the tester). In flow code it gets
 /// at least the gas profiled for its position in the step.
 pub(crate) fn detach(p: Pending) {
-    let setting = p.setting();
     // The plan is per call written in the step, the floor per call made, in
     // the order profiling saw them; the two differ when branches or loops
     // detach. So any detached call may ask for up to the step's largest plan.
@@ -2051,21 +2063,20 @@ pub(crate) fn detach(p: Pending) {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         check_args_sent(&p, s.meta);
-        let index = s.detached_settings.len();
-        s.detached_settings.push(setting);
-        if !s.meta.checks_settings() {
-            return None;
+        let index = s.detached;
+        s.detached += 1;
+        if PROFILE {
+            s.detached_settings.push(p.setting());
         }
         let plans = s.meta.gas.get(s.step as usize).map_or(&[][..], |g| g.detached);
         let floor = plans.get(index).copied().unwrap_or(0);
         let cap = plans.iter().copied().max().unwrap_or(0);
-        Some((near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
+        s.meta.enforces(cap).then(|| (near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
     });
     let p = match planned {
-        // Never profiled (0), or an unprofiled flow: the call's own settings
-        // apply.
-        Some((floor, cap)) if cap > near_sdk::Gas::from_gas(0) => p.build_within(floor, cap),
-        _ => p.build_in(None),
+        Some((floor, cap)) => p.build_within(floor, cap),
+        // Never profiled, or an unprofiled flow: the call's own settings apply.
+        None => p.build_in(None),
     };
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {

@@ -10,7 +10,7 @@ use syn::{Expr, Stmt, Token};
 /// What the plan reads from a call's builder chain: what bounds the sizes
 /// it charges.
 #[derive(Clone, Debug, Default)]
-pub struct CallGas {
+pub struct CallSite {
     /// `.max_result_len(..)` written as a literal, which the budget charges;
     /// any other is checked when the call is awaited.
     pub result_cap: Option<Expr>,
@@ -55,8 +55,8 @@ fn configures(m: &syn::ExprMethodCall) -> bool {
     !matches!(&*m.receiver, Expr::Call(_))
 }
 
-pub fn call_gas(call: &Expr) -> CallGas {
-    let mut out = CallGas::default();
+pub fn call_site(call: &Expr) -> CallSite {
+    let mut out = CallSite::default();
     let mut e = call;
     loop {
         match e {
@@ -94,7 +94,7 @@ fn join_item_cap(operand: &Expr) -> Option<Expr> {
     impl<'ast> Visit<'ast> for Finder {
         fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
             if self.found.is_none() {
-                self.found = call_gas(tail(&c.body)).result_cap;
+                self.found = call_site(tail(&c.body)).result_cap;
             }
             self.closures += 1;
             syn::visit::visit_expr_closure(self, c);
@@ -102,7 +102,7 @@ fn join_item_cap(operand: &Expr) -> Option<Expr> {
         }
         fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
             if self.found.is_none() && self.closures == 0 && m.method == "max_result_len" && configures(m) {
-                self.found = call_gas(&Expr::MethodCall(m.clone())).result_cap;
+                self.found = call_site(&Expr::MethodCall(m.clone())).result_cap;
                 return;
             }
             syn::visit::visit_expr_method_call(self, m);
@@ -126,8 +126,8 @@ fn tail(e: &Expr) -> &Expr {
 
 /// What the plan sees of the calls a `join_at_most` joins: their result cap
 /// and interface method, as for any other call.
-pub fn join_call(operand: &Expr) -> CallGas {
-    CallGas { result_cap: join_item_cap(operand), ext: sole_ext_call(operand), raw: contains_raw(operand) }
+pub fn join_call(operand: &Expr) -> CallSite {
+    CallSite { result_cap: join_item_cap(operand), ext: sole_ext_call(operand), raw: contains_raw(operand) }
 }
 
 /// The one `#[near_flow::ext]` call written anywhere in `operand` (in a
@@ -145,7 +145,7 @@ fn sole_ext_call(operand: &Expr) -> Option<ExtMethod> {
     let mut finder = Finder(Vec::new());
     finder.visit_expr(operand);
     match finder.0.as_slice() {
-        [one] => call_gas(one).ext,
+        [one] => call_site(one).ext,
         _ => None,
     }
 }
@@ -206,19 +206,19 @@ pub fn awaited_calls(operand: &Expr) -> Vec<Expr> {
 }
 
 /// `.detach()` calls found by `visit`, in source order.
-pub fn detached_calls(visit: impl FnOnce(&mut DetachFinder)) -> Vec<CallGas> {
+pub fn detached_calls(visit: impl FnOnce(&mut DetachFinder)) -> Vec<CallSite> {
     let mut finder = DetachFinder(Vec::new());
     visit(&mut finder);
     finder.0
 }
 
-pub struct DetachFinder(Vec<CallGas>);
+pub struct DetachFinder(Vec<CallSite>);
 
 impl<'ast> Visit<'ast> for DetachFinder {
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         syn::visit::visit_expr_method_call(self, m);
         if m.method == "detach" && m.args.is_empty() {
-            self.0.push(call_gas(&m.receiver));
+            self.0.push(call_site(&m.receiver));
         }
     }
 }

@@ -104,7 +104,10 @@ macro_rules! join {
 #[macro_export]
 macro_rules! gas_hint {
     ($gas:expr $(,)?) => {
-        $crate::__private::step_gas_hint($gas)
+        // Only profiling reads it: in other builds, `$gas` isn't evaluated.
+        if $crate::__private::PROFILE {
+            $crate::__private::step_gas_hint($gas)
+        }
     };
 }
 
@@ -115,7 +118,10 @@ macro_rules! gas_hint {
 #[macro_export]
 macro_rules! gas_override {
     ($gas:expr $(,)?) => {
-        $crate::__private::step_gas_override($gas)
+        // Only profiling reads it: in other builds, `$gas` isn't evaluated.
+        if $crate::__private::PROFILE {
+            $crate::__private::step_gas_override($gas)
+        }
     };
 }
 

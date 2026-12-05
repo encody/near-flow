@@ -31,7 +31,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use syn::Expr;
 
-use crate::hints::CallGas;
+use crate::hints::CallSite;
 use crate::lower::{Edges, LoopInfo};
 
 pub const TGAS: u64 = 1_000_000_000_000;
@@ -65,6 +65,7 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     pub const DEFAULT: Shared = Shared { note: NOTE_GAS, reject: REJECT_GAS, wrap: WRAP_GAS };
 
     /// From the contract's lockfile, with what it lacks.
@@ -106,20 +107,20 @@ impl Shared {
 /// have no bound.
 #[derive(Clone)]
 pub struct Caps {
-    /// `#[flows(max_result_len = ..)]`; a call's own is in its `CallGas`.
+    /// `#[flows(max_result_len = ..)]`; a call's own is in its `CallSite`.
     pub result: Option<u64>,
     pub args: u64,
     pub continuation: u64,
 }
 
 impl Caps {
-    fn args_size(&self, call: &CallGas) -> TokenStream {
+    fn args_size(&self, call: &CallSite) -> TokenStream {
         let ext = ext_bounds(call);
         let cap = self.args as usize;
         quote!(::near_flow::__private::bound::args(#ext, #cap))
     }
 
-    fn result_size(&self, call: &CallGas) -> TokenStream {
+    fn result_size(&self, call: &CallSite) -> TokenStream {
         let ext = if call.raw { quote!(::core::option::Option::None) } else { ext_bounds(call) };
         let literal = match &call.result_cap {
             Some(e) => quote!(::core::option::Option::Some((#e) as usize)),
@@ -136,7 +137,7 @@ impl Caps {
     }
 }
 
-fn ext_bounds(call: &CallGas) -> TokenStream {
+fn ext_bounds(call: &CallSite) -> TokenStream {
     match &call.ext {
         Some(m) => {
             let b = m.bounds();
@@ -687,7 +688,7 @@ impl<'a> Planner<'a> {
                 self.forward_sizes.insert((seg, i), at);
             }
         }
-        self.unseen_args = self.push_size(caps.args_size(&CallGas::default()));
+        self.unseen_args = self.push_size(caps.args_size(&CallSite::default()));
     }
 
     fn in_body(&self, l: usize, seg: usize) -> bool {
@@ -1002,7 +1003,7 @@ mod tests {
         Edges {
             awaits: awaits.to_vec(),
             joins: joins.to_vec(),
-            forwards: vec![CallGas::default(); forwards],
+            forwards: vec![CallSite::default(); forwards],
             code: format!("{awaits:?}{joins:?}"),
             ..Default::default()
         }
@@ -1012,7 +1013,7 @@ mod tests {
     fn graph(mut g: Vec<Edges>) -> Vec<Edges> {
         let targets: Vec<u16> = g.iter().flat_map(|e| e.awaits.clone()).collect();
         for a in targets {
-            g[a as usize].calls = vec![CallGas::default()];
+            g[a as usize].calls = vec![CallSite::default()];
         }
         g
     }
@@ -1123,7 +1124,7 @@ mod tests {
     #[test]
     fn every_unmeasured_receipt_and_call_is_a_gap() {
         let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 1)]);
-        g[0].detached = vec![CallGas::default()];
+        g[0].detached = vec![CallSite::default()];
         let mut flow = FlowGas::default();
         flow.steps.extend([
             lock_step(&g, 0, StepGas { receipt: Some(TGAS), ..Default::default() }),
@@ -1185,7 +1186,7 @@ mod tests {
     #[test]
     fn sizes_are_charged_from_the_table_at_run_time() {
         let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
-        g[0].detached = vec![CallGas::default()];
+        g[0].detached = vec![CallSite::default()];
         let p = plan("f", &g, &[], None, Shared::DEFAULT, NO_CAPS);
         assert_eq!(
             p.min_budget(),

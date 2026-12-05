@@ -11,8 +11,6 @@ use crate::analysis::{check_forbidden, Rewriter};
 use crate::lower::{lower, Param};
 
 struct Args {
-    /// The contract's result length cap (`Option<usize>` tokens).
-    cap: TokenStream,
     /// The size caps the budget charges, in bytes.
     caps: crate::gas::Caps,
     /// `unprofiled`: every flow is unprofiled, as with
@@ -47,7 +45,6 @@ const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `ma
 /// each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args = Args {
-        cap: quote!(::core::option::Option::None),
         caps: crate::gas::Caps {
             result: None,
             args: defaults::MAX_ARGS_LEN as u64,
@@ -89,7 +86,6 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
         if key == "max_result_len" {
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
             let n: usize = lit.base10_parse()?;
-            args.cap = quote!(::core::option::Option::Some(#n));
             args.caps.result = Some(n as u64);
         } else if key == "max_args_len" || key == "max_continuation_len" {
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
@@ -597,8 +593,6 @@ pub(crate) fn canonical(tokens: TokenStream) -> String {
     out
 }
 
-/// A function that warns, as deprecated code does, when `condition` (a
-/// constant the compiler evaluates) holds.
 /// `items`, each under the flow's `#[cfg(..)]` attributes: one attribute
 /// before several items would gate only the first.
 fn gated(cfgs: &TokenStream, items: TokenStream) -> TokenStream {
@@ -608,6 +602,8 @@ fn gated(cfgs: &TokenStream, items: TokenStream) -> TokenStream {
     }
 }
 
+/// A function that warns, as deprecated code does, when `condition` (a
+/// constant the compiler evaluates) holds.
 fn compile_warning(
     name: &proc_macro2::Ident,
     condition: TokenStream,
@@ -647,7 +643,15 @@ fn expand_flow(
     schema_base: &str,
     self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
-    let (cap, unprofiled) = (&args.cap, flow_opts.unprofiled);
+    let unprofiled = flow_opts.unprofiled;
+    // The contract's result length cap, as `Option<usize>` tokens.
+    let cap = &match args.caps.result {
+        Some(n) => {
+            let n = n as usize;
+            quote!(::core::option::Option::Some(#n))
+        }
+        None => quote!(::core::option::Option::None),
+    };
     let (max_args_len, max_continuation_len) = (args.caps.args as usize, args.caps.continuation as usize);
     let FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
@@ -696,12 +700,9 @@ fn expand_flow(
     // unprofiled flow has no gaps: it is planned from the defaults, and from
     // the contract-wide receipts' bounds when the lockfile has them.
     let empty = near_flow_profile::Lockfile::new();
-    let (lock, (shared, unprofiled_shared)) = match lockfile {
-        Some(l) if unprofiled => (None, (crate::gas::Shared::from_lock(l).0, Vec::new())),
-        None if unprofiled => (None, (crate::gas::Shared::DEFAULT, Vec::new())),
-        Some(l) => (Some(l.flows.get(&name_str)), crate::gas::Shared::from_lock(l)),
-        None => (Some(None), crate::gas::Shared::from_lock(&empty)),
-    };
+    let (shared, unprofiled_shared) = crate::gas::Shared::from_lock(lockfile.unwrap_or(&empty));
+    let unprofiled_shared = if unprofiled { Vec::new() } else { unprofiled_shared };
+    let lock = (!unprofiled).then(|| lockfile.and_then(|l| l.flows.get(&name_str)));
     let gas = crate::gas::plan(&name_str, &lowered.edges, &lowered.loops, lock, shared, args.caps.clone());
     let cap_message = format!(
         "this flow's most expensive path needs more than the {} prepaid gas limit; split it into smaller flows",
@@ -788,7 +789,6 @@ fn expand_flow(
             },
         )
     };
-    let notes = gaps;
     // The budget depends on loop bounds only the compiler knows (constant
     // expressions): a deprecated item the compiler picks only when its
     // condition holds.
@@ -807,11 +807,11 @@ fn expand_flow(
         &budget_note,
         f.sig.ident.span(),
     ));
-    let gas_warning = if notes.is_empty() {
+    let gas_warning = if gaps.is_empty() {
         TokenStream::new()
     } else {
-        let mut note = format!("near-flow: flow `{name}` {}.", notes.join("; it "));
-        if !unprofiled && !(gas.gaps.is_empty() && gas.stale.is_empty()) {
+        let mut note = format!("near-flow: flow `{name}` {}.", gaps.join("; it "));
+        if !(gas.gaps.is_empty() && gas.stale.is_empty()) {
             note.push_str(" Run `cargo near-flow profile`.");
         }
         compile_warning(
