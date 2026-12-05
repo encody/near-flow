@@ -26,7 +26,6 @@ use crate::analysis::{
     cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, LoopTarget, Rewriter,
 };
 use crate::gas::Count;
-use crate::hints::{CallGas, StepSetting};
 
 pub struct Param {
     pub ident: Ident,
@@ -70,35 +69,20 @@ pub struct Edges {
     pub awaits: Vec<u16>,
     /// Join segments this segment jumps to (in the same receipt).
     pub joins: Vec<u16>,
-    /// Each `.forward()` this segment may end with.
-    pub forwards: Vec<CallGas>,
-    /// The segment's `gas_hint!` statements.
-    pub hints: Vec<Expr>,
-    /// The segment's `gas_override!` statements.
-    pub overrides: Vec<Expr>,
-    /// The calls awaited to resume into this segment.
-    pub calls: Vec<CallGas>,
-    /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`, and
-    /// the gas settings on the call it joins.
+    /// How many `.forward()`s this segment may end with.
+    pub forwards: usize,
+    /// How many calls are awaited to resume into this segment.
+    pub calls: usize,
+    /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`.
     pub join_at_most: Option<Count>,
-    pub join_call: CallGas,
     /// The segment panics before it can do anything else, so its receipt
     /// reverts whatever it spent.
     pub panics: bool,
-    /// The segment's `.detach()` calls.
-    pub detached: Vec<CallGas>,
+    /// How many `.detach()` calls the segment has.
+    pub detached: usize,
     /// The segment's code and the `.await` it resumes from, for its layout
     /// hash.
     pub code: String,
-}
-
-impl Edges {
-    /// Every gas setting written in the segment or on the calls it resumes
-    /// from.
-    fn settings(&self) -> impl Iterator<Item = &Expr> {
-        let calls = self.forwards.iter().chain(&self.calls).chain([&self.join_call]).chain(&self.detached);
-        self.hints.iter().chain(&self.overrides).chain(calls.flat_map(CallGas::exprs))
-    }
 }
 
 /// A loop containing `.await`, split into segments.
@@ -153,10 +137,8 @@ struct Lowerer<'a> {
     join_labels: Vec<Option<u16>>,
     /// Per segment: awaited successors and join labels jumped to.
     edges: Vec<(Vec<u16>, Vec<usize>)>,
-    step_hints: Vec<Vec<Expr>>,
-    step_overrides: Vec<Vec<Expr>>,
     operands: Vec<Option<Expr>>,
-    detaches: Vec<Vec<CallGas>>,
+    detaches: Vec<usize>,
     /// Per segment: whether it panics before it can do anything else.
     panics: Vec<bool>,
     /// See [`Lowered::bounds`].
@@ -239,10 +221,8 @@ impl<'a> Lowerer<'a> {
     fn alloc_segment(&mut self) -> u16 {
         self.segments.push(None);
         self.edges.push(Default::default());
-        self.step_hints.push(Vec::new());
-        self.step_overrides.push(Vec::new());
         self.operands.push(None);
-        self.detaches.push(Vec::new());
+        self.detaches.push(0);
         self.panics.push(false);
         u16::try_from(self.segments.len() - 1).expect("near-flow: too many steps")
     }
@@ -396,21 +376,7 @@ impl<'a> Lowerer<'a> {
 
     fn plain_stmt(&mut self, stmt: Stmt, scope: &mut Scope) -> TokenStream {
         let cur = self.current as usize;
-        let counted = match crate::hints::statement_gas(&stmt) {
-            Some(Ok(StepSetting::Hint(e))) => Some((&mut self.step_hints[cur], e)),
-            Some(Ok(StepSetting::Exact(e))) => Some((&mut self.step_overrides[cur], e)),
-            Some(Err(e)) => {
-                self.errors.push(e);
-                None
-            }
-            None => None,
-        };
-        if let Some((list, e)) = counted {
-            list.push(e.clone());
-            return quote_spanned!(e.span()=> ::near_flow::__counted_gas!(#e););
-        }
-        let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
-        self.detaches[cur].extend(detached);
+        self.detaches[cur] += crate::hints::detach_sites(|f| syn::visit::Visit::visit_stmt(f, &stmt));
         let stmt = self.rw.rewrite_stmt(stmt);
         let mut out = stmt.to_token_stream();
         if let Stmt::Local(local) = &stmt {
@@ -459,8 +425,8 @@ impl<'a> Lowerer<'a> {
     /// Applies continuation `k` to `value` (the block's tail, or `()`).
     fn apply(&mut self, value: Option<Expr>, scope: &Scope, k: &Cont) -> TokenStream {
         if let Some(v) = &value {
-            let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_expr(f, v));
-            self.detaches[self.current as usize].extend(detached);
+            self.detaches[self.current as usize] +=
+                crate::hints::detach_sites(|f| syn::visit::Visit::visit_expr(f, v));
         }
         match k {
             Cont::Tail => match value {
@@ -1127,8 +1093,6 @@ fn run_pass<'a>(
         segments: Vec::new(),
         join_labels: Vec::new(),
         edges: Vec::new(),
-        step_hints: Vec::new(),
-        step_overrides: Vec::new(),
         operands: Vec::new(),
         detaches: Vec::new(),
         panics: Vec::new(),
@@ -1221,22 +1185,14 @@ pub fn lower(
                     .chain(jumped)
                     .map(|&label| l.join_labels[label].expect("join label"))
                     .collect(),
-                forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
-                hints: l.step_hints[n].clone(),
-                overrides: l.step_overrides[n].clone(),
+                forwards: forwards.get(&(n as u16)).copied().unwrap_or_default(),
                 calls: match (operand, &join_at_most) {
-                    (Some(o), None) => {
-                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_gas).collect()
-                    }
-                    _ => Vec::new(),
-                },
-                join_call: match (operand, &join_at_most) {
-                    (Some(o), Some(_)) => crate::hints::join_item_gas(o),
-                    _ => CallGas::default(),
+                    (Some(o), None) => crate::hints::awaited_calls(o).len(),
+                    _ => 0,
                 },
                 join_at_most,
                 panics: l.panics[n],
-                detached: l.detaches[n].clone(),
+                detached: l.detaches[n],
                 code: format!(
                     "{} / {}",
                     segments[n].body,
@@ -1255,29 +1211,5 @@ pub fn lower(
             body: (b.head..=b.body_end).collect(),
         })
         .collect();
-    let runtime = flow_bindings(params, body);
-    crate::analysis::combine(
-        edges
-            .iter()
-            .flat_map(Edges::settings)
-            .filter_map(|e| crate::hints::runtime_use(e, &runtime))
-            .collect(),
-    )?;
     Ok(Lowered { loops, segments, edges, witnesses, join_consts, bounds: l.bounds })
-}
-
-/// Every name a flow binds at run time: `self`, its parameters, and the
-/// variables its body binds, in closures too.
-fn flow_bindings(params: &[Param], body: &syn::Block) -> BTreeSet<String> {
-    struct Finder(BTreeSet<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Finder {
-        fn visit_pat(&mut self, p: &'ast Pat) {
-            self.0.extend(pattern_bindings(p).into_iter().map(|b| b.ident.to_string()));
-        }
-        fn visit_item(&mut self, _: &'ast syn::Item) {}
-    }
-    let mut f = Finder(params.iter().map(|p| p.ident.to_string()).collect());
-    f.0.insert("self".to_owned());
-    syn::visit::Visit::visit_block(&mut f, body);
-    f.0
 }

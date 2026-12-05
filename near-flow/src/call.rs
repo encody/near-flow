@@ -274,21 +274,21 @@ impl<R, F, S> Call<R, F, S> {
     }
 
     /// The least gas this call needs, for when profiling can't see its worst
-    /// case (a user-supplied callee, a large result). A floor: the reserved
-    /// gas is the larger of the hint and the profiled bound. `#[flows]`
-    /// counts it in the flow's budget when written in the awaited, forwarded
-    /// or detached expression itself, and then it must be a constant.
+    /// case (a user-supplied callee, a large result). A floor: `cargo
+    /// near-flow profile` records the larger of the hint and the gas the call
+    /// used. Any expression, set anywhere before the call is awaited,
+    /// forwarded or detached (ADR 0007). In an unprofiled flow, its static gas.
     pub fn gas_hint(mut self, gas: Gas) -> Self {
         self.hint = Some(gas);
         self
     }
 
-    /// Reserves exactly `gas` for this call, ignoring `flow-gas.lock` and any
-    /// gas hint: for when the profiled bound is wrong, or with
-    /// `#[flows(gas = "manual")]`. A call built with near-sdk's builder
-    /// (`.returns::<R>()` and friends) keeps its static gas; the override sets
-    /// the share of unused gas reserved for it. Counted in the flow's budget
-    /// under the same conditions as [`Call::gas_hint`].
+    /// Reserves exactly `gas` for this call, whatever it used when profiled
+    /// and any gas hint: for when the profiled bound is wrong. A call built
+    /// with near-sdk's builder (`.returns::<R>()` and friends) keeps its
+    /// static gas; the override sets the share of unused gas reserved for it.
+    /// Recorded by profiling as [`Call::gas_hint`] is; in an unprofiled flow,
+    /// its static gas.
     pub fn gas_override(mut self, gas: Gas) -> Self {
         self.exact = Some(gas);
         self
@@ -421,9 +421,10 @@ impl Pending {
     }
 
     /// Built in a flow step with the gas its flow reserved for it,
-    /// `planned`, or outside one (`None`) with no floor. In a step, a gas
-    /// setting above `planned` is one `#[flows]` didn't see; attaching it
-    /// would take gas the rest of the flow is counting on.
+    /// `planned`, or outside one or in an unprofiled flow (`None`) with no
+    /// floor. In a step, a gas setting above `planned` is one profiling
+    /// didn't see; attaching it would take gas the rest of the flow is
+    /// counting on.
     pub(crate) fn build_in(self, planned: Option<Gas>) -> Promise {
         match planned {
             Some(planned) => self.build_within(planned, planned),
@@ -433,21 +434,27 @@ impl Pending {
 
     /// Built in a flow step with at least `floor` static gas. A gas setting
     /// above `cap`, the most the flow reserved for any call it could be, is
-    /// one `#[flows]` didn't see; attaching it would take gas the rest of the
+    /// one profiling didn't see; attaching it would take gas the rest of the
     /// flow is counting on.
     pub(crate) fn build_within(self, floor: Gas, cap: Gas) -> Promise {
         let asked = self.static_gas(floor);
         if asked > cap {
             near_sdk::env::panic_str(&format!(
-                "near-flow: call to {} asks for {} gas but its flow reserved {}: write `.gas(..)`, \
-                 `.gas_hint(..)` or `.gas_override(..)` in the awaited, forwarded or detached expression \
-                 itself, so that `#[flows]` counts it",
+                "near-flow: call to {} asks for {} gas but its flow reserved {}: run `cargo near-flow \
+                 profile` with a test that makes this call with this setting, or mark the flow \
+                 `#[flow(unprofiled)]`",
                 self.label(),
                 asked.as_gas(),
                 cap.as_gas()
             ));
         }
         self.build_with_min_gas(floor)
+    }
+
+    /// What the call's own settings ask for, for profiling: its static gas
+    /// with no floor, and whether that is an override.
+    pub(crate) fn setting(&self) -> (u64, bool) {
+        (self.static_gas(Gas::from_gas(0)).as_gas(), self.exact.is_some())
     }
 
     pub(crate) fn prebuilt(&self) -> bool {

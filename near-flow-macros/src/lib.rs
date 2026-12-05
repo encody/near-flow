@@ -19,8 +19,11 @@ use proc_macro::TokenStream;
 /// Arguments, all optional, each at most once:
 ///
 /// - `max_result_len = <bytes>`: the longest result a call may return.
-/// - `gas = "manual"`: no `flow-gas.lock`; gas comes from hints, overrides
-///   and `near_flow::config`'s defaults.
+/// - `warn_budget_above = <Gas>`: a flow whose budget is above this gets a
+///   compile warning (default `Gas::from_tgas(500)`). A `Gas` expression the
+///   compiler evaluates, such as `Gas::from_tgas(300)` or a named constant.
+/// - `gas = "unprofiled"`: every flow is unprofiled, as with
+///   `#[flow(unprofiled)]` below, and the contract needs no `flow-gas.lock`.
 /// - `schema_version = <n>` (a `u32`): adding or changing it makes every
 ///   continuation this impl block's flows wrote before fail instead of
 ///   resuming. Bump it when a change outside the flows makes those
@@ -29,9 +32,22 @@ use proc_macro::TokenStream;
 ///   applies to this impl block only: a contract with several `#[flows]`
 ///   blocks bumps each block whose flows the change affects.
 ///
-/// Every argument is part of each flow's schema hash, so changing any of
-/// them rejects in-flight continuations the same way; their order and how a
-/// number is written don't count.
+/// Every argument but `gas`, `warn_budget_above` and `report_gas_above` is
+/// part of each flow's schema hash, so changing one rejects in-flight
+/// continuations the same way; their order and how a number is written don't
+/// count.
+///
+/// A flow may carry `#[flow(unprofiled)]` or `#[flow(unprofiled,
+/// min_prepaid_gas = Gas::from_tgas(200))]` (ADR 0007): it needs no `flow-gas.lock` bounds. Its receipts
+/// get `near_flow::config`'s defaults, its calls the gas their own settings
+/// ask for, and its resume steps share unused gas with the calls, as a
+/// hand-written callback does. Finalizers keep their fixed reservations, so
+/// locks are always released, but a resume step may run out of gas: its
+/// changes revert and the flow fails, after the calls before it committed,
+/// without running the compensation written in that step.
+/// `min_prepaid_gas`, a `Gas` expression the compiler evaluates (a named
+/// constant works), raises the prepaid gas the entry checks for: a floor the
+/// flow may spend past, not a cap.
 #[proc_macro_attribute]
 pub fn flows(attr: TokenStream, item: TokenStream) -> TokenStream {
     flows::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()

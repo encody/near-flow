@@ -86,8 +86,35 @@ fn load(path: &Path) -> Result<Option<Lockfile>, String> {
     }
 }
 
+/// How many times `profile` runs the tests at most: gas settings reach the
+/// budget only through the lockfile, so a setting larger than the bound it
+/// replaces can fail a test that runs a flow at exactly its budget until
+/// the lockfile records it.
+const MAX_PASSES: usize = 3;
+
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
+    for pass in 1..=MAX_PASSES {
+        let (tests_ok, changed) = profile_pass(&args, &meta)?;
+        if tests_ok || args.check {
+            return Ok(());
+        }
+        if !changed {
+            return Err(format!("`cargo test` failed, and profiling changed no {FILE_NAME}"));
+        }
+        if pass < MAX_PASSES {
+            eprintln!(
+                "note: `cargo test` failed with bounds that changed; running it again with the new ones"
+            );
+        }
+    }
+    Err(format!("`cargo test` still fails after {MAX_PASSES} profiling passes"))
+}
+
+/// Runs the tests once and applies what they observed, even when they fail:
+/// a failed receipt's logs still say what its settings asked for. Returns
+/// whether the tests passed and whether any lockfile changed.
+fn profile_pass(args: &Args, meta: &Metadata) -> Result<(bool, bool), String> {
     let dir = meta.target_directory.join("near-flow-profile");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let out = dir.join("observations.jsonl");
@@ -103,12 +130,16 @@ fn run(args: Args) -> Result<(), String> {
         .env(OUT_ENV, &out)
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
-    if !status.success() {
-        return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
+    let tests_ok = status.success();
+    if !tests_ok && args.check {
+        return Err("`cargo test` failed".to_owned());
     }
 
-    let observations = near_flow_profile::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let observations = near_flow_profile::read(&out).unwrap_or_default();
     if observations.is_empty() {
+        if !tests_ok {
+            return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
+        }
         return Err("no gas was recorded. Build the contracts under test with \
                     `--features near-flow/profile` when `near_flow_profile::profiling()` is true, and pass \
                     every transaction result to `near_flow_profile::record`."
@@ -120,6 +151,7 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     let mut violations = Vec::new();
+    let mut changed = false;
     for (package, observations) in by_package {
         let Some(manifest) = meta.packages.iter().find(|p| p.name == package).map(|p| &p.manifest_path)
         else {
@@ -135,13 +167,19 @@ fn run(args: Args) -> Result<(), String> {
             violations.extend(weak.into_iter().map(|w| format!("{package}: {w}")));
             continue;
         }
-        for w in weak {
-            eprintln!("warning: {package}: {w}");
+        if tests_ok {
+            for w in weak {
+                eprintln!("warning: {package}: {w}");
+            }
         }
         let created = existing.is_none();
-        let mut lock = existing.unwrap_or_else(Lockfile::new);
+        let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
         let floor = (args.margin_floor * TGAS).round() as u64;
         lock.apply(&observations, Margin { percent: args.margin, floor });
+        if existing.as_ref() == Some(&lock) {
+            continue;
+        }
+        changed = true;
         std::fs::write(&path, lock.render()).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("wrote {}", path.display());
         if created {
@@ -152,15 +190,15 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    if violations.is_empty() {
-        return Ok(());
+    if !violations.is_empty() {
+        return Err(format!(
+            "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise gas settings below their \
+             measured usage:\n  {}",
+            violations.len(),
+            violations.join("\n  ")
+        ));
     }
-    Err(format!(
-        "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise gas hints below their \
-         measured usage:\n  {}",
-        violations.len(),
-        violations.join("\n  ")
-    ))
+    Ok((tests_ok, changed))
 }
 
 fn main() -> ExitCode {

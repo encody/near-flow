@@ -23,6 +23,10 @@ pub const RESUME_GAS: Gas = Gas::from_tgas(10);
 /// rest of its path, so unused gas goes to the calls, including those built
 /// with near-sdk's builder, whose only gas near-flow can add is that share.
 pub const RESUME_WEIGHT: u64 = 0;
+/// Gas weight of each resume step of an unprofiled flow (ADR 0007): its
+/// static gas covers only the defaults, so it shares unused gas with the
+/// calls, as a hand-written callback does.
+pub const UNPROFILED_RESUME_WEIGHT: u64 = 1;
 
 /// Static gas reserved for each finalizer: reading the step's outcome and
 /// releasing locks. The outermost finalizer also gets [`REJECT_GAS`], to

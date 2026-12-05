@@ -289,8 +289,7 @@ impl Lab {
         val(ext_svc::ext_awaitable(svc).get("f".into()).gas(Gas::from_tgas(25)).await)
     }
 
-    /// A gas setting `#[flows]` can't see, in a helper: more than the flow
-    /// reserved for the call, so scheduling it panics.
+    /// A gas setting built in a helper.
     pub async fn hidden_gas(&mut self, svc: AccountId) -> u64 {
         val(hidden(svc).await)
     }
@@ -718,30 +717,19 @@ fn gas_settings_reserve_gas_for_calls() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 113.0 Tgas of prepaid gas (113000000000000 gas), got 100.0 Tgas")]
-fn gas_settings_count_in_the_budget() {
-    // Step hint 40 + detached 7 + calls 30 and 4 + resume 10 + finalizer 8 +
-    // reject 3, `__flow_note` 3, and 1 Tgas for each of the 8 receipts created.
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("lab.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(Gas::from_tgas(100))
-        .build());
-    let mut t = FlowTester::new(Lab::new());
-    t.start(|c| c.hinted(svc()));
-}
-
-#[test]
 fn near_sdk_gas_counts_as_a_setting() {
     let mut t = tester();
     let run = t.start(|c| c.fixed_gas(svc()));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(25).as_gas());
 }
 
+/// A setting built in a helper is a setting like any other: profiling
+/// records it, and unprofiled it applies as written.
 #[test]
-#[should_panic(expected = "asks for 200000000000000 gas but its flow reserved")]
-fn a_gas_setting_the_flow_cannot_see_panics_when_scheduled() {
-    tester().start(|c| c.hidden_gas(svc()));
+fn a_gas_setting_in_a_helper_applies() {
+    let mut t = tester();
+    let run = t.start(|c| c.hidden_gas(svc()));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(200).as_gas());
 }
 
 fn at_block(height: u64) {

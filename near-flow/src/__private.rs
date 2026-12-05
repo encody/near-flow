@@ -214,62 +214,27 @@ pub struct InfallibleReturn;
 /// ```
 pub struct ResultReturnMustBeSpelledOut;
 
-/// Doctests of what `#[flows]` refuses, or warns of, at compile time. A gas
-/// statement written directly in a flow's code compiles:
+/// Doctests of what `#[flows]` refuses, or warns of, at compile time. Gas
+/// statements are runtime values, so any expression works, in nested blocks
+/// too:
 ///
 /// ```
 /// use near_sdk::{near, Gas, PanicOnDefault};
 ///
 /// #[near(contract_state)]
 /// #[derive(PanicOnDefault)]
-/// pub struct C {}
+/// pub struct C {
+///     n: u64,
+/// }
 ///
-/// #[near_flow::flows(gas = "manual")]
+/// #[near_flow::flows(gas = "unprofiled")]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
-///         near_flow::gas_hint!(Gas::from_tgas(5));
+///         if self.n > 1 {
+///             near_flow::gas_hint!(Gas::from_tgas(self.n));
+///         }
 ///         near_flow::gas_override!(Gas::from_tgas(5));
-///         1
-///     }
-/// }
-/// ```
-///
-/// In a nested block, `#[flows]` doesn't count it, so it doesn't compile:
-///
-/// ```compile_fail
-/// use near_sdk::{near, Gas, PanicOnDefault};
-///
-/// #[near(contract_state)]
-/// #[derive(PanicOnDefault)]
-/// pub struct C {}
-///
-/// #[near_flow::flows(gas = "manual")]
-/// #[near]
-/// impl C {
-///     pub async fn f(&mut self) -> u64 {
-///         {
-///             near_flow::gas_hint!(Gas::from_tgas(5));
-///         }
-///         1
-///     }
-/// }
-/// ```
-///
-/// ```compile_fail
-/// use near_sdk::{near, Gas, PanicOnDefault};
-///
-/// #[near(contract_state)]
-/// #[derive(PanicOnDefault)]
-/// pub struct C {}
-///
-/// #[near_flow::flows(gas = "manual")]
-/// #[near]
-/// impl C {
-///     pub async fn f(&mut self) -> u64 {
-///         if true {
-///             near_flow::gas_override!(Gas::from_tgas(5));
-///         }
 ///         1
 ///     }
 /// }
@@ -285,7 +250,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "manual", warn_budget_above = 1000)]
+/// #[near_flow::flows(gas = "unprofiled", warn_budget_above = Gas::from_tgas(1000))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -304,9 +269,29 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "manual", warn_budget_above = 1)]
+/// #[near_flow::flows(gas = "unprofiled", warn_budget_above = Gas::from_tgas(1))]
 /// #[near]
 /// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         1
+///     }
+/// }
+/// ```
+///
+/// An unprofiled flow's declared minimum counts too (500 Tgas by default):
+///
+/// ```compile_fail
+/// #![deny(deprecated)]
+/// use near_sdk::{near, Gas, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows]
+/// #[near]
+/// impl C {
+///     #[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(600))]
 ///     pub async fn f(&mut self) -> u64 {
 ///         1
 ///     }
@@ -339,8 +324,6 @@ pub struct StepGas {
     pub forward: u64,
     /// The step's layout hash, which `flow-gas.lock` records.
     pub layout: u64,
-    /// The step's own `gas_hint!`s (0: none), for profiling.
-    pub hint: u64,
 }
 
 /// Static description of one flow.
@@ -369,19 +352,45 @@ pub struct FlowMeta {
     /// A receipt using more than this percentage of its reservation is
     /// reported (`#[flows(report_gas_above = ..)]`).
     pub report_gas_above: u8,
+    /// `#[flow(unprofiled)]` (ADR 0007): planned from the defaults, calls
+    /// are built with their own settings, unchecked, resume receipts share
+    /// unused gas with them, and nothing is logged for profiling.
+    pub unprofiled: bool,
 }
 
 impl FlowMeta {
-    /// The static gas planned for call `i` that `step` resumes from.
-    pub(crate) fn planned_call(&self, step: u16, i: usize) -> near_sdk::Gas {
-        near_sdk::Gas::from_gas(
-            self.gas.get(step as usize).and_then(|g| g.calls.get(i)).copied().unwrap_or(0),
-        )
+    /// The static gas planned for call `i` that `step` resumes from: `None`
+    /// when the flow is unprofiled or the call was never profiled, so its
+    /// settings apply unchecked.
+    pub(crate) fn planned_call(&self, step: u16, i: usize) -> Option<near_sdk::Gas> {
+        self.planned(self.gas.get(step as usize).and_then(|g| g.calls.get(i)).copied().unwrap_or(0))
     }
 
-    /// The static gas planned for `step`'s forwarded call.
-    pub(crate) fn planned_forward(&self, step: u16) -> near_sdk::Gas {
-        near_sdk::Gas::from_gas(self.gas.get(step as usize).map_or(0, |g| g.forward))
+    /// The static gas planned for `step`'s forwarded call, as
+    /// [`FlowMeta::planned_call`].
+    pub(crate) fn planned_forward(&self, step: u16) -> Option<near_sdk::Gas> {
+        self.planned(self.gas.get(step as usize).map_or(0, |g| g.forward))
+    }
+
+    /// A profiled bound is never 0: 0 is "never profiled". A profiling build
+    /// observes settings rather than enforcing the bounds it is replacing.
+    fn planned(&self, gas: u64) -> Option<near_sdk::Gas> {
+        self.checks_settings().then_some(()).filter(|_| gas > 0).map(|_| near_sdk::Gas::from_gas(gas))
+    }
+
+    fn checks_settings(&self) -> bool {
+        !self.unprofiled && !PROFILE
+    }
+
+    /// The NEP-264 weight of a resume receipt. A profiled resume step's
+    /// static gas covers the rest of its path; an unprofiled one's covers
+    /// only the defaults, so it shares unused gas with the calls (ADR 0007).
+    pub fn resume_weight(&self) -> u64 {
+        if self.unprofiled {
+            config::UNPROFILED_RESUME_WEIGHT
+        } else {
+            config::RESUME_WEIGHT
+        }
     }
 
     /// The continuation for `step`, whose resume receipt gets `reserve` gas.
@@ -587,8 +596,12 @@ struct StepState {
     meta: &'static FlowMeta,
     step: u16,
     trace: String,
-    /// The gas hint of each call detached so far (0: none).
-    detached_hints: Vec<u64>,
+    /// The step's own `gas_hint!`s, summed, and `gas_override!`s, for
+    /// profiling.
+    hint: u64,
+    exact: Option<u64>,
+    /// What each call detached so far asks for, for profiling.
+    detached_settings: Vec<(u64, bool)>,
     /// What creating the calls detached so far charged the receipt, as
     /// measured: a detached `Promise` is dropped, and its receipt created, at
     /// once.
@@ -679,7 +692,9 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
             meta,
             step: cont.step,
             trace: cont.trace.clone(),
-            detached_hints: Vec::new(),
+            hint: 0,
+            exact: None,
+            detached_settings: Vec::new(),
             detached_gas: 0,
         })
     });
@@ -704,18 +719,43 @@ pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
 pub const PROFILE: bool = cfg!(feature = "profile");
 
 fn log_tag(meta: &FlowMeta, kind: &str, step: u16, fields: &str) {
+    // No lockfile bounds to write, and `--check` would fail on them.
+    if meta.unprofiled {
+        return;
+    }
     env::log_str(&format!("near-flow-profile: {} {} {kind} {step}{fields}", meta.package, meta.name));
 }
 
 fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
-    let gas = meta.gas.get(step as usize);
-    let layout = gas.map_or(0, |g| g.layout);
-    let hint = gas.map_or(0, |g| g.hint);
-    log_tag(meta, kind, step, &format!(" layout={layout:016x} hint={hint}"));
+    let layout = meta.gas.get(step as usize).map_or(0, |g| g.layout);
+    log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
 
-fn hint_gas(p: &Pending) -> u64 {
-    p.hint.map_or(0, |g| g.as_gas())
+/// `gas_hint!`: adds to the current step's floor, for profiling.
+pub fn step_gas_hint(gas: near_sdk::Gas) {
+    CURRENT_STEP.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.hint = s.hint.saturating_add(gas.as_gas());
+        }
+    });
+}
+
+/// `gas_override!`: adds to the current step's exact gas, for profiling.
+pub fn step_gas_override(gas: near_sdk::Gas) {
+    CURRENT_STEP.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.exact = Some(s.exact.unwrap_or(0).saturating_add(gas.as_gas()));
+        }
+    });
+}
+
+/// Settings as tag fields: what each asks for, and which are overrides.
+fn settings_fields(name: &str, settings: &[(u64, bool)]) -> String {
+    format!(
+        " {name}_hints={} {name}_exact={}",
+        joined(settings.iter().map(|s| s.0)),
+        joined(settings.iter().enumerate().filter(|(_, s)| s.1).map(|(i, _)| i))
+    )
 }
 
 fn joined<T: ToString>(items: impl Iterator<Item = T>) -> String {
@@ -727,23 +767,27 @@ fn joined<T: ToString>(items: impl Iterator<Item = T>) -> String {
 /// forwarded call.
 fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward: Option<&Pending>) {
     let mut fields = format!(
-        " detached={} detached_hints={}",
-        step.detached_hints.len(),
-        joined(step.detached_hints.iter())
+        " hint={} exact={} detached={}{}",
+        step.exact.unwrap_or(step.hint),
+        u8::from(step.exact.is_some()),
+        step.detached_settings.len(),
+        settings_fields("detached", &step.detached_settings)
     );
     if let Some(next) = next {
+        let settings: Vec<(u64, bool)> = calls.iter().map(Pending::setting).collect();
         fields.push_str(&format!(
-            " next={next} calls={} prebuilt={} call_hints={}",
+            " next={next} calls={} prebuilt={}{}",
             calls.len(),
             joined(calls.iter().enumerate().filter(|(_, p)| p.prebuilt()).map(|(i, _)| i)),
-            joined(calls.iter().map(hint_gas))
+            settings_fields("call", &settings)
         ));
     }
     if let Some(p) = forward {
+        let (ask, exact) = p.setting();
         fields.push_str(&format!(
-            " forward=1 forward_prebuilt={} forward_hint={}",
+            " forward=1 forward_prebuilt={} forward_hint={ask} forward_exact={}",
             u8::from(p.prebuilt()),
-            hint_gas(p)
+            u8::from(exact)
         ));
     }
     log_tag(step.meta, "schedule", step.step, &fields);
@@ -752,7 +796,7 @@ fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward:
 /// The gas planned for the forwarded call of the step that ended last, if
 /// it was a flow step.
 fn planned_forward() -> Option<near_sdk::Gas> {
-    with_ended_step(|s| s.meta.planned_forward(s.step))
+    with_ended_step(|s| s.meta.planned_forward(s.step)).flatten()
 }
 
 /// A flow's forwarded call, built in the receipt of the step that ended last.
@@ -768,23 +812,6 @@ fn build_forward(p: Pending) -> Promise {
 fn log_ended_step() {
     if PROFILE {
         with_ended_step(|s| log_schedule(s, None, &[], None));
-    }
-}
-
-/// `gas_hint`'s floor: the profiled bound, raised to the hint; the hint
-/// alone, or `default`, when unprofiled.
-pub const fn gas_floor(profiled: Option<u64>, hint: Option<u64>, default: u64) -> u64 {
-    match (profiled, hint) {
-        (Some(p), Some(h)) => {
-            if p > h {
-                p
-            } else {
-                h
-            }
-        }
-        (Some(p), None) => p,
-        (None, Some(h)) => h,
-        (None, None) => default,
     }
 }
 
@@ -995,7 +1022,10 @@ fn report_usage(meta: &FlowMeta, r: Reporting, children: u64, own_rest: u64) {
         .saturating_sub(detached)
         .saturating_add(own_rest)
         .saturating_add(state_write);
-    let room = r.reserve.saturating_sub(children).saturating_sub(detached);
+    // An unprofiled resume receipt has its share of unused gas on top of its
+    // reservation: what it was given is what it can run out of.
+    let reserve = if meta.unprofiled { env::prepaid_gas().as_gas() } else { r.reserve };
+    let room = reserve.saturating_sub(children).saturating_sub(detached);
     if let Some(line) = usage_report(meta, || format!("step {}", r.step), used, room) {
         note(line);
     }
@@ -1091,8 +1121,11 @@ fn schedule_step(
         // A `Promise` creates its receipt when dropped, after this report:
         // the calls, the resume and finalizer receipts, their static gas,
         // and returning the finalizer are all still to come.
-        let calls_gas: u64 =
-            calls.iter().enumerate().map(|(i, p)| call_cost(p, meta.planned_call(next.step, i))).sum();
+        let calls_gas: u64 = calls
+            .iter()
+            .enumerate()
+            .map(|(i, p)| call_cost(p, meta.planned_call(next.step, i).unwrap_or_default()))
+            .sum();
         let resume_len = (resume_args.len() as u64) + MAX_REPORT_NOTE;
         let deps = next.caps.len().max(1) as u64;
         let children = calls_gas
@@ -1107,15 +1140,14 @@ fn schedule_step(
             resume_args = encode(&next);
         }
     }
-    let mut calls =
-        calls.into_iter().enumerate().map(|(i, p)| p.build_in(Some(meta.planned_call(next.step, i))));
+    let mut calls = calls.into_iter().enumerate().map(|(i, p)| p.build_in(meta.planned_call(next.step, i)));
     // An empty `join_at_most` resumes at once.
     let joined = calls.next().map(|first| calls.fold(first, Promise::and));
     let resume = own_call(
         meta.resume_method,
         resume_args,
         near_sdk::Gas::from_gas(next.reserve),
-        config::RESUME_WEIGHT,
+        meta.resume_weight(),
     );
     let finalize = own_call(meta.finalize_method, finalize_args, near_sdk::Gas::from_gas(finalize_gas), 0);
     match joined {
@@ -1364,23 +1396,28 @@ pub fn reject_now() -> ! {
 /// Schedules a detached call (recorded by the tester). In flow code it gets
 /// at least the gas profiled for its position in the step.
 pub(crate) fn detach(p: Pending) {
-    let hint = hint_gas(&p);
+    let setting = p.setting();
     // The plan is per call written in the step, the floor per call made, in
     // the order profiling saw them; the two differ when branches or loops
     // detach. So any detached call may ask for up to the step's largest plan.
     let planned = CURRENT_STEP.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
-        let index = s.detached_hints.len();
-        s.detached_hints.push(hint);
+        let index = s.detached_settings.len();
+        s.detached_settings.push(setting);
+        if !s.meta.checks_settings() {
+            return None;
+        }
         let plans = s.meta.gas.get(s.step as usize).map_or(&[][..], |g| g.detached);
         let floor = plans.get(index).copied().unwrap_or(0);
         let cap = plans.iter().copied().max().unwrap_or(0);
         Some((near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
     });
     let p = match planned {
-        Some((floor, cap)) => p.build_within(floor, cap),
-        None => p.build_in(None),
+        // Never profiled (0), or an unprofiled flow: the call's own settings
+        // apply.
+        Some((floor, cap)) if cap > near_sdk::Gas::from_gas(0) => p.build_within(floor, cap),
+        _ => p.build_in(None),
     };
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {

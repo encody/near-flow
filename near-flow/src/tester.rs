@@ -161,11 +161,7 @@ fn capture(p: Promise) -> CallInfo {
 /// As `schedule_step` builds them on chain: with the gas reserved for them,
 /// panicking for a setting above it that `#[flows]` didn't see.
 fn capture_all(meta: &FlowMeta, next_step: u16, calls: Vec<Pending>) -> Vec<CallInfo> {
-    calls
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| capture(p.build_in(Some(meta.planned_call(next_step, i)))))
-        .collect()
+    calls.into_iter().enumerate().map(|(i, p)| capture(p.build_in(meta.planned_call(next_step, i)))).collect()
 }
 
 pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
@@ -185,7 +181,7 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
         }
         Outcome::Forward(p, exit) => {
             let forward = handle.meta.planned_forward(0);
-            (RunState::Finished(RunOutcome::Forwarded(capture(p.build_in(Some(forward))))), None, exit)
+            (RunState::Finished(RunOutcome::Forwarded(capture(p.build_in(forward)))), None, exit)
         }
     };
     let mut line = format!("started at {}, {}", handle.meta.entry, describe_end(handle.meta, &state, exit));
@@ -446,10 +442,9 @@ fn state_from_result(meta: &FlowMeta, step: u16, result: StepResult) -> (RunStat
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, 0)
         }
-        StepResult::Forward(p, exit) => (
-            RunState::Finished(RunOutcome::Forwarded(capture(p.build_in(Some(meta.planned_forward(step)))))),
-            exit,
-        ),
+        StepResult::Forward(p, exit) => {
+            (RunState::Finished(RunOutcome::Forwarded(capture(p.build_in(meta.planned_forward(step))))), exit)
+        }
         StepResult::Done(v, exit) => (RunState::Finished(RunOutcome::Done(v)), exit),
         StepResult::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), exit),
     }
