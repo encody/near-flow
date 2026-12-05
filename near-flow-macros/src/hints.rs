@@ -19,13 +19,10 @@ pub struct CallGas {
 }
 
 impl CallGas {
+    /// Whether a setting stands in for a measurement: `.gas(..)` counts too,
+    /// since the plan reserves it.
     pub fn is_set(&self) -> bool {
-        self.hint.is_some() || self.exact.is_some()
-    }
-
-    /// Any setting, `.gas(..)` included.
-    pub fn any(&self) -> bool {
-        self.is_set() || self.fixed.is_some()
+        self.hint.is_some() || self.exact.is_some() || self.fixed.is_some()
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
@@ -40,7 +37,13 @@ enum Setting {
     Fixed,
 }
 
+/// The setting `m` makes, if any. A method called on the interface's
+/// constructor (`ext_meter::ext_awaitable(acc).gas(..)`) is the callee's
+/// own method, whatever its name: settings come after it.
 fn setting(m: &syn::ExprMethodCall) -> Option<Setting> {
+    if matches!(&*m.receiver, Expr::Call(_)) {
+        return None;
+    }
     match m.method.to_string().as_str() {
         "gas_hint" => Some(Setting::Hint),
         "gas_override" => Some(Setting::Exact),
@@ -86,7 +89,7 @@ pub fn join_item_gas(operand: &Expr) -> CallGas {
     impl<'ast> Visit<'ast> for Finder {
         fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
             let gas = call_gas(tail(&c.body));
-            if self.found.is_none() && gas.any() {
+            if self.found.is_none() && gas.is_set() {
                 self.found = Some(gas);
             }
             self.closures += 1;

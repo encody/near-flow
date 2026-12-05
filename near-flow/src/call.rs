@@ -425,19 +425,29 @@ impl Pending {
     /// setting above `planned` is one `#[flows]` didn't see; attaching it
     /// would take gas the rest of the flow is counting on.
     pub(crate) fn build_in(self, planned: Option<Gas>) -> Promise {
-        let Some(planned) = planned else { return self.build_with_min_gas(Gas::from_gas(0)) };
-        let asked = self.static_gas(planned);
-        if asked > planned {
+        match planned {
+            Some(planned) => self.build_within(planned, planned),
+            None => self.build_with_min_gas(Gas::from_gas(0)),
+        }
+    }
+
+    /// Built in a flow step with at least `floor` static gas. A gas setting
+    /// above `cap`, the most the flow reserved for any call it could be, is
+    /// one `#[flows]` didn't see; attaching it would take gas the rest of the
+    /// flow is counting on.
+    pub(crate) fn build_within(self, floor: Gas, cap: Gas) -> Promise {
+        let asked = self.static_gas(floor);
+        if asked > cap {
             near_sdk::env::panic_str(&format!(
                 "near-flow: call to {} asks for {} gas but its flow reserved {}: write `.gas(..)`, \
                  `.gas_hint(..)` or `.gas_override(..)` in the awaited, forwarded or detached expression \
                  itself, so that `#[flows]` counts it",
                 self.label(),
                 asked.as_gas(),
-                planned.as_gas()
+                cap.as_gas()
             ));
         }
-        self.build_with_min_gas(planned)
+        self.build_with_min_gas(floor)
     }
 
     pub(crate) fn prebuilt(&self) -> bool {

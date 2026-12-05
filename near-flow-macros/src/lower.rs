@@ -993,17 +993,32 @@ fn body_bindings(body: &syn::Block) -> Vec<String> {
     f.0
 }
 
-/// A statement that panics: `panic!` and its kin, `env::panic_str`,
-/// `env::abort` or `process::abort`. Functions are matched by their last two
-/// path segments, so a contract's own `abort` doesn't count.
+/// A statement that panics: `panic!` and its kin, or near-sdk's or std's
+/// panicking functions by path (`env::panic_str`, `env::abort`,
+/// `process::abort`, an imported `panic_str`), so that a contract's own
+/// `abort` doesn't count.
 fn panics(stmt: &Stmt) -> bool {
+    panicking(stmt, true)
+}
+
+/// [`panics`], or with `known` false, a call to any function named
+/// `panic_str` or `abort`, as [`diverges`] has always taken them.
+fn panicking(stmt: &Stmt, known: bool) -> bool {
     match stmt {
         Stmt::Expr(Expr::Macro(m), _) => panicking_macro(&m.mac),
         Stmt::Expr(Expr::Call(c), _) => {
             let Expr::Path(p) = &*c.func else { return false };
             let names: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
-            matches!(names.as_slice(), [.., m, f]
-                if m == "env" && (f == "panic_str" || f == "abort") || m == "process" && f == "abort")
+            match names.as_slice() {
+                [.., m, f]
+                    if m == "env" && (f == "panic_str" || f == "abort") || m == "process" && f == "abort" =>
+                {
+                    true
+                }
+                [f] if f == "panic_str" => true,
+                [.., f] => !known && (f == "panic_str" || f == "abort"),
+                [] => false,
+            }
         }
         Stmt::Macro(m) => panicking_macro(&m.mac),
         _ => false,
@@ -1055,11 +1070,13 @@ fn may_leave_stmt(stmt: &Stmt) -> bool {
 }
 
 /// Whether a statement obviously diverges (`return`, `break`, `continue`,
-/// `panic!`-like macros, `env::panic_str`).
+/// `panic!`-like macros, `panic_str` and `abort`). Code after one isn't
+/// lowered, so a call that returns after all fails to type-check rather
+/// than going unmeasured.
 fn diverges(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Expr(Expr::Return(_) | Expr::Break(_) | Expr::Continue(_), Some(_)) => true,
-        Stmt::Expr(_, Some(_)) | Stmt::Macro(_) => panics(stmt),
+        Stmt::Expr(_, Some(_)) | Stmt::Macro(_) => panicking(stmt, false),
         _ => false,
     }
 }

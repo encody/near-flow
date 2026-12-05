@@ -247,8 +247,8 @@ pub struct Plan {
     /// Every override of an item the lockfile measured: the build warns when
     /// one is below the measurement.
     pub override_checks: Vec<OverrideCheck>,
-    /// Awaited, forwarded and detached calls with no `.gas_hint(..)` or
-    /// `.gas_override(..)`.
+    /// Awaited, forwarded and detached calls with no `.gas(..)`,
+    /// `.gas_hint(..)` or `.gas_override(..)`.
     pub unset_calls: usize,
 }
 
@@ -859,6 +859,10 @@ mod tests {
             p.gaps,
             ["step 1's finalizer (which takes no gas setting: profile it)", "step 1's forwarded call"]
         );
+        // near-sdk's `.gas(..)` is reserved, so it stands in too.
+        g[1].forwards[0].fixed = Some(syn::parse_quote!(Gas::from_tgas(25)));
+        let p = plan("f", &g, &[], Some(Some(&flow)));
+        assert_eq!(p.gaps, ["step 1's finalizer (which takes no gas setting: profile it)"]);
     }
 
     #[test]

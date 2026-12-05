@@ -1365,15 +1365,23 @@ pub fn reject_now() -> ! {
 /// at least the gas profiled for its position in the step.
 pub(crate) fn detach(p: Pending) {
     let hint = hint_gas(&p);
-    let min = CURRENT_STEP.with(|s| {
+    // The plan is per call written in the step, the floor per call made, in
+    // the order profiling saw them; the two differ when branches or loops
+    // detach. So any detached call may ask for up to the step's largest plan.
+    let planned = CURRENT_STEP.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         let index = s.detached_hints.len();
         s.detached_hints.push(hint);
-        let min = s.meta.gas.get(s.step as usize).and_then(|g| g.detached.get(index).copied()).unwrap_or(0);
-        Some(near_sdk::Gas::from_gas(min))
+        let plans = s.meta.gas.get(s.step as usize).map_or(&[][..], |g| g.detached);
+        let floor = plans.get(index).copied().unwrap_or(0);
+        let cap = plans.iter().copied().max().unwrap_or(0);
+        Some((near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
     });
-    let p = p.build_in(min);
+    let p = match planned {
+        Some((floor, cap)) => p.build_within(floor, cap),
+        None => p.build_in(None),
+    };
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {
         return crate::tester::record_detached(p);

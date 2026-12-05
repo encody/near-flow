@@ -239,6 +239,39 @@ impl Lab {
         panic!("after acquiring");
     }
 
+    /// Detached calls whose run-time order differs from where they're
+    /// written: each may ask for its own plan.
+    pub async fn detach_either(&mut self, svc: AccountId, small: bool) -> u8 {
+        if small {
+            ext_svc::ext_awaitable(svc.clone()).put("s".into(), 1).gas_hint(Gas::from_tgas(5)).detach();
+        } else {
+            ext_svc::ext_awaitable(svc.clone()).put("l".into(), 1).gas_hint(Gas::from_tgas(50)).detach();
+        }
+        let n = val(ext_svc::ext_awaitable(svc.clone()).get("n".into()).await);
+        for i in 0..n {
+            ext_svc::ext_awaitable(svc.clone()).put(format!("{i}"), i).gas_hint(Gas::from_tgas(5)).detach();
+        }
+        1
+    }
+
+    /// A branch that ends in a bare (imported) `panic_str` diverges.
+    pub async fn bare_panic(&mut self, svc: AccountId, ok: bool) -> u64 {
+        use near_sdk::env::panic_str;
+        let v = if ok {
+            val(ext_svc::ext_awaitable(svc.clone()).get("v".into()).await)
+        } else {
+            panic_str("not ok");
+        };
+        v + 1
+    }
+
+    /// A flow compiled out: everything `#[flows]` generates for it goes too.
+    #[cfg(any())]
+    pub async fn compiled_out(&mut self, svc: AccountId) -> u64 {
+        near_flow::gas_override!(Gas::from_tgas(1));
+        val(ext_svc::ext_awaitable(svc).get("x".into()).gas_hint(Gas::from_tgas(3)).await)
+    }
+
     /// Gas settings at the cost site.
     pub async fn hinted(&mut self, svc: AccountId) -> u64 {
         near_flow::gas_hint!(Gas::from_tgas(40));
@@ -489,6 +522,28 @@ fn detached_calls_are_recorded() {
     let detached = t.take_detached();
     assert_eq!(detached.len(), 1);
     assert_eq!(detached[0].method, "put");
+}
+
+#[test]
+fn detached_calls_may_ask_for_any_plan_in_their_step() {
+    for small in [true, false] {
+        let mut t = tester();
+        let run = t.start(|c| c.detach_either(svc(), small));
+        assert_eq!(t.take_detached().len(), 1, "small: {small}");
+        run.resolve(0, Ok(json!(3)));
+        t.settle();
+        assert_eq!(t.take_detached().len(), 3);
+        assert_eq!(run.result::<u8>(), Some(1));
+    }
+}
+
+#[test]
+fn a_bare_panic_str_diverges() {
+    let mut t = tester();
+    let run = t.start(|c| c.bare_panic(svc(), true));
+    run.resolve(0, Ok(json!(4)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(5));
 }
 
 #[test]

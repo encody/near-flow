@@ -70,7 +70,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                 ));
             }
         } else if key == "schema_version" {
-            // Only checked here: like every argument, it reaches
+            // Only checked here: like the other arguments, it reaches
             // `SCHEMA_HASH` through `text`.
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
             lit.base10_parse::<u32>()?;
@@ -84,9 +84,19 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             ));
         }
     }
-    args.text = given.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
+    // Thresholds for diagnostics change nothing a continuation resumes, so
+    // they stay out of the schema hash (ADR 0005).
+    args.text = given
+        .iter()
+        .filter(|(k, _)| !DIAGNOSTIC_ARGS.contains(&k.as_str()))
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     Ok(args)
 }
+
+/// `#[flows(..)]` arguments that only tune diagnostics.
+const DIAGNOSTIC_ARGS: [&str; 2] = ["warn_budget_above", "report_gas_above"];
 
 /// The contract crate's `flow-gas.lock`, if it has one, and its path.
 fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>> {
@@ -309,6 +319,15 @@ pub(crate) fn canonical(tokens: TokenStream) -> String {
 
 /// A function that warns, as deprecated code does, when `condition` (a
 /// constant the compiler evaluates) holds.
+/// `items`, each under the flow's `#[cfg(..)]` attributes: one attribute
+/// before several items would gate only the first.
+fn gated(cfgs: &TokenStream, items: TokenStream) -> TokenStream {
+    match syn::parse2::<syn::File>(items.clone()) {
+        Ok(file) => file.items.iter().map(|item| quote!(#cfgs #item)).collect(),
+        Err(_) => quote!(#cfgs #items),
+    }
+}
+
 fn compile_warning(
     name: &proc_macro2::Ident,
     condition: TokenStream,
@@ -459,7 +478,8 @@ fn expand_flow(
         let measured = check.measured;
         let sum = crate::gas::gas_sum(&check.overrides);
         let note = format!(
-            "near-flow: flow `{name}` overrides gas for {} below the {} that {} measured for it",
+            "near-flow: flow `{name}` overrides gas for {} below its {} bound in {} (the worst usage profiled, \
+             plus the margin)",
             check.what,
             crate::gas::tgas(measured),
             near_flow_profile::FILE_NAME
@@ -488,7 +508,7 @@ fn expand_flow(
     ));
     if manual_gas && gas.unset_calls > 0 {
         notes.push(format!(
-            "has {} cross-contract call(s) with no `.gas_hint(..)` or `.gas_override(..)`; with `gas = \"manual\"` \
+            "has {} cross-contract call(s) with no `.gas(..)`, `.gas_hint(..)` or `.gas_override(..)`; with `gas = \"manual\"` \
              they get only leftover gas",
             gas.unset_calls
         ));
@@ -565,6 +585,8 @@ fn expand_flow(
     // `#[cfg(..)]` on a flow applies to everything generated for it.
     let cfgs: Vec<&syn::Attribute> = f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
     let cfgs = quote!(#(#cfgs)*);
+    let [return_check, gas_warning, checks, gap_error, cost_consts] =
+        [return_check, gas_warning, checks, gap_error, cost_consts].map(|items| gated(&cfgs, items));
     let helper = quote_spanned! {span=>
         #cfgs
         const #meta_const: ::near_flow::__private::FlowMeta = ::near_flow::__private::FlowMeta {
@@ -582,19 +604,14 @@ fn expand_flow(
             report_gas_above: #report_gas_above,
         };
 
-        #cfgs
         #return_check
 
-        #cfgs
         #gas_warning
 
-        #cfgs
         #checks
 
-        #cfgs
         #gap_error
 
-        #cfgs
         #cost_consts
 
         #cfgs
@@ -825,6 +842,16 @@ mod tests {
         }
         let ok = quote! { let r = X::at(&t).get().gas_hint(Gas::from_tgas(MAX)).await; Ok(a) };
         assert!(!expand_err(ok).contains("can't use"));
+        let callee_method = quote! { let r = ext_meter::ext_awaitable(t).gas(a).await; Ok(a) };
+        assert!(!expand_err(callee_method).contains("can't use"), "an interface method named `gas`");
+    }
+
+    /// A flow's `#[cfg(..)]` goes on every item generated for it.
+    #[test]
+    fn every_generated_item_is_gated() {
+        let out =
+            super::gated(&quote!(#[cfg(feature = "x")]), quote! { fn a() {} fn b() {} const C: u64 = 1; });
+        assert_eq!(out.to_string().matches("cfg").count(), 3, "{out}");
     }
 
     #[test]
@@ -835,6 +862,10 @@ mod tests {
         assert!(err.contains("a percentage, 1 to 100"), "{err}");
         assert!(super::parse_args(quote!(report_gas_above = 101)).is_err());
         assert!(super::parse_args(quote!(warn_budget_above = "x")).is_err());
+        // Diagnostics don't reach the schema hash; other arguments do.
+        let text = |a| super::parse_args(a).unwrap().text;
+        assert_eq!(text(quote!(report_gas_above = 75, warn_budget_above = 200)), text(quote!()));
+        assert_ne!(text(quote!(schema_version = 2, report_gas_above = 75)), text(quote!()));
     }
 
     /// Without a lockfile (this crate has none), every site is a gap: native
