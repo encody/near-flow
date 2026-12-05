@@ -142,7 +142,6 @@ impl G {
 
     fn tokens(&self, names: &Names) -> TokenStream {
         let p = quote!(::near_flow::__private);
-        let gas_sum = |v: &[Expr]| quote!((0u64 #(+ #p::near_sdk::Gas::as_gas(#v))*));
         match self {
             G::Lit(v) => quote!(#v),
             G::Floor { profiled, hints, default } => {
@@ -729,6 +728,12 @@ pub fn plan(flow: &str, edges: &[Edges], loops: &[LoopInfo], lock: Option<Option
         override_checks: planner.override_checks,
         unset_calls,
     }
+}
+
+/// The sum of gas settings, in gas units, saturating: a const overflow is a
+/// hard error, not a plan.
+pub fn gas_sum(v: &[Expr]) -> TokenStream {
+    quote!(0u64 #(.saturating_add(::near_flow::__private::near_sdk::Gas::as_gas(#v)))*)
 }
 
 #[cfg(test)]

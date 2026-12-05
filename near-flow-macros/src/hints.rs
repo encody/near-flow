@@ -3,6 +3,8 @@
 //! `near_flow::gas_hint!(..)` / `near_flow::gas_override!(..)` statements for
 //! a step's own receipt.
 
+use std::collections::BTreeSet;
+
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{Expr, Stmt, Token};
@@ -19,6 +21,15 @@ pub struct CallGas {
 impl CallGas {
     pub fn is_set(&self) -> bool {
         self.hint.is_some() || self.exact.is_some()
+    }
+
+    /// Any setting, `.gas(..)` included.
+    pub fn any(&self) -> bool {
+        self.is_set() || self.fixed.is_some()
+    }
+
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        [&self.hint, &self.exact, &self.fixed].into_iter().flatten()
     }
 }
 
@@ -63,22 +74,62 @@ pub fn call_gas(call: &Expr) -> CallGas {
     }
 }
 
-/// The gas settings on the call a `join_at_most` is built from: the
-/// outermost call chain in its operand that has any, as for any other call.
+/// The gas settings on the calls a `join_at_most` joins: those on the call
+/// a closure in its operand returns (`ids.map(|id| svc.get(id).gas_hint(G))`),
+/// or on a call chain written outside closures. Other chains in a closure (a
+/// `.filter(|c| c.gas() > 0)`) aren't the joined call.
 pub fn join_item_gas(operand: &Expr) -> CallGas {
-    struct Finder(Option<CallGas>);
+    struct Finder {
+        found: Option<CallGas>,
+        closures: usize,
+    }
     impl<'ast> Visit<'ast> for Finder {
+        fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+            let gas = call_gas(tail(&c.body));
+            if self.found.is_none() && gas.any() {
+                self.found = Some(gas);
+            }
+            self.closures += 1;
+            syn::visit::visit_expr_closure(self, c);
+            self.closures -= 1;
+        }
         fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-            if self.0.is_none() && setting(m).is_some() {
-                self.0 = Some(call_gas(&Expr::MethodCall(m.clone())));
+            if self.found.is_none() && self.closures == 0 && setting(m).is_some() {
+                self.found = Some(call_gas(&Expr::MethodCall(m.clone())));
                 return;
             }
             syn::visit::visit_expr_method_call(self, m);
         }
     }
-    let mut finder = Finder(None);
+    let mut finder = Finder { found: None, closures: 0 };
     finder.visit_expr(operand);
-    finder.0.unwrap_or_default()
+    finder.found.unwrap_or_default()
+}
+
+/// The value an expression ends with: a block's tail.
+fn tail(e: &Expr) -> &Expr {
+    match e {
+        Expr::Block(b) => match b.block.stmts.last() {
+            Some(Stmt::Expr(e, None)) => tail(e),
+            _ => e,
+        },
+        _ => e,
+    }
+}
+
+/// An error for a gas setting that uses one of `runtime`, the flow's own
+/// bindings: settings are planned into constants, where those don't exist.
+pub fn runtime_use(setting: &Expr, runtime: &BTreeSet<String>) -> Option<syn::Error> {
+    let uses = crate::analysis::uses_in_stmts(&[Stmt::Expr(setting.clone(), None)]);
+    let name = uses.intersection(runtime).next()?;
+    Some(syn::Error::new_spanned(
+        setting,
+        format!(
+            "near-flow: gas settings are planned at compile time, so this one can't use `{name}`, \
+             a value the flow has only at run time; write a constant (for `join_at_most`, the most \
+             any of its calls needs)"
+        ),
+    ))
 }
 
 /// The bound `N` of an awaited `join_at_most::<N, _>(..)`: `None` for other

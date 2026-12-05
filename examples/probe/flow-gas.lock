@@ -5,17 +5,17 @@ version = 2
 
 [flows.balances_at_once.steps.0]
 layout = "3678288635299553"
-receipt = 6115931739928
+receipt = 6116235830546
 
 [flows.balances_at_once.steps.1]
 layout = "583244ce40d0455c"
 receipt = 3209926795361
 finalize = 2327075739361
-calls = [2399124260191, 2399124260191, 2399124260191, 2399124260191, 2399124260191]
+calls = [2399045275615, 2399045275615, 2399045275615, 2399045275615, 2399045275615]
 
 [flows.balances_except.steps.0]
 layout = "0bbebaeb758df0cf"
-receipt = 4355517696990
+receipt = 4355609845662
 
 [flows.balances_except.steps.2]
 layout = "a511122f35f4eb84"
@@ -25,28 +25,28 @@ calls = [2386918513712]
 
 [flows.balances_in_turn.steps.0]
 layout = "a495ff02a5d9955b"
-receipt = 4380366328875
+receipt = 4380182031531
 
 [flows.balances_in_turn.steps.2]
 layout = "b76ed977539f439c"
 receipt = 4168425580452
 finalize = 2327075739361
-calls = [2399124260191]
+calls = [2399045275615]
 
 [flows.read_then_forward.steps.0]
 layout = "8137089fe8203e87"
-receipt = 4320464848060
+receipt = 4320510922396
 
 [flows.read_then_forward.steps.1]
 layout = "7c5e17adc1a42095"
 receipt = 3827529040683
 finalize = 2668957924001
-calls = [2399124260191]
-forward = 2399124260191
+calls = [2399045275615]
+forward = 2399045275615
 
 [flows.reported_failure.steps.0]
 layout = "e862d1c4d3b1c8b6"
-receipt = 4308598174853
+receipt = 4308621212021
 
 [flows.reported_failure.steps.1]
 layout = "d5c27ade5996543a"
@@ -56,7 +56,7 @@ calls = [2379350104814]
 
 [flows.reported_forward.steps.0]
 layout = "d2affdb0ae8bf56d"
-receipt = 4314937066823
+receipt = 4314914029655
 
 [flows.reported_forward.steps.1]
 layout = "74dfad93e07e51e7"
@@ -67,7 +67,7 @@ forward = 2498485994839
 
 [flows.reported_reads.steps.0]
 layout = "57c0f150bc3efc8d"
-receipt = 4279071423928
+receipt = 4279232684104
 
 [flows.reported_reads.steps.1]
 layout = "bfa26da06f43ea78"
@@ -77,13 +77,13 @@ calls = [2379350104814]
 
 [flows.reported_reads.steps.2]
 layout = "59a0c19fb627fb64"
-receipt = 3407934558291
+receipt = 3407932090023
 finalize = 2337249640145
 calls = [2379350104814]
 
 [flows.reserve_and_check.steps.0]
 layout = "cb3b63682ce1e6ea"
-receipt = 4626106423671
+receipt = 4626221609511
 
 [flows.reserve_and_check.steps.1]
 layout = "978abb1964e16a46"
@@ -93,22 +93,22 @@ calls = [2387078536687]
 
 [flows.three_reads.steps.0]
 layout = "00ffc19f50d6cc54"
-receipt = 4309618370735
+receipt = 4309848742415
 
 [flows.three_reads.steps.1]
 layout = "fcd1c93e59bdb32d"
 receipt = 4115806940947
 finalize = 2323657831718
-calls = [2399124260191]
+calls = [2399045275615]
 
 [flows.three_reads.steps.2]
 layout = "c8879281de89869d"
 receipt = 4113708299981
 finalize = 2273281712120
-calls = [2399124260191]
+calls = [2399045275615]
 
 [flows.three_reads.steps.3]
 layout = "94d7f491abd976b2"
 receipt = 3031795253943
 finalize = 2273281712120
-calls = [2399124260191]
+calls = [2399045275615]

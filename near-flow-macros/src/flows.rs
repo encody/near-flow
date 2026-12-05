@@ -457,7 +457,7 @@ fn expand_flow(
     let mut checks = TokenStream::new();
     for (i, check) in gas.override_checks.iter().enumerate() {
         let measured = check.measured;
-        let sum = check.overrides.iter().map(|e| quote!(+ ::near_flow::__private::near_sdk::Gas::as_gas(#e)));
+        let sum = crate::gas::gas_sum(&check.overrides);
         let note = format!(
             "near-flow: flow `{name}` overrides gas for {} below the {} that {} measured for it",
             check.what,
@@ -467,7 +467,7 @@ fn expand_flow(
         let at = check.overrides[0].span();
         checks.extend(compile_warning(
             &format_ident!("__flow_{}_override_{}", name, i),
-            quote_spanned!(at=> (0u64 #(#sum)*) < #measured),
+            quote_spanned!(at=> #sum < #measured),
             &note,
             at,
         ));
@@ -767,6 +767,64 @@ mod tests {
         assert!(!step_panics("if a.is_ok() { return Ok(1); } panic!()"));
         assert!(!step_panics("leave_early!(a); panic!()"), "a macro may expand to `return`");
         assert!(!step_panics("{ panic!() }"), "only the step's own statements count");
+        assert!(step_panics("near_sdk::env::abort()"));
+        assert!(step_panics("std::process::abort()"));
+        assert!(!step_panics("Self::abort(self, 1); Ok(1)"), "a contract's own `abort` returns");
+        assert!(!step_panics("orders::abort(&mut o); Ok(1)"));
+    }
+
+    /// A loop head that panics in its body can still leave the loop first,
+    /// at its bound or condition, so it isn't a receipt that only panics.
+    #[test]
+    fn a_loop_head_can_leave_before_its_body_panics() {
+        let f = "pub async fn f(&mut self, t: AccountId) -> Result<u64, String> {
+            let mut a = X::at(&t).go().await;
+            #[max_iterations(3)]
+            while a.is_err() {
+                panic!(\"no\");
+                a = X::at(&t).go().await;
+            }
+            Ok(1)
+        }";
+        assert!(lowered(f, 0).edges.iter().all(|e| !e.panics));
+    }
+
+    /// `join_at_most` plans one gas setting for all its calls: the one on
+    /// the call its closure returns.
+    #[test]
+    fn join_settings_come_from_the_joined_call() {
+        let hint = |item: &str| {
+            let e: syn::Expr = syn::parse_str(&format!("join_at_most::<3, _>({item})")).unwrap();
+            crate::hints::join_item_gas(&e).hint.map(|h| quote::ToTokens::to_token_stream(&h).to_string())
+        };
+        assert_eq!(hint("ks.map(|k| X::at(&t).get(k).gas_hint(G))").as_deref(), Some("G"));
+        assert_eq!(hint("ks.map(|k| { let c = X::at(&t); c.get(k).gas_hint(G) })").as_deref(), Some("G"));
+        assert_eq!(hint("ks.filter(|| c.gas(1) > 0).map(|k| X::at(&t).get(k))"), None, "not the joined call");
+    }
+
+    /// Gas settings are planned into constants, so they can't use what the
+    /// flow binds at run time.
+    #[test]
+    fn gas_settings_cant_use_runtime_values() {
+        for (body, name) in [
+            (
+                quote! { let r = join_at_most::<3, _>(ks.map(|k| X::at(&t).get(k).gas_hint(Gas::from_tgas(k.len() as u64)))).await; Ok(a) },
+                "k",
+            ),
+            (
+                quote! { let r = join_at_most::<3, _>(ks.map(|k| { let n = k.len() as u64; X::at(&t).get(k).gas(Gas::from_tgas(n)) })).await; Ok(a) },
+                "n",
+            ),
+            (quote! { let r = X::at(&t).get().gas_hint(Gas::from_tgas(a)).await; Ok(a) }, "a"),
+            (quote! { let g = Gas::from_tgas(5); X::at(&t).go().gas_override(g).detach(); Ok(a) }, "g"),
+            (quote! { near_flow::gas_hint!(Gas::from_tgas(self.n)); Ok(a) }, "self"),
+            (quote! { let r = X::at(&t).get().gas(my_gas!(a)).await; Ok(a) }, "a"),
+        ] {
+            let err = expand_err(body);
+            assert!(err.contains(&format!("can't use `{name}`")), "{name}: {err}");
+        }
+        let ok = quote! { let r = X::at(&t).get().gas_hint(Gas::from_tgas(MAX)).await; Ok(a) };
+        assert!(!expand_err(ok).contains("can't use"));
     }
 
     #[test]

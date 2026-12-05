@@ -92,6 +92,15 @@ pub struct Edges {
     pub code: String,
 }
 
+impl Edges {
+    /// Every gas setting written in the segment or on the calls it resumes
+    /// from.
+    fn settings(&self) -> impl Iterator<Item = &Expr> {
+        let calls = self.forwards.iter().chain(&self.calls).chain([&self.join_call]).chain(&self.detached);
+        self.hints.iter().chain(&self.overrides).chain(calls.flat_map(CallGas::exprs))
+    }
+}
+
 /// A loop containing `.await`, split into segments.
 pub struct LoopInfo {
     /// The segment that checks the bound and starts each iteration.
@@ -756,7 +765,9 @@ impl<'a> Lowerer<'a> {
         let back = Cont::Join { label: head_label, bind: None, inputs: head_inputs };
         // The next iteration needs only what the head restores.
         let carried: BTreeSet<String> = input_names.into_iter().collect();
-        code.extend(self.lower_segment(head, body.stmts, &mut body_scope, &back, &carried));
+        // Not `lower_segment`: the head's bound and condition checks can leave
+        // the loop before its body panics.
+        code.extend(self.in_segment(head, |l| l.lower_block(body.stmts, &mut body_scope, &back, &carried)));
         self.loop_stack.pop();
         self.rw.loops.borrow_mut().pop();
         self.segments[head as usize] = Some(Segment { body: code, location: None });
@@ -982,12 +993,18 @@ fn body_bindings(body: &syn::Block) -> Vec<String> {
     f.0
 }
 
-/// A statement that panics: `panic!` and its kin, `env::panic_str`, `abort`.
+/// A statement that panics: `panic!` and its kin, `env::panic_str`,
+/// `env::abort` or `process::abort`. Functions are matched by their last two
+/// path segments, so a contract's own `abort` doesn't count.
 fn panics(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Expr(Expr::Macro(m), _) => panicking_macro(&m.mac),
-        Stmt::Expr(Expr::Call(c), _) => matches!(&*c.func, Expr::Path(p)
-            if p.path.segments.last().is_some_and(|s| s.ident == "panic_str" || s.ident == "abort")),
+        Stmt::Expr(Expr::Call(c), _) => {
+            let Expr::Path(p) = &*c.func else { return false };
+            let names: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            matches!(names.as_slice(), [.., m, f]
+                if m == "env" && (f == "panic_str" || f == "abort") || m == "process" && f == "abort")
+        }
         Stmt::Macro(m) => panicking_macro(&m.mac),
         _ => false,
     }
@@ -1169,7 +1186,7 @@ pub fn lower(
 
     let forwards = rw.forwards.borrow();
     let jumps = rw.jumps.borrow();
-    let edges = l
+    let edges: Vec<Edges> = l
         .edges
         .iter()
         .enumerate()
@@ -1221,5 +1238,29 @@ pub fn lower(
             body: (b.head..=b.body_end).collect(),
         })
         .collect();
+    let runtime = flow_bindings(params, body);
+    crate::analysis::combine(
+        edges
+            .iter()
+            .flat_map(Edges::settings)
+            .filter_map(|e| crate::hints::runtime_use(e, &runtime))
+            .collect(),
+    )?;
     Ok(Lowered { loops, segments, edges, witnesses, join_consts, bounds: l.bounds })
+}
+
+/// Every name a flow binds at run time: `self`, its parameters, and the
+/// variables its body binds, in closures too.
+fn flow_bindings(params: &[Param], body: &syn::Block) -> BTreeSet<String> {
+    struct Finder(BTreeSet<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_pat(&mut self, p: &'ast Pat) {
+            self.0.extend(pattern_bindings(p).into_iter().map(|b| b.ident.to_string()));
+        }
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut f = Finder(params.iter().map(|p| p.ident.to_string()).collect());
+    f.0.insert("self".to_owned());
+    syn::visit::Visit::visit_block(&mut f, body);
+    f.0
 }

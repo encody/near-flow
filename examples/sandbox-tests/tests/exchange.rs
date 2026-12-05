@@ -310,9 +310,9 @@ async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
     assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
     let lines = logs(&res);
     // A resume step's report starts its line's text or follows another note
-    // in it; a finalizer's says so.
+    // in it (after `, ` with tracing, `; ` without); a finalizer's says so.
     let reported = |lines: &[String], what: &str| {
-        let at = [format!(": {what} used"), format!(", {what} used")];
+        let at = [": ", ", ", "; "].map(|sep| format!("{sep}{what} used"));
         lines
             .iter()
             .any(|l| at.iter().any(|a| l.contains(a.as_str())) && l.contains("reserved for its own code"))

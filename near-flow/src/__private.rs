@@ -589,8 +589,9 @@ struct StepState {
     trace: String,
     /// The gas hint of each call detached so far (0: none).
     detached_hints: Vec<u64>,
-    /// The static gas and fees of the calls detached so far, which a detached
-    /// `Promise`, dropped at once, has already been charged.
+    /// What creating the calls detached so far charged the receipt, as
+    /// measured: a detached `Promise` is dropped, and its receipt created, at
+    /// once.
     detached_gas: u64,
 }
 
@@ -971,9 +972,12 @@ fn usage_report(meta: &FlowMeta, what: impl FnOnce() -> String, used: u64, room:
 
 /// Reports a resume receipt whose own code came close to the room its
 /// reservation left it: `reserve`, less `children`, the static gas and fees
-/// of the receipts it is yet to create, and less the calls it detached.
-/// Those are known exactly; the code's share is the profiled bound, so this
-/// says how close the code came to it. `own_rest` bounds the receipt's own
+/// of the receipts it is yet to create, and less what the calls it detached
+/// cost, which is measured. `children` leaves out those receipts' method name
+/// and argument bytes, and a promise near-sdk's builder built counts no
+/// static gas, so the room can come a little high: the report errs toward
+/// silence. The code's share is the profiled bound, so this says how close
+/// the code came to it. `own_rest` bounds the receipt's own
 /// work after this point (returning, near-sdk's `STATE` write). Until ADR
 /// 0002 A's regions measure it, the Wasm after this point (encoding the
 /// continuation and `self`, building the promises) isn't counted, so a
@@ -1367,16 +1371,24 @@ pub(crate) fn detach(p: Pending) {
         let index = s.detached_hints.len();
         s.detached_hints.push(hint);
         let min = s.meta.gas.get(s.step as usize).and_then(|g| g.detached.get(index).copied()).unwrap_or(0);
-        let min = near_sdk::Gas::from_gas(min);
-        s.detached_gas += call_cost(&p, min);
-        Some(min)
+        Some(near_sdk::Gas::from_gas(min))
     });
     let p = p.build_in(min);
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {
         return crate::tester::record_detached(p);
     }
+    let before = env::used_gas();
     p.detach();
+    // Dropping it created the receipt: what that charged (static gas and
+    // fees, of a promise near-sdk's builder built too) is measured, not
+    // estimated.
+    let cost = env::used_gas().saturating_sub(before).as_gas();
+    CURRENT_STEP.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.detached_gas += cost;
+        }
+    });
 }
 
 #[cfg(test)]
