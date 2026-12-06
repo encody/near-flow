@@ -11,7 +11,7 @@ use crate::lower::{lower, Param};
 struct Args {
     /// The contract's result length cap (`Option<usize>` tokens).
     cap: TokenStream,
-    /// `gas = "unprofiled"`: every flow is unprofiled, as with
+    /// `unprofiled`: every flow is unprofiled, as with
     /// `#[flow(unprofiled)]`, and there need be no `flow-gas.lock`.
     unprofiled: bool,
     /// A budget above this gives a compile warning: a `Gas` expression,
@@ -26,10 +26,10 @@ struct Args {
     text: String,
 }
 
-const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `gas = \"unprofiled\"`, \
+const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `unprofiled`, \
                              `warn_budget_above = <Gas>`, `report_gas_above = <percent>` or `schema_version = <n>`";
 
-/// `#[flows(max_result_len = N, gas = "unprofiled", warn_budget_above = T,
+/// `#[flows(max_result_len = N, unprofiled, warn_budget_above = T,
 /// report_gas_above = P, schema_version = N)]`, all
 /// optional, each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
@@ -43,9 +43,22 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
         report_gas_above: 90,
         text: String::new(),
     };
-    let parser = syn::punctuated::Punctuated::<syn::MetaNameValue, syn::Token![,]>::parse_terminated;
+    let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
     let mut given = std::collections::BTreeMap::new();
-    for nv in syn::parse::Parser::parse2(parser, attr)? {
+    let mut flag = |path: &syn::Path, key: String, value: String| match given.insert(key.clone(), value) {
+        None => Ok(()),
+        Some(_) => Err(syn::Error::new(path.span(), format!("near-flow: `{key}` is given more than once"))),
+    };
+    for meta in syn::parse::Parser::parse2(parser, attr)? {
+        let nv = match meta {
+            syn::Meta::Path(p) if p.is_ident("unprofiled") => {
+                args.unprofiled = true;
+                flag(&p, "unprofiled".to_owned(), String::new())?;
+                continue;
+            }
+            syn::Meta::NameValue(nv) => nv,
+            other => return Err(syn::Error::new(other.span(), ARGS_EXPECTED)),
+        };
         let key = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
         // A number counts by its value: `1`, `01` and `1u32` are one version.
         let value = match &nv.value {
@@ -57,16 +70,11 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             let n: usize = lit.base10_parse()?;
             args.cap = quote!(::core::option::Option::Some(#n));
         } else if key == "gas" {
-            let lit: syn::LitStr = syn::parse2(nv.value.to_token_stream())?;
-            let message = match lit.value().as_str() {
-                "unprofiled" => None,
-                "manual" => Some("near-flow: `gas = \"manual\"` is now `gas = \"unprofiled\"` (ADR 0007)"),
-                _ => Some("near-flow: expected `gas = \"unprofiled\"`"),
-            };
-            if let Some(message) = message {
-                return Err(syn::Error::new(lit.span(), message));
-            }
-            args.unprofiled = true;
+            // `gas = "manual"`, and `gas = "unprofiled"` before it was a flag.
+            return Err(syn::Error::new(
+                nv.span(),
+                "near-flow: `gas = ..` is now `unprofiled`: `#[flows(unprofiled)]` (ADR 0007)",
+            ));
         } else if key == "warn_budget_above" {
             let gas = gas_expr(&key, &nv.value)?;
             args.warn_budget_above = (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
@@ -87,12 +95,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
         } else {
             return Err(syn::Error::new(nv.path.span(), ARGS_EXPECTED));
         }
-        if given.insert(key.clone(), value).is_some() {
-            return Err(syn::Error::new(
-                nv.path.span(),
-                format!("near-flow: `{key}` is given more than once"),
-            ));
-        }
+        flag(&nv.path, key, value)?;
     }
     args.text = given
         .iter()
@@ -107,7 +110,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
 /// they stay out of the schema hash (ADR 0005): thresholds for diagnostics,
 /// and how gas is planned, which a continuation carries as its reservation
 /// (ADR 0007).
-const UNHASHED_ARGS: [&str; 3] = ["warn_budget_above", "report_gas_above", "gas"];
+const UNHASHED_ARGS: [&str; 3] = ["warn_budget_above", "report_gas_above", "unprofiled"];
 
 /// A gas argument's value: an expression of type `Gas` the compiler
 /// evaluates, such as `Gas::from_tgas(200)` or a named constant. A bare
@@ -286,7 +289,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             const _: () = ::core::assert!(
                 ::near_flow::__private::PROFILE,
                 "near-flow: this contract has no flow-gas.lock beside its Cargo.toml. Run `cargo near-flow profile`, \
-                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flows(gas = \"unprofiled\")]`."
+                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flows(unprofiled)]`."
             );
         },
     };
@@ -1132,35 +1135,35 @@ mod tests {
     #[test]
     fn flows_arguments_are_in_every_step_hash() {
         let schemas = |attr| schemas(attr, quote! { let _ = X::at(&t).go().await; 1 });
-        let plain = schemas(quote!(gas = "unprofiled"));
-        assert_ne!(plain, schemas(quote!(gas = "unprofiled", max_result_len = 64)));
-        let v1 = schemas(quote!(gas = "unprofiled", schema_version = 1));
+        let plain = schemas(quote!(unprofiled));
+        assert_ne!(plain, schemas(quote!(unprofiled, max_result_len = 64)));
+        let v1 = schemas(quote!(unprofiled, schema_version = 1));
         assert_ne!(plain, v1, "adding a schema version rejects continuations written before");
-        assert_ne!(v1, schemas(quote!(gas = "unprofiled", schema_version = 2)), "so does bumping it");
-        assert_eq!(v1, schemas(quote!(gas = "unprofiled", schema_version = 1)));
+        assert_ne!(v1, schemas(quote!(unprofiled, schema_version = 2)), "so does bumping it");
+        assert_eq!(v1, schemas(quote!(unprofiled, schema_version = 1)));
         // How the arguments are written doesn't count.
-        assert_eq!(v1, schemas(quote!(schema_version = 1, gas = "unprofiled")), "order");
-        assert_eq!(v1, schemas(quote!(gas = "unprofiled", schema_version = 1,)), "a trailing comma");
-        assert_eq!(v1, schemas(quote!(gas = "unprofiled", schema_version = 01)), "leading zeros");
-        assert_eq!(v1, schemas(quote!(gas = "unprofiled", schema_version = 1u32)), "a suffix");
+        assert_eq!(v1, schemas(quote!(schema_version = 1, unprofiled)), "order");
+        assert_eq!(v1, schemas(quote!(unprofiled, schema_version = 1,)), "a trailing comma");
+        assert_eq!(v1, schemas(quote!(unprofiled, schema_version = 01)), "leading zeros");
+        assert_eq!(v1, schemas(quote!(unprofiled, schema_version = 1u32)), "a suffix");
     }
 
     /// Reformatting a flow doesn't change its hashes: they cover its tokens.
     #[test]
     fn formatting_does_not_change_a_flow_hash() {
         let written = schemas(
-            quote!(gas = "unprofiled"),
+            quote!(unprofiled),
             "let x = -1i64; let y = !true && x == -1;\n\n  let _ = X::at(&t).go().await; if y { 1 } else { 2 }"
                 .parse()
                 .unwrap(),
         );
         let packed = schemas(
-            quote!(gas = "unprofiled"),
+            quote!(unprofiled),
             "let x=-1i64;let y=!true&&x==-1;let _=X::at(&t).go().await;if y{1}else{2}".parse().unwrap(),
         );
         assert_eq!(written, packed);
         let changed = schemas(
-            quote!(gas = "unprofiled"),
+            quote!(unprofiled),
             "let x=-1i64;let y=!true&&x==-2;let _=X::at(&t).go().await;if y{1}else{2}".parse().unwrap(),
         );
         assert_ne!(written, changed, "a changed token does");
@@ -1180,9 +1183,7 @@ mod tests {
             err(quote!(version = 1)).contains("`schema_version = <n>`"),
             "an unknown name lists the known ones"
         );
-        for repeated in
-            [quote!(schema_version = 1, schema_version = 2), quote!(gas = "unprofiled", gas = "unprofiled")]
-        {
+        for repeated in [quote!(schema_version = 1, schema_version = 2), quote!(unprofiled, unprofiled)] {
             assert!(err(repeated.clone()).contains("is given more than once"), "{repeated}");
         }
     }
@@ -1215,10 +1216,12 @@ mod tests {
         assert!(err(none(), quote!(#[flow(stored)])).contains("not available yet"));
         assert!(err(none(), quote!(#[flow(unprofiled, unprofiled)])).contains("expected"));
         assert!(err(none(), quote!(#[flow(unprofiled)] #[flow(unprofiled)])).contains("one `#[flow(..)]`"));
-        assert!(err(quote!(gas = "manual"), none()).contains(r#"is now `gas = "unprofiled"`"#));
+        assert!(err(quote!(gas = "manual"), none()).contains("is now `unprofiled`"));
+        assert!(err(quote!(gas = "unprofiled"), none()).contains("is now `unprofiled`"));
+        assert!(err(quote!(unprofiled(true)), none()).contains("expected"));
         // How gas is planned isn't in the schema hash: a continuation
         // carries its reservation.
-        assert_eq!(super::parse_args(quote!(gas = "unprofiled")).unwrap().text, "");
+        assert_eq!(super::parse_args(quote!(unprofiled)).unwrap().text, "");
     }
 
     #[test]

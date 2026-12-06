@@ -227,7 +227,7 @@ pub struct ResultReturnMustBeSpelledOut;
 ///     n: u64,
 /// }
 ///
-/// #[near_flow::flows(gas = "unprofiled")]
+/// #[near_flow::flows(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -250,7 +250,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "unprofiled", warn_budget_above = Gas::from_tgas(1000))]
+/// #[near_flow::flows(unprofiled, warn_budget_above = Gas::from_tgas(1000))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -269,7 +269,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(gas = "unprofiled", warn_budget_above = Gas::from_tgas(1))]
+/// #[near_flow::flows(unprofiled, warn_budget_above = Gas::from_tgas(1))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {

@@ -51,14 +51,14 @@ ADR 0002 B's two fixes for a gap were a test that reaches it or a setting inside
 | 1. Per call | `.gas(..)` or `.gas_hint(..)` (a floor), `.gas_override(..)` (exact) | need 1: callees, profiler bugs |
 | 2. Per step | `gas_hint!`, `gas_override!` | need 1, rarer: the flow's own code |
 | 3. Per flow | `#[flow(unprofiled)]`, `#[flow(unprofiled, min_prepaid_gas = <Gas>)]` | need 2 |
-| 3. Per impl block | `#[flows(gas = "unprofiled")]` | need 2, for a whole contract |
+| 3. Per impl block | `#[flows(unprofiled)]` | need 2, for a whole contract |
 | 4. None | a plain `#[near]` method with near-sdk promises | need 3 |
 
 Levels 1 and 2 work through profiling (A). Level 1 also works in unprofiled flows, where a call's setting is simply its static gas.
 
 ### D. Unprofiled flows
 
-`#[flow(unprofiled)]` on a flow, or `#[flows(gas = "unprofiled")]` for every flow in an impl block, plans the flow without lockfile bounds:
+`#[flow(unprofiled)]` on a flow, or `#[flows(unprofiled)]` for every flow in an impl block, plans the flow without lockfile bounds. The two are one flag, spelled the same way: the impl block's is a default for its flows.
 
 - **Every receipt gets `near_flow::config`'s defaults.** That covers the entry, each resume step, each finalizer, `__flow_reject`, `__flow_wrap` and `__flow_note`.
 - **Calls get what their own settings ask for**, unchecked, and share unused gas by their NEP-264 weight (1 by default), as near-sdk calls do.
@@ -114,5 +114,5 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 ## Rollout
 
 1. A and B: runtime settings, recorded settings in the profiler and the second pass; re-profile the examples.
-2. D, F and G: `#[flow(unprofiled, min_prepaid_gas = ..)]`, `#[flows(gas = "unprofiled")]`, the unprofiled resume weight, and removing `gas = "manual"`, with tests.
+2. D, F and G: `#[flow(unprofiled, min_prepaid_gas = ..)]`, `#[flows(unprofiled)]`, the unprofiled resume weight, and removing `gas = "manual"`, with tests.
 3. Document C, D and E in the README.

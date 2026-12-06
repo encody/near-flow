@@ -188,7 +188,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   A flow that no test reaches, or every flow of a contract without sandbox tests, can opt
   out of profiling: `#[flow(unprofiled)]` on the flow, or
-  `#[near_flow::flows(gas = "unprofiled")]` on the impl block (ADR 0007). Its receipts get
+  `#[near_flow::flows(unprofiled)]` on the impl block (ADR 0007). Its receipts get
   `near_flow::config`'s defaults, its calls the gas their own settings ask for, and its
   resume steps share unused gas with the calls, as a hand-written callback does. Its
   finalizers keep fixed reservations, so locks are always released and a failure always

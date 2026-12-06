@@ -22,7 +22,7 @@ use proc_macro::TokenStream;
 /// - `warn_budget_above = <Gas>`: a flow whose budget is above this gets a
 ///   compile warning (default `Gas::from_tgas(500)`). A `Gas` expression the
 ///   compiler evaluates, such as `Gas::from_tgas(300)` or a named constant.
-/// - `gas = "unprofiled"`: every flow is unprofiled, as with
+/// - `unprofiled`: every flow is unprofiled, as with
 ///   `#[flow(unprofiled)]` below, and the contract needs no `flow-gas.lock`.
 /// - `schema_version = <n>` (a `u32`): adding or changing it makes every
 ///   continuation this impl block's flows wrote before fail instead of
