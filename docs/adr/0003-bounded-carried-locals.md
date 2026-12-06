@@ -119,7 +119,7 @@ With every local bounded, ADR 0002's runtime continuation check can't fire, and 
 
 ### The opt-out
 
-`#[flow::unbounded]` on the `let` that declares a local, or on a flow parameter, removes the bound for that local only. *As implemented*, the mark applies to a name, so a name it marks must be bound once in the flow: shadowing it, or binding it in another branch, is a compile error asking for another name. The macro strips it from the generated entry method, so `#[near]` never sees it. The continuation then keeps ADR 0002's runtime check and its consequence: the flow fails at the `.await` with the step committed. A step carrying an unbounded local still gets ADR 0002's compile warning, so the opt-out stays visible.
+`#[flow(unbounded)]` on the `let` that declares a local, or on a flow parameter, removes the bound for that local only. *As implemented*, the mark applies to a name, so a name it marks must be bound once in the flow: shadowing it, or binding it in another branch, is a compile error asking for another name. The macro strips it from the generated entry method, so `#[near]` never sees it. The continuation then keeps ADR 0002's runtime check and its consequence: the flow fails at the `.await` with the step committed. A step carrying an unbounded local still gets ADR 0002's compile warning, so the opt-out stays visible.
 
 ### Entry arguments
 

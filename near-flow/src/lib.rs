@@ -208,7 +208,7 @@ mod exports {
 /// #[near_flow::flows(unprofiled)]
 /// #[near]
 /// impl C {
-///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow::unbounded] other: String) -> String {
+///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow(unbounded)] other: String) -> String {
 ///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
 ///         format!("{note}{other}")
 ///     }

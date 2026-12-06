@@ -49,10 +49,10 @@ impl Lab {
     pub async fn classify(
         &mut self,
         svc: AccountId,
-        #[flow::unbounded] key: String,
+        #[flow(unbounded)] key: String,
         mode: u8,
     ) -> Result<String, String> {
-        #[flow::unbounded]
+        #[flow(unbounded)]
         let prefix = format!("{key}:");
         let value = match mode {
             0 => ext_svc::ext_awaitable(svc.clone())

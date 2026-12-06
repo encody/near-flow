@@ -43,7 +43,7 @@ pub struct Options<'a> {
     /// `trace_labels` and `trace_notes`, for the continuation's bound.
     pub trace_labels: u8,
     pub trace_notes: u8,
-    /// Locals and parameters marked `#[flow::unbounded]`.
+    /// Locals and parameters marked `#[flow(unbounded)]`.
     pub unbounded: &'a HashSet<String>,
 }
 
@@ -54,7 +54,7 @@ struct Var {
     /// Initialized with a `join!` or `join_at_most`, which must be awaited
     /// where it's built.
     join: bool,
-    /// Marked `#[flow::unbounded]`: carried without a size bound.
+    /// Marked `#[flow(unbounded)]`: carried without a size bound.
     unbounded: bool,
 }
 
@@ -291,7 +291,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// [`Self::stash`] across an `.await`: each local needs a size bound
-    /// (spanned at the local) unless it is marked `#[flow::unbounded]`.
+    /// (spanned at the local) unless it is marked `#[flow(unbounded)]`.
     fn stash_carried(&self, inputs: &[usize]) -> TokenStream {
         let stashes = inputs.iter().map(|&id| {
             let v = &self.vars[id];

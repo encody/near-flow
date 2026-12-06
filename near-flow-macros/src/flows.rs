@@ -323,7 +323,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
 struct FlowSig {
     params: Vec<Param>,
-    /// Parameters marked `#[flow::unbounded]`.
+    /// Parameters marked `#[flow(unbounded)]`.
     unbounded: Vec<String>,
     /// Parameters as written for the entry method (minus `mut`).
     entry_params: Vec<TokenStream>,
@@ -395,13 +395,12 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
     Ok(FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty })
 }
 
-/// `#[flow::unbounded]`.
+/// `#[flow(unbounded)]`.
 fn is_unbounded(a: &syn::Attribute) -> bool {
-    let segs: Vec<String> = a.path().segments.iter().map(|s| s.ident.to_string()).collect();
-    segs == ["flow", "unbounded"]
+    a.path().is_ident("flow") && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "unbounded")
 }
 
-/// `#[flow::unbounded]` applies to a name: one bound more than once in the
+/// `#[flow(unbounded)]` applies to a name: one bound more than once in the
 /// flow (shadowed, or in another branch) would opt out every binding of it,
 /// so it is refused.
 fn check_unbounded_names(
@@ -432,7 +431,7 @@ fn check_unbounded_names(
         errors.push(syn::Error::new(
             spans[1],
             format!(
-                "near-flow: `{name}` is marked `#[flow::unbounded]` and bound {} times in this flow; the mark \
+                "near-flow: `{name}` is marked `#[flow(unbounded)]` and bound {} times in this flow; the mark \
                  applies to every `{name}`, so give the unbounded one its own name",
                 spans.len()
             ),
@@ -441,7 +440,7 @@ fn check_unbounded_names(
     crate::analysis::combine(errors)
 }
 
-/// Removes `#[flow::unbounded]` from the body's `let`s, returning the names
+/// Removes `#[flow(unbounded)]` from the body's `let`s, returning the names
 /// they bind.
 fn take_unbounded_lets(block: &mut syn::Block) -> Vec<String> {
     struct Strip(Vec<String>);
@@ -1042,14 +1041,14 @@ mod tests {
     #[test]
     fn an_unbounded_name_bound_twice_is_refused() {
         let err = expand_err(quote! {
-            #[flow::unbounded] let s = String::new();
+            #[flow(unbounded)] let s = String::new();
             let _ = X::at(&t).go().await;
             if a > 1 { let s = 1u8; }
             Ok(a)
         });
-        assert!(err.contains("`s` is marked `#[flow::unbounded]` and bound 2 times"), "{err}");
+        assert!(err.contains("`s` is marked `#[flow(unbounded)]` and bound 2 times"), "{err}");
         let fine = expand_err(
-            quote! { #[flow::unbounded] let s = String::new(); let _ = X::at(&t).go().await; Ok(a) },
+            quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; Ok(a) },
         );
         assert!(!fine.contains("bound"), "{fine}");
     }

@@ -622,7 +622,7 @@ pub fn stash_carried<T: BorshSerialize + borsh_bounded::MaxBorshSize>(value: T) 
     stash_unbounded(value)
 }
 
-/// A local marked `#[flow::unbounded]`.
+/// A local marked `#[flow(unbounded)]`.
 pub fn stash_unbounded<T: BorshSerialize>(value: T) -> Vec<u8> {
     let bytes = borsh::to_vec(&value)
         .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize captured local"));

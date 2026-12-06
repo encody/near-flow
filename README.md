@@ -257,7 +257,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `BoundedString<N>`, `BoundedBTreeMap<K, V, N>` or `BoundedBTreeSet<T, N>`, which encode
   exactly like the unbounded types and refuse more than `N` when decoded, so they work as
   method arguments too, or `#[derive(MaxBorshSize)]` (from the `borsh-bounded` crate) on your
-  own types. `#[flow::unbounded]` on a parameter or `let` carries that local without a bound,
+  own types. `#[flow(unbounded)]` on a parameter or `let` carries that local without a bound,
   at the risk of a continuation over the cap. `#[flows(trace_labels = 8, trace_notes = 4)]`
   set how many calls an `.await` labels and notes it carries. Borrows cannot cross an
   `.await`.
