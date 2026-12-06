@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
-use near_flow_profile::{Lockfile, Observation, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV};
+use near_flow_profile::{
+    Lockfile, Margin, Observation, DEFAULT_MARGIN_FLOOR, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV,
+};
+
+const TGAS: f64 = 1e12;
 use serde::Deserialize;
 
 #[derive(Parser)]
@@ -33,12 +37,16 @@ enum NearFlow {
 #[derive(clap::Args)]
 struct Args {
     /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none, or uses more than its gas hint (for CI).
+    /// none, if a gas setting is above its bound or an override no longer
+    /// equals it, or if a setting is below the gas used (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
     #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_MARGIN_PERCENT)]
     margin: u64,
+    /// The least margin added to any bound, in Tgas.
+    #[arg(long, value_name = "TGAS", default_value_t = DEFAULT_MARGIN_FLOOR as f64 / TGAS)]
+    margin_floor: f64,
     /// Arguments for `cargo test`, after `--`.
     #[arg(last = true, value_name = "CARGO_TEST_ARGS")]
     test_args: Vec<String>,
@@ -79,8 +87,55 @@ fn load(path: &Path) -> Result<Option<Lockfile>, String> {
     }
 }
 
+/// How many times `profile` runs the tests at most: gas settings reach the
+/// budget only through the lockfile, so a setting larger than the bound it
+/// replaces can fail a test that runs a flow at exactly its budget until
+/// the lockfile records it.
+const MAX_PASSES: usize = 3;
+
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
+    for pass in 1..=MAX_PASSES {
+        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta)?;
+        if tests_ok || args.check {
+            return Ok(());
+        }
+        if !created.is_empty() {
+            // Its builds don't track a lockfile that didn't exist: another
+            // pass would run the same code.
+            let clean: Vec<String> = created.iter().map(|p| format!("`cargo clean -p {p}`")).collect();
+            return Err(format!(
+                "`cargo test` failed, and profiling created {FILE_NAME} for {}: run {}, then profile again",
+                created.join(", "),
+                clean.join(" and ")
+            ));
+        }
+        if !changed {
+            return Err(format!("`cargo test` failed, and profiling changed no {FILE_NAME}"));
+        }
+        if pass < MAX_PASSES {
+            eprintln!(
+                "note: `cargo test` failed with bounds that changed; running it again with the new ones"
+            );
+        }
+    }
+    Err(format!("`cargo test` still fails after {MAX_PASSES} profiling passes"))
+}
+
+/// What one profiling pass did.
+struct Pass {
+    tests_ok: bool,
+    /// Whether any lockfile changed.
+    changed: bool,
+    /// Packages whose lockfile it created.
+    created: Vec<String>,
+}
+
+/// Runs the tests once and applies what they observed, even when they fail:
+/// a failed receipt's logs still say what its settings asked for. A failed
+/// run may have stopped before an item's worst path, so then bounds only
+/// rise.
+fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
     let dir = meta.target_directory.join("near-flow-profile");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let out = dir.join("observations.jsonl");
@@ -96,12 +151,16 @@ fn run(args: Args) -> Result<(), String> {
         .env(OUT_ENV, &out)
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
-    if !status.success() {
-        return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
+    let tests_ok = status.success();
+    if !tests_ok && args.check {
+        return Err("`cargo test` failed".to_owned());
     }
 
     let observations = near_flow_profile::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     if observations.is_empty() {
+        if !tests_ok {
+            return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
+        }
         return Err("no gas was recorded. Build the contracts under test with \
                     `--features near-flow/profile` when `near_flow_profile::profiling()` is true, and pass \
                     every transaction result to `near_flow_profile::record`."
@@ -113,6 +172,8 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     let mut violations = Vec::new();
+    let mut changed = false;
+    let mut created_any = Vec::new();
     for (package, observations) in by_package {
         let Some(manifest) = meta.packages.iter().find(|p| p.name == package).map(|p| &p.manifest_path)
         else {
@@ -121,22 +182,35 @@ fn run(args: Args) -> Result<(), String> {
         };
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
         let existing = load(&path)?;
-        let weak = near_flow_profile::weak_hints(&observations);
+        let weak = near_flow_profile::weak_settings(&observations);
         if args.check {
             let lock = existing.unwrap_or_else(Lockfile::new);
             violations.extend(lock.violations(&observations).into_iter().map(|v| format!("{package}: {v}")));
             violations.extend(weak.into_iter().map(|w| format!("{package}: {w}")));
             continue;
         }
-        for w in weak {
-            eprintln!("warning: {package}: {w}");
+        if tests_ok {
+            for w in weak {
+                eprintln!("warning: {package}: {w}");
+            }
         }
         let created = existing.is_none();
-        let mut lock = existing.unwrap_or_else(Lockfile::new);
-        lock.apply(&observations, args.margin);
+        let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
+        let floor = (args.margin_floor * TGAS).round() as u64;
+        let margin = Margin { percent: args.margin, floor };
+        if tests_ok {
+            lock.apply(&observations, margin);
+        } else {
+            lock.raise(&observations, margin);
+        }
+        if existing.as_ref() == Some(&lock) {
+            continue;
+        }
+        changed = true;
         std::fs::write(&path, lock.render()).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("wrote {}", path.display());
         if created {
+            created_any.push(package.to_owned());
             eprintln!(
                 "note: cargo doesn't yet know `{package}` depends on {FILE_NAME}; run `cargo clean -p {package}` \
                  so the next build uses it"
@@ -144,15 +218,15 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    if violations.is_empty() {
-        return Ok(());
+    if !violations.is_empty() {
+        return Err(format!(
+            "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise gas settings below their \
+             measured usage:\n  {}",
+            violations.len(),
+            violations.join("\n  ")
+        ));
     }
-    Err(format!(
-        "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise gas hints below their \
-         measured usage:\n  {}",
-        violations.len(),
-        violations.join("\n  ")
-    ))
+    Ok(Pass { tests_ok, changed, created: created_any })
 }
 
 fn main() -> ExitCode {

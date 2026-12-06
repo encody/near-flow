@@ -1,5 +1,8 @@
 //! Flow bodies of various shapes, driven off-chain with `FlowTester`.
 
+// These contracts have no `flow-gas.lock`, so every flow warns of its gaps.
+#![allow(deprecated)]
+
 use near_flow::prelude::*;
 use near_flow::Unreadable;
 use near_flow::{FlowTester, RunOutcome};
@@ -236,6 +239,39 @@ impl Lab {
         panic!("after acquiring");
     }
 
+    /// Detached calls whose run-time order differs from where they're
+    /// written: each may ask for its own plan.
+    pub async fn detach_either(&mut self, svc: AccountId, small: bool) -> u8 {
+        if small {
+            ext_svc::ext_awaitable(svc.clone()).put("s".into(), 1).gas_hint(Gas::from_tgas(5)).detach();
+        } else {
+            ext_svc::ext_awaitable(svc.clone()).put("l".into(), 1).gas_hint(Gas::from_tgas(50)).detach();
+        }
+        let n = val(ext_svc::ext_awaitable(svc.clone()).get("n".into()).await);
+        for i in 0..n {
+            ext_svc::ext_awaitable(svc.clone()).put(format!("{i}"), i).gas_hint(Gas::from_tgas(5)).detach();
+        }
+        1
+    }
+
+    /// A branch that ends in a bare (imported) `panic_str` diverges.
+    pub async fn bare_panic(&mut self, svc: AccountId, ok: bool) -> u64 {
+        use near_sdk::env::panic_str;
+        let v = if ok {
+            val(ext_svc::ext_awaitable(svc.clone()).get("v".into()).await)
+        } else {
+            panic_str("not ok");
+        };
+        v + 1
+    }
+
+    /// A flow compiled out: everything `#[flows]` generates for it goes too.
+    #[cfg(any())]
+    pub async fn compiled_out(&mut self, svc: AccountId) -> u64 {
+        near_flow::gas_override!(Gas::from_tgas(1));
+        val(ext_svc::ext_awaitable(svc).get("x".into()).gas_hint(Gas::from_tgas(3)).await)
+    }
+
     /// Gas settings at the cost site.
     pub async fn hinted(&mut self, svc: AccountId) -> u64 {
         near_flow::gas_hint!(Gas::from_tgas(40));
@@ -248,6 +284,11 @@ impl Lab {
         val(a) + val(b)
     }
 
+    /// A gas setting built in a helper.
+    pub async fn hidden_gas(&mut self, svc: AccountId) -> u64 {
+        val(hidden(svc).await)
+    }
+
     pub fn acquire_outside_flow(&mut self) {
         let _ = self.locks.acquire(&"o".to_string());
     }
@@ -255,6 +296,10 @@ impl Lab {
     pub fn log(&self) -> Vec<String> {
         self.log.clone()
     }
+}
+
+fn hidden(svc: AccountId) -> near_flow::Call<u64> {
+    ext_svc::ext_awaitable(svc).get("h".into()).gas_hint(Gas::from_tgas(200))
 }
 
 fn svc() -> AccountId {
@@ -474,6 +519,28 @@ fn detached_calls_are_recorded() {
 }
 
 #[test]
+fn detached_calls_may_ask_for_any_plan_in_their_step() {
+    for small in [true, false] {
+        let mut t = tester();
+        let run = t.start(|c| c.detach_either(svc(), small));
+        assert_eq!(t.take_detached().len(), 1, "small: {small}");
+        run.resolve(0, Ok(json!(3)));
+        t.settle();
+        assert_eq!(t.take_detached().len(), 3);
+        assert_eq!(run.result::<u8>(), Some(1));
+    }
+}
+
+#[test]
+fn a_bare_panic_str_diverges() {
+    let mut t = tester();
+    let run = t.start(|c| c.bare_panic(svc(), true));
+    run.resolve(0, Ok(json!(4)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(5));
+}
+
+#[test]
 fn block_statement_then_awaiting_tail() {
     let mut t = tester();
     let run = t.start(|c| c.block_then_tail(svc()));
@@ -624,7 +691,7 @@ fn reverted_transaction_starts_no_flows() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 56.0 Tgas of prepaid gas (56000000000000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 61.0 Tgas of prepaid gas (61000000000000 gas), got 20.0 Tgas")]
 fn underfunded_flow_fails_before_step_zero() {
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
@@ -644,18 +711,13 @@ fn gas_settings_reserve_gas_for_calls() {
     assert_eq!(t.take_detached()[0].static_gas, Gas::from_tgas(7).as_gas());
 }
 
+/// A setting built in a helper is a setting like any other: profiling
+/// records it, and unprofiled it applies as written.
 #[test]
-#[should_panic(expected = "needs at least 108.0 Tgas of prepaid gas (108000000000000 gas), got 100.0 Tgas")]
-fn gas_settings_count_in_the_budget() {
-    // Step hint 40 + detached 7 + calls 30 and 4 + resume 10 + finalizer 8 +
-    // reject 3, and 1 Tgas for each of the 6 receipts created.
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("lab.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(Gas::from_tgas(100))
-        .build());
-    let mut t = FlowTester::new(Lab::new());
-    t.start(|c| c.hinted(svc()));
+fn a_gas_setting_in_a_helper_applies() {
+    let mut t = tester();
+    let run = t.start(|c| c.hidden_gas(svc()));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(200).as_gas());
 }
 
 fn at_block(height: u64) {

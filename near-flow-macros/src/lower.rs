@@ -26,7 +26,6 @@ use crate::analysis::{
     cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, LoopTarget, Rewriter,
 };
 use crate::gas::Count;
-use crate::hints::{CallGas, StepSetting};
 
 pub struct Param {
     pub ident: Ident,
@@ -70,18 +69,17 @@ pub struct Edges {
     pub awaits: Vec<u16>,
     /// Join segments this segment jumps to (in the same receipt).
     pub joins: Vec<u16>,
-    /// Each `.forward()` this segment may end with.
-    pub forwards: Vec<CallGas>,
-    /// The segment's `gas_hint!` statements.
-    pub hints: Vec<Expr>,
-    /// The segment's `gas_override!` statements.
-    pub overrides: Vec<Expr>,
-    /// The calls awaited to resume into this segment.
-    pub calls: Vec<CallGas>,
+    /// How many `.forward()`s this segment may end with.
+    pub forwards: usize,
+    /// How many calls are awaited to resume into this segment.
+    pub calls: usize,
     /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`.
     pub join_at_most: Option<Count>,
-    /// The segment's `.detach()` calls.
-    pub detached: Vec<CallGas>,
+    /// The segment panics before it can do anything else, so its receipt
+    /// reverts whatever it spent.
+    pub panics: bool,
+    /// How many `.detach()` calls the segment has.
+    pub detached: usize,
     /// The segment's code and the `.await` it resumes from, for its layout
     /// hash.
     pub code: String,
@@ -125,6 +123,10 @@ pub struct Lowered {
     pub witnesses: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
+    /// What each bounded loop and `join_at_most` is, with its location, for
+    /// the trace line when it reaches its bound. Kept out of the steps' code,
+    /// so that moving a flow in its file doesn't change its lockfile keys.
+    pub bounds: Vec<String>,
 }
 
 struct Lowerer<'a> {
@@ -135,10 +137,12 @@ struct Lowerer<'a> {
     join_labels: Vec<Option<u16>>,
     /// Per segment: awaited successors and join labels jumped to.
     edges: Vec<(Vec<u16>, Vec<usize>)>,
-    step_hints: Vec<Vec<Expr>>,
-    step_overrides: Vec<Vec<Expr>>,
     operands: Vec<Option<Expr>>,
-    detaches: Vec<Vec<CallGas>>,
+    detaches: Vec<usize>,
+    /// Per segment: whether it panics before it can do anything else.
+    panics: Vec<bool>,
+    /// See [`Lowered::bounds`].
+    bounds: Vec<String>,
     loops: Vec<LoopBuild>,
     /// The loops enclosing the code being lowered, innermost last.
     loop_stack: Vec<usize>,
@@ -173,6 +177,13 @@ impl Scope {
 }
 
 impl<'a> Lowerer<'a> {
+    /// Records a bounded loop's or `join_at_most`'s label, returning its
+    /// index in [`Lowered::bounds`].
+    fn bound(&mut self, label: String) -> usize {
+        self.bounds.push(label);
+        self.bounds.len() - 1
+    }
+
     fn declare(&mut self, b: &Binding, scope: &mut Scope) -> usize {
         let id = self.vars.len();
         self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, join: false });
@@ -210,11 +221,23 @@ impl<'a> Lowerer<'a> {
     fn alloc_segment(&mut self) -> u16 {
         self.segments.push(None);
         self.edges.push(Default::default());
-        self.step_hints.push(Vec::new());
-        self.step_overrides.push(Vec::new());
         self.operands.push(None);
-        self.detaches.push(Vec::new());
+        self.detaches.push(0);
+        self.panics.push(false);
         u16::try_from(self.segments.len() - 1).expect("near-flow: too many steps")
+    }
+
+    /// Lowers `stmts` as segment `n`'s own code.
+    fn lower_segment(
+        &mut self,
+        n: u16,
+        stmts: Vec<Stmt>,
+        scope: &mut Scope,
+        k: &Cont,
+        live_out: &BTreeSet<String>,
+    ) -> TokenStream {
+        self.panics[n as usize] = panics_first(&stmts);
+        self.in_segment(n, |l| l.lower_block(stmts, scope, k, live_out))
     }
 
     fn in_segment<R>(&mut self, n: u16, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -353,14 +376,7 @@ impl<'a> Lowerer<'a> {
 
     fn plain_stmt(&mut self, stmt: Stmt, scope: &mut Scope) -> TokenStream {
         let cur = self.current as usize;
-        match crate::hints::statement_gas(&stmt) {
-            Some(Ok(StepSetting::Hint(e))) => self.step_hints[cur].push(e),
-            Some(Ok(StepSetting::Exact(e))) => self.step_overrides[cur].push(e),
-            Some(Err(e)) => self.errors.push(e),
-            None => {}
-        }
-        let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
-        self.detaches[cur].extend(detached);
+        self.detaches[cur] += crate::hints::detach_sites(|f| syn::visit::Visit::visit_stmt(f, &stmt));
         let stmt = self.rw.rewrite_stmt(stmt);
         let mut out = stmt.to_token_stream();
         if let Stmt::Local(local) = &stmt {
@@ -409,8 +425,8 @@ impl<'a> Lowerer<'a> {
     /// Applies continuation `k` to `value` (the block's tail, or `()`).
     fn apply(&mut self, value: Option<Expr>, scope: &Scope, k: &Cont) -> TokenStream {
         if let Some(v) = &value {
-            let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_expr(f, v));
-            self.detaches[self.current as usize].extend(detached);
+            self.detaches[self.current as usize] +=
+                crate::hints::detach_sites(|f| syn::visit::Visit::visit_expr(f, v));
         }
         match k {
             Cont::Tail => match value {
@@ -510,7 +526,7 @@ impl<'a> Lowerer<'a> {
                         "near-flow: `join_at_most` can wait for at most 128 receipts (the most a callback can wait for)",
                     ));
                 }
-                let at = format!("join_at_most at {await_location}");
+                let at = self.bound(format!("join_at_most at {await_location}"));
                 quote!(::near_flow::__private::trace_join_bound(&#meta, #at, &__flow_call);)
             }
             None => {
@@ -553,7 +569,7 @@ impl<'a> Lowerer<'a> {
         // `.await` in the same statement may need to carry it.
         let ph_id = self.declare(&Binding { ident: ph, mutable: false }, &mut next_scope);
         body.extend(self.binds(&[ph_id]));
-        body.extend(self.in_segment(next, |l| l.lower_block(remaining, &mut next_scope, k, live_out)));
+        body.extend(self.lower_segment(next, remaining, &mut next_scope, k, live_out));
         self.segments[next as usize] = Some(Segment { body, location: Some(await_location) });
         pre
     }
@@ -669,7 +685,7 @@ impl<'a> Lowerer<'a> {
         let mut body_scope = Scope { vars: head_inputs.clone() };
         let mut code = self.restore(&head_inputs);
         let meta = self.meta;
-        let at = format!("loop at {}", crate::analysis::location(span));
+        let at = self.bound(format!("loop at {}", crate::analysis::location(span)));
         let reached = quote!(::near_flow::__private::trace_bound(&#meta, #at, #count_tokens););
         // First, so that a loop at its bound never evaluates its condition.
         let check_count = quote!(if #iter >= #count_tokens { #reached #to_exit });
@@ -715,6 +731,8 @@ impl<'a> Lowerer<'a> {
         let back = Cont::Join { label: head_label, bind: None, inputs: head_inputs };
         // The next iteration needs only what the head restores.
         let carried: BTreeSet<String> = input_names.into_iter().collect();
+        // Not `lower_segment`: the head's bound and condition checks can leave
+        // the loop before its body panics.
         code.extend(self.in_segment(head, |l| l.lower_block(body.stmts, &mut body_scope, &back, &carried)));
         self.loop_stack.pop();
         self.rw.loops.borrow_mut().pop();
@@ -726,7 +744,7 @@ impl<'a> Lowerer<'a> {
         self.loops[li].exit = exit;
         let mut code = self.restore(&exit_inputs);
         let mut exit_scope = Scope { vars: exit_inputs };
-        code.extend(self.in_segment(exit, |l| l.lower_block(rest, &mut exit_scope, k, live_out)));
+        code.extend(self.lower_segment(exit, rest, &mut exit_scope, k, live_out));
         self.segments[exit as usize] = Some(Segment { body: code, location: None });
         pre
     }
@@ -760,7 +778,7 @@ impl<'a> Lowerer<'a> {
         self.join_labels[label] = Some(n);
         let mut body = self.restore(&inputs);
         let mut next_scope = Scope { vars: inputs.clone() };
-        body.extend(self.in_segment(n, |l| l.lower_block(rest, &mut next_scope, k, live_out)));
+        body.extend(self.lower_segment(n, rest, &mut next_scope, k, live_out));
         self.segments[n as usize] = Some(Segment { body, location: None });
         code
     }
@@ -941,23 +959,90 @@ fn body_bindings(body: &syn::Block) -> Vec<String> {
     f.0
 }
 
-/// Whether a statement obviously diverges (`return`, `break`, `continue`,
-/// `panic!`-like macros, `env::panic_str`).
-fn diverges(stmt: &Stmt) -> bool {
-    fn macro_diverges(m: &syn::Macro) -> bool {
-        m.path.segments.last().is_some_and(|s| {
-            matches!(s.ident.to_string().as_str(), "panic" | "unreachable" | "todo" | "unimplemented")
-        })
-    }
+/// A statement that panics: `panic!` and its kin, or near-sdk's or std's
+/// panicking functions by path (`env::panic_str`, `env::abort`,
+/// `process::abort`, an imported `panic_str`), so that a contract's own
+/// `abort` doesn't count.
+fn panics(stmt: &Stmt) -> bool {
+    panicking(stmt, true)
+}
+
+/// [`panics`], or with `known` false, a call to any function named
+/// `panic_str` or `abort`, as [`diverges`] has always taken them.
+fn panicking(stmt: &Stmt, known: bool) -> bool {
     match stmt {
-        Stmt::Expr(e, Some(_)) => match e {
-            Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
-            Expr::Macro(m) => macro_diverges(&m.mac),
-            Expr::Call(c) => matches!(&*c.func, Expr::Path(p)
-                if p.path.segments.last().is_some_and(|s| s.ident == "panic_str" || s.ident == "abort")),
-            _ => false,
-        },
-        Stmt::Macro(m) => macro_diverges(&m.mac),
+        Stmt::Expr(Expr::Macro(m), _) => panicking_macro(&m.mac),
+        Stmt::Expr(Expr::Call(c), _) => {
+            let Expr::Path(p) = &*c.func else { return false };
+            let names: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            match names.as_slice() {
+                [.., m, f]
+                    if m == "env" && (f == "panic_str" || f == "abort") || m == "process" && f == "abort" =>
+                {
+                    true
+                }
+                [f] if f == "panic_str" => true,
+                [.., f] => !known && (f == "panic_str" || f == "abort"),
+                [] => false,
+            }
+        }
+        Stmt::Macro(m) => panicking_macro(&m.mac),
+        _ => false,
+    }
+}
+
+/// `panic!` and its kin.
+fn panicking_macro(m: &syn::Macro) -> bool {
+    m.path.segments.last().is_some_and(|s| {
+        matches!(s.ident.to_string().as_str(), "panic" | "unreachable" | "todo" | "unimplemented")
+    })
+}
+
+/// Whether a segment whose own statements are `stmts` panics before it can
+/// do anything else: a panicking statement before any that may leave.
+fn panics_first(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        if panics(stmt) {
+            return true;
+        }
+        if may_leave_stmt(stmt) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a statement can leave its block other than by running on:
+/// `return`, `?`, `break`, `continue` or an `.await` anywhere in it, or a
+/// macro call, which may expand to any of them (a `panic!`-like one
+/// excepted).
+fn may_leave_stmt(stmt: &Stmt) -> bool {
+    struct Finder(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr(&mut self, e: &'ast Expr) {
+            self.0 |= matches!(
+                e,
+                Expr::Return(_) | Expr::Try(_) | Expr::Break(_) | Expr::Continue(_) | Expr::Await(_)
+            );
+            syn::visit::visit_expr(self, e);
+        }
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            self.0 |= !panicking_macro(m);
+        }
+    }
+    let mut f = Finder(false);
+    syn::visit::Visit::visit_stmt(&mut f, stmt);
+    f.0
+}
+
+/// Whether a statement obviously diverges (`return`, `break`, `continue`,
+/// `panic!`-like macros, `panic_str` and `abort`). Code after one isn't
+/// lowered, so a call that returns after all fails to type-check rather
+/// than going unmeasured.
+fn diverges(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(Expr::Return(_) | Expr::Break(_) | Expr::Continue(_), Some(_)) => true,
+        Stmt::Expr(_, Some(_)) | Stmt::Macro(_) => panicking(stmt, false),
         _ => false,
     }
 }
@@ -1008,10 +1093,10 @@ fn run_pass<'a>(
         segments: Vec::new(),
         join_labels: Vec::new(),
         edges: Vec::new(),
-        step_hints: Vec::new(),
-        step_overrides: Vec::new(),
         operands: Vec::new(),
         detaches: Vec::new(),
+        panics: Vec::new(),
+        bounds: Vec::new(),
         loops: Vec::new(),
         loop_stack: Vec::new(),
         prefix,
@@ -1039,6 +1124,7 @@ fn run_pass<'a>(
             .unwrap_or_else(|| ::near_flow::__private::near_sdk::env::panic_str("near-flow: missing parameters"));
     };
     code.extend(l.binds(&ids));
+    l.panics[entry as usize] = panics_first(&body.stmts);
     code.extend(l.lower_block(body.stmts.clone(), &mut scope, &Cont::Tail, &BTreeSet::new()));
     l.segments[entry as usize] = Some(Segment { body: code, location: None });
     let segments = std::mem::take(&mut l.segments).into_iter().map(|s| s.expect("segment")).collect();
@@ -1081,7 +1167,7 @@ pub fn lower(
 
     let forwards = rw.forwards.borrow();
     let jumps = rw.jumps.borrow();
-    let edges = l
+    let edges: Vec<Edges> = l
         .edges
         .iter()
         .enumerate()
@@ -1099,17 +1185,14 @@ pub fn lower(
                     .chain(jumped)
                     .map(|&label| l.join_labels[label].expect("join label"))
                     .collect(),
-                forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
-                hints: l.step_hints[n].clone(),
-                overrides: l.step_overrides[n].clone(),
+                forwards: forwards.get(&(n as u16)).copied().unwrap_or_default(),
                 calls: match (operand, &join_at_most) {
-                    (Some(o), None) => {
-                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_gas).collect()
-                    }
-                    _ => Vec::new(),
+                    (Some(o), None) => crate::hints::awaited_calls(o).len(),
+                    _ => 0,
                 },
                 join_at_most,
-                detached: l.detaches[n].clone(),
+                panics: l.panics[n],
+                detached: l.detaches[n],
                 code: format!(
                     "{} / {}",
                     segments[n].body,
@@ -1128,5 +1211,5 @@ pub fn lower(
             body: (b.head..=b.body_end).collect(),
         })
         .collect();
-    Ok(Lowered { loops, segments, edges, witnesses, join_consts })
+    Ok(Lowered { loops, segments, edges, witnesses, join_consts, bounds: l.bounds })
 }

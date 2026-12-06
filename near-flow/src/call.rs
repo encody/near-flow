@@ -157,16 +157,12 @@ enum Source {
 }
 
 impl Source {
-    fn build(self) -> Promise {
-        self.build_with_gas(Gas::from_gas(0))
-    }
-
-    /// A call configured after the method gets at least `gas` static gas; a
-    /// prebuilt promise keeps the gas near-sdk's builder gave it.
+    /// A call configured after the method gets `gas` static gas; a prebuilt
+    /// promise keeps the gas near-sdk's builder gave it.
     fn build_with_gas(self, gas: Gas) -> Promise {
         match self {
             Source::Lazy { build, mut config } => {
-                config.static_gas = config.static_gas.max(gas);
+                config.static_gas = gas;
                 build(config)
             }
             Source::Built(p) => p,
@@ -237,13 +233,6 @@ impl<R, F> Call<R, F, Configurable> {
         self
     }
 
-    /// Sets the static minimum gas (near-sdk's `with_static_gas`). An
-    /// override: by default calls rely on their gas weight.
-    pub fn gas(mut self, gas: Gas) -> Self {
-        self.config().static_gas = gas;
-        self
-    }
-
     /// Sets the NEP-264 weight for unused gas (near-sdk's
     /// `with_unused_gas_weight`).
     pub fn gas_weight(mut self, weight: u64) -> Self {
@@ -274,24 +263,32 @@ impl<R, F, S> Call<R, F, S> {
     }
 
     /// The least gas this call needs, for when profiling can't see its worst
-    /// case (a user-supplied callee, a large result). A floor: the reserved
-    /// gas is the larger of the hint and the profiled bound. `#[flows]`
-    /// counts it in the flow's budget when written in the awaited, forwarded
-    /// or detached expression itself, and then it must be a constant.
+    /// case (a user-supplied callee, a large result). A floor: `cargo
+    /// near-flow profile` records the larger of the hint and the gas the call
+    /// used. Any expression, set anywhere before the call is awaited,
+    /// forwarded or detached (ADR 0007). In an unprofiled flow, its static gas.
     pub fn gas_hint(mut self, gas: Gas) -> Self {
-        self.hint = Some(gas);
+        // The last setting wins, as for any builder setting.
+        (self.hint, self.exact) = (Some(gas), None);
         self
     }
 
-    /// Reserves exactly `gas` for this call, ignoring `flow-gas.lock` and any
-    /// gas hint: for when the profiled bound is wrong, or with
-    /// `#[flows(gas = "manual")]`. A call built with near-sdk's builder
-    /// (`.returns::<R>()` and friends) keeps its static gas; the override sets
-    /// the share of unused gas reserved for it. Counted in the flow's budget
-    /// under the same conditions as [`Call::gas_hint`].
+    /// Reserves exactly `gas` for this call, whatever it used when profiled
+    /// and any gas hint: for when the profiled bound is wrong. A call built
+    /// with near-sdk's builder (`.returns::<R>()` and friends) keeps its
+    /// static gas; the override sets the share of unused gas reserved for it.
+    /// Recorded by profiling as [`Call::gas_hint`] is; in an unprofiled flow,
+    /// its static gas.
     pub fn gas_override(mut self, gas: Gas) -> Self {
-        self.exact = Some(gas);
+        (self.hint, self.exact) = (None, Some(gas));
         self
+    }
+
+    /// What its settings ask for, built outside a flow: a hint or an
+    /// override is its static gas.
+    fn into_promise(self) -> Promise {
+        let gas = self.exact.or(self.hint).unwrap_or(Gas::from_gas(0));
+        self.source.build_with_gas(gas)
     }
 
     /// Skips decoding: resolves to the raw bytes. Only
@@ -333,13 +330,13 @@ impl<R, F, S> Call<R, F, S> {
 
 impl<R, F, S> From<Call<R, F, S>> for Promise {
     fn from(call: Call<R, F, S>) -> Promise {
-        call.source.build()
+        call.into_promise()
     }
 }
 
 impl<R, F, S> From<Call<R, F, S>> for PromiseOrValue<R> {
     fn from(call: Call<R, F, S>) -> PromiseOrValue<R> {
-        PromiseOrValue::Promise(call.source.build())
+        PromiseOrValue::Promise(call.into_promise())
     }
 }
 
@@ -398,12 +395,63 @@ impl Pending {
         }
     }
 
-    /// Built with at least `min` static gas, or the call's gas hint if larger,
-    /// or exactly its gas override (unless near-sdk's builder already built
-    /// it).
+    /// The static gas asked for given `min`: at least `min` or the call's
+    /// gas hint if larger, or exactly its gas override.
+    fn asked(&self, min: Gas) -> Gas {
+        self.exact.unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))))
+    }
+
+    /// The static gas it is built with given `min`: [`Pending::build_with_min_gas`]'s,
+    /// or 0 for a promise near-sdk's builder built.
+    pub(crate) fn static_gas(&self, min: Gas) -> Gas {
+        match &self.source {
+            Source::Lazy { .. } => self.asked(min),
+            Source::Built(_) => Gas::from_gas(0),
+        }
+    }
+
+    /// Built with [`Pending::static_gas`] (unless near-sdk's builder already
+    /// built it).
     pub(crate) fn build_with_min_gas(self, min: Gas) -> Promise {
-        let gas = self.exact.unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))));
+        let gas = self.asked(min);
         self.source.build_with_gas(gas)
+    }
+
+    /// Built in a flow step with the gas its flow reserved for it,
+    /// `planned`, or outside one or in an unprofiled flow (`None`) with no
+    /// floor. In a step, a gas setting above `planned` is one profiling
+    /// didn't see; attaching it would take gas the rest of the flow is
+    /// counting on.
+    pub(crate) fn build_in(self, planned: Option<Gas>) -> Promise {
+        match planned {
+            Some(planned) => self.build_within(planned, planned),
+            None => self.build_with_min_gas(Gas::from_gas(0)),
+        }
+    }
+
+    /// Built in a flow step with at least `floor` static gas. A gas setting
+    /// above `cap`, the most the flow reserved for any call it could be, is
+    /// one profiling didn't see; attaching it would take gas the rest of the
+    /// flow is counting on.
+    pub(crate) fn build_within(self, floor: Gas, cap: Gas) -> Promise {
+        let asked = self.static_gas(floor);
+        if asked > cap {
+            near_sdk::env::panic_str(&format!(
+                "near-flow: call to {} asks for {} gas but its flow reserved {}: run `cargo near-flow \
+                 profile` with a test that makes this call with this setting, or mark the flow \
+                 `#[flow(unprofiled)]`",
+                self.label(),
+                asked.as_gas(),
+                cap.as_gas()
+            ));
+        }
+        self.build_with_min_gas(floor)
+    }
+
+    /// What the call's own settings ask for, for profiling: its static gas
+    /// with no floor, and whether that is an override.
+    pub(crate) fn setting(&self) -> (u64, bool) {
+        (self.static_gas(Gas::from_gas(0)).as_gas(), self.exact.is_some())
     }
 
     pub(crate) fn prebuilt(&self) -> bool {
@@ -532,5 +580,38 @@ impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
         let count = results.len() / A::CALLS;
         let mut results = results.into_iter();
         (0..count).map(|_| A::resume(&mut results)).collect()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    /// The static gas a call converted into a `Promise` is built with.
+    fn built_with(configure: impl FnOnce(Call<u64>) -> Call<u64>) -> u64 {
+        let seen = Rc::new(Cell::new(u64::MAX));
+        let s = seen.clone();
+        let call = Call::<u64>::__lazy(move |config| {
+            s.set(config.static_gas.as_gas());
+            Promise::new("svc.near".parse().unwrap())
+        });
+        let _ = Promise::from(configure(call));
+        seen.get()
+    }
+
+    #[test]
+    fn a_call_outside_a_flow_is_built_with_its_setting() {
+        assert_eq!(built_with(|c| c), 0);
+        assert_eq!(built_with(|c| c.gas_hint(Gas::from_tgas(5))), Gas::from_tgas(5).as_gas());
+        assert_eq!(built_with(|c| c.gas_override(Gas::from_tgas(30))), Gas::from_tgas(30).as_gas());
+    }
+
+    #[test]
+    fn the_last_gas_setting_wins() {
+        let hinted = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20));
+        assert_eq!(built_with(hinted), Gas::from_tgas(20).as_gas());
+        let overridden = |c: Call<u64>| c.gas_hint(Gas::from_tgas(20)).gas_override(Gas::from_tgas(5));
+        assert_eq!(built_with(overridden), Gas::from_tgas(5).as_gas());
     }
 }

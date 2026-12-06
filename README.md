@@ -62,7 +62,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **Typed calls.** `#[near_flow::ext(ext_ft)]` replaces `#[ext_contract(ext_ft)]` and
   expands to it. `ext_ft::ext(..)` is near-sdk's untyped builder, unchanged;
   `ext_ft::ext_awaitable(account)` is the typed one, whose methods return `Call<R>`. Set
-  `.deposit(..)`, `.gas(..)` and `.gas_weight(..)` after the method; they are applied with
+  `.deposit(..)`, `.gas_hint(..)`, `.gas_override(..)` and `.gas_weight(..)` after the method; they are applied with
   near-sdk's `with_*` setters, and arguments are encoded by near-sdk's generated method.
   Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
 - **Untyped promises** become awaitable at the end of the chain: `.returns::<R>()` (JSON),
@@ -138,12 +138,15 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   unused gas, which near-flow's own receipts don't take.
 
   The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
-  `cargo near-flow profile [--check] [--margin <percent>] [-- <cargo test arguments>]`. It runs
-  `cargo test` with profiling on and records, per receipt, the worst gas observed plus a
-  margin (20% by default), with a hash of each step's code. Bounds whose step has changed
-  since are ignored, and the flow gets a compile warning, as it does for receipts the tests
-  never reach (they use the defaults in `near_flow::config`). `--check` writes nothing and
-  fails if a measurement exceeds its bound or a gas hint, for CI. In this repository:
+  `cargo near-flow profile [--check] [--margin <percent>] [--margin-floor <Tgas>] [-- <cargo test
+  arguments>]`. It runs `cargo test` with profiling on and records, per receipt and call, the
+  worst gas observed plus a margin: 20% by default, but at least 1 Tgas. Each step's bounds
+  carry a hash of its code. A wasm build fails if the lockfile has no bound for a receipt,
+  finalizer or call the flow creates, or if a step changed since it was profiled: defaults
+  would only be guesses. Moving a flow
+  within its file doesn't count as a change. Native builds (unit tests) get a warning instead
+  and use the defaults in `near_flow::config`. `--check` writes nothing and fails if a
+  measurement exceeds its bound or a gas hint, for CI. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
   `near_flow_profile::profiling()` is true, and pass every transaction result to
@@ -151,8 +154,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `trace`, so the bounds hold for traced deployments. A wasm build of a contract with no
   lockfile fails until it is profiled or opts out (below).
 
-  Where profiling can't see the worst case, set gas at the cost site. Values must be
-  constants (`Gas::from_tgas(5)`, `MAX_ITEMS * PER_ITEM`):
+  Where profiling can't see the worst case (a callee that differs from the one tests use, a
+  callee's stated gas requirement, state larger than in tests), set gas at the cost site:
 
   | Setting | Applies to | Effect |
   | --- | --- | --- |
@@ -161,13 +164,48 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` (hints in a step add up) |
   | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` (overrides in a step add up) |
 
-  A call's setting counts in the budget when it is written in the awaited, forwarded or
-  detached expression itself (in `join!(..)`, per argument).
+  On a call, the last `.gas_hint(..)` or `.gas_override(..)` wins, as for any builder
+  setting. In a step, `gas_hint!`s and `gas_override!`s add up instead: each helper the
+  step calls can declare its own part.
 
-  `#[near_flow::flows(gas = "manual")]` opts a contract out of the lockfile: nothing is
-  profiled or required, and gas comes from overrides, hints and `near_flow::config`'s
-  defaults. Each awaited, forwarded or detached call without a hint or override gets a
-  compile warning, since it would only get leftover gas.
+  Settings are runtime values (ADR 0007): any expression (`Gas::from_tgas(self.n)`, a
+  per-item hint inside a join), written anywhere in the step's code, helpers included.
+  `cargo near-flow profile` records them with the gas used, so a setting counts once a
+  profiled test makes the call or runs the step with it. After a setting grows, the first
+  run can fail a test that runs a flow at its exact budget; the profiler keeps what it saw
+  and runs again. In production, a call that asks for more gas than its flow reserved for
+  it, because no profiled test made it with a setting that large, panics when it is
+  scheduled, reverting the step, rather than taking gas the rest of the flow needs. An
+  override below the gas used gives a profiling warning. A setting doesn't stand in for a
+  measurement: a call or step no test reaches is still a gap.
+
+  A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
+  contract calling the flow needs room for its own receipts (`#[flows(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
+  expression the compiler can evaluate). In production, a
+  resume receipt or finalizer whose own code uses more than 90% of what its reservation left
+  it, past the static gas and fees of the receipts it creates
+  (`#[flows(report_gas_above_percent = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
+  the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next
+  resume's first line or, when the flow ends there, in a `__flow_note` receipt, whose gas
+  every flow reserves on its ending paths. It catches state, inputs or callees outgrowing
+  what was profiled.
+
+  A flow that no test reaches, or every flow of a contract without sandbox tests, can opt
+  out of profiling: `#[flow(unprofiled)]` on the flow, or
+  `#[near_flow::flows(unprofiled)]` on the impl block (ADR 0007). Its receipts get
+  `near_flow::config`'s defaults, its calls the gas their own settings ask for, and its
+  resume steps share unused gas with the calls, as a hand-written callback does. Its
+  finalizers keep fixed reservations, so locks are always released and a failure always
+  reported; but a resume step can run out of gas, which reverts it after the calls before
+  it committed, without the compensation written in it. The entry checks only for the
+  defaults; `#[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(200))]` raises that check
+  (a floor the flow may spend past, not a cap; any constant `Gas` expression). `gas_hint!` and
+  `gas_override!` have no effect in an unprofiled flow. A contract whose flows are all
+  unprofiled needs no lockfile.
+- **Plain methods.** Methods that aren't `async` are near-sdk methods, untouched, for
+  anything that needs control of every receipt. An `ext` interface's `Call` converts into a
+  `Promise` for them. They don't take near-flow's locks: one that touches state a flow
+  locks checks `locks.is_locked(&k)` itself. Drains don't affect them.
 - **Upgrades.** Drain a contract's flows before deploying new code, with the primitives in
   `near_flow::drain`, exposed in the contract's own admin methods (see `examples/exchange`):
   1. `drain::start()` rejects new flows (other methods are unaffected);
@@ -221,11 +259,12 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - `self` is reloaded from storage after every `.await`.
 - Flows return JSON. The failure message for `Err(e)` uses `Display` if `E` implements it
   and `Debug` otherwise.
-- Gas profiling measures what the tests exercise; use gas hints for the rest. Not covered by
-  the budget: decoding a result at its full length cap, a call's `.gas(..)` above its
-  reserved gas, a gas setting on a call that isn't written in the awaited, forwarded or
-  detached expression, and weights other than the default 1 on calls a receipt makes beside
-  one built with near-sdk's builder. Receipt fees assume arguments under about 50 KB. After
+- Gas profiling measures what the tests exercise, gas settings included; use gas hints
+  where tests can't see the worst case, and `#[flow(unprofiled)]` for flows they can't reach.
+  Not covered by the budget: decoding a result at its full length cap, a gas setting larger
+  than any profiled test made it (it reverts its step), an unprofiled flow beyond the
+  defaults or its declared `min_prepaid_gas`, and weights other than the default 1 on calls a receipt
+  makes beside one built with near-sdk's builder. Receipt fees assume arguments under about 50 KB. After
   `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
   that cargo rebuilds it whenever the lockfile changes.
 - These ADR items are not implemented yet: `#[flow(stored)]`, `flow::signal`, and NEP-297

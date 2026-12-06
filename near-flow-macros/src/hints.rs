@@ -1,48 +1,10 @@
-//! Gas settings written at the cost site: `.gas_hint(..)` (a floor) and
-//! `.gas_override(..)` (an exact value) on a call, and
-//! `near_flow::gas_hint!(..)` / `near_flow::gas_override!(..)` statements for
-//! a step's own receipt.
+//! Where a flow creates cross-contract calls: the calls an `.await` waits
+//! for, a `join_at_most`'s bound, and `.detach()` sites. Gas settings on
+//! them are runtime values: profiling records them (ADR 0002 B).
 
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
-use syn::{Expr, Stmt, Token};
-
-/// A call's gas settings, from its builder chain.
-#[derive(Clone, Debug, Default)]
-pub struct CallGas {
-    pub hint: Option<Expr>,
-    pub exact: Option<Expr>,
-}
-
-impl CallGas {
-    pub fn is_set(&self) -> bool {
-        self.hint.is_some() || self.exact.is_some()
-    }
-}
-
-pub fn call_gas(call: &Expr) -> CallGas {
-    let mut out = CallGas::default();
-    let mut e = call;
-    loop {
-        match e {
-            Expr::MethodCall(m) => {
-                let slot = match m.method.to_string().as_str() {
-                    "gas_hint" => Some(&mut out.hint),
-                    "gas_override" => Some(&mut out.exact),
-                    _ => None,
-                };
-                if let (Some(slot), Some(arg)) = (slot, m.args.first()) {
-                    // The outermost setting wins, as at run time.
-                    slot.get_or_insert_with(|| arg.clone());
-                }
-                e = &m.receiver;
-            }
-            Expr::Paren(p) => e = &p.expr,
-            Expr::Group(g) => e = &g.expr,
-            _ => return out,
-        }
-    }
-}
+use syn::{Expr, Token};
 
 /// The bound `N` of an awaited `join_at_most::<N, _>(..)`: `None` for other
 /// operands, an error when `N` isn't written.
@@ -86,41 +48,20 @@ pub fn awaited_calls(operand: &Expr) -> Vec<Expr> {
     vec![operand.clone()]
 }
 
-pub enum StepSetting {
-    Hint(Expr),
-    Exact(Expr),
-}
-
-/// A `gas_hint!(..)` or `gas_override!(..)` statement.
-pub fn statement_gas(stmt: &Stmt) -> Option<syn::Result<StepSetting>> {
-    let mac = match stmt {
-        Stmt::Macro(m) => &m.mac,
-        Stmt::Expr(Expr::Macro(m), _) => &m.mac,
-        _ => return None,
-    };
-    let name = mac.path.segments.last()?.ident.to_string();
-    let wrap: fn(Expr) -> StepSetting = match name.as_str() {
-        "gas_hint" => StepSetting::Hint,
-        "gas_override" => StepSetting::Exact,
-        _ => return None,
-    };
-    Some(mac.parse_body::<Expr>().map(wrap))
-}
-
-/// `.detach()` calls found by `visit`, in source order.
-pub fn detached_calls(visit: impl FnOnce(&mut DetachFinder)) -> Vec<CallGas> {
-    let mut finder = DetachFinder(Vec::new());
+/// How many `.detach()` calls `visit` finds.
+pub fn detach_sites(visit: impl FnOnce(&mut DetachFinder)) -> usize {
+    let mut finder = DetachFinder(0);
     visit(&mut finder);
     finder.0
 }
 
-pub struct DetachFinder(Vec<CallGas>);
+pub struct DetachFinder(usize);
 
 impl<'ast> Visit<'ast> for DetachFinder {
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         syn::visit::visit_expr_method_call(self, m);
         if m.method == "detach" && m.args.is_empty() {
-            self.0.push(call_gas(&m.receiver));
+            self.0 += 1;
         }
     }
 }

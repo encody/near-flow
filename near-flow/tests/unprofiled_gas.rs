@@ -1,0 +1,139 @@
+//! Unprofiled flows (ADR 0007): no lockfile bounds; calls get the gas their
+//! settings ask for, and resume steps share unused gas with them.
+
+use near_flow::FlowTester;
+use near_sdk::test_utils::VMContextBuilder;
+use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
+
+#[near_flow::ext(ext_svc)]
+pub trait Svc {
+    fn get(&self, key: String) -> u64;
+}
+
+#[near(contract_state)]
+#[derive(PanicOnDefault)]
+pub struct Unprofiled {}
+
+#[near_flow::flows(unprofiled)]
+#[near]
+impl Unprofiled {
+    #[init]
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    pub async fn read(&mut self, svc: AccountId) -> u64 {
+        let v = ext_svc::ext_awaitable(svc).get("k".into()).gas_override(Gas::from_tgas(5)).await;
+        v.ok().and_then(|r| r.ok()).unwrap_or(0)
+    }
+
+    /// Settings are runtime values, written anywhere.
+    pub async fn hinted(&mut self, svc: AccountId, tgas: u64) -> u64 {
+        let call = ext_svc::ext_awaitable(svc).get("k".into());
+        let call = if tgas > 0 { call.gas_hint(Gas::from_tgas(tgas)) } else { call };
+        call.await.ok().and_then(|r| r.ok()).unwrap_or(0)
+    }
+}
+
+/// One unprofiled flow among profiled ones (in its own module: one contract
+/// state per module). `common` is never profiled here, so its gap warning
+/// is expected.
+#[allow(deprecated, dead_code)]
+mod mixed {
+    use super::ext_svc;
+    use near_sdk::{near, AccountId, Gas, PanicOnDefault};
+
+    #[near(contract_state)]
+    #[derive(PanicOnDefault)]
+    pub struct Mixed {}
+
+    #[near_flow::flows]
+    #[near]
+    impl Mixed {
+        #[init]
+        pub fn new() -> Self {
+            Self {}
+        }
+
+        /// Not reached by any profiled test: it declares what it needs.
+        #[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(120))]
+        pub async fn rare(&mut self, svc: AccountId) -> u64 {
+            ext_svc::ext_awaitable(svc).get("k".into()).await.ok().and_then(|r| r.ok()).unwrap_or(0)
+        }
+
+        pub async fn common(&mut self, svc: AccountId) -> u64 {
+            ext_svc::ext_awaitable(svc).get("k".into()).await.ok().and_then(|r| r.ok()).unwrap_or(0)
+        }
+    }
+
+    const _: () = assert!(Mixed::__FLOW_RARE_META.unprofiled && !Mixed::__FLOW_COMMON_META.unprofiled);
+
+    /// An unprofiled flow's resume receipts share unused gas; a profiled
+    /// flow's don't need to, and leave it to the calls.
+    #[test]
+    fn unprofiled_resume_steps_share_unused_gas() {
+        use near_flow::config::{RESUME_WEIGHT, UNPROFILED_RESUME_WEIGHT};
+        assert_eq!(Mixed::__FLOW_RARE_META.resume_weight(), UNPROFILED_RESUME_WEIGHT);
+        assert_eq!(Mixed::__FLOW_COMMON_META.resume_weight(), RESUME_WEIGHT);
+    }
+}
+use mixed::Mixed;
+
+fn context(prepaid: u64) {
+    testing_env!(VMContextBuilder::new()
+        .current_account_id("contract.near".parse().unwrap())
+        .predecessor_account_id("user.near".parse().unwrap())
+        .prepaid_gas(Gas::from_tgas(prepaid))
+        .build());
+}
+
+fn tester(prepaid: u64) -> FlowTester<Unprofiled> {
+    context(prepaid);
+    FlowTester::new(Unprofiled::new())
+}
+
+fn mixed(prepaid: u64) -> FlowTester<Mixed> {
+    context(prepaid);
+    FlowTester::new(Mixed::new())
+}
+
+fn svc() -> AccountId {
+    "svc.near".parse().unwrap()
+}
+
+#[test]
+fn calls_get_their_own_settings() {
+    let mut t = tester(300);
+    let run = t.start(|c| c.read(svc()));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(5).as_gas());
+    let run = t.start(|c| c.hinted(svc(), 7));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(7).as_gas(), "a hint from an argument");
+    let run = t.start(|c| c.hinted(svc(), 0));
+    assert_eq!(run.pending_calls()[0].static_gas, 0, "no setting: the call lives on its share of unused gas");
+    assert_eq!(run.pending_calls()[0].gas_weight, 1);
+}
+
+/// Without a declared minimum, the entry checks for the defaults (entry 10,
+/// resume 10, finalizer 8, reject 3, `__flow_note` 3, and 1 Tgas per
+/// receipt): a minimum, not what the flow will use.
+#[test]
+#[should_panic(expected = "needs at least 40.0 Tgas of prepaid gas (40000000000000 gas), got 20.0 Tgas")]
+fn the_default_budget_is_a_minimum() {
+    tester(20).start(|c| c.read(svc()));
+}
+
+#[test]
+#[should_panic(expected = "flow `rare` needs at least 120.0 Tgas of prepaid gas")]
+fn a_declared_minimum_raises_the_check() {
+    mixed(100).start(|c| c.rare(svc()));
+}
+
+#[test]
+fn a_declared_minimum_is_enough() {
+    let mut t = mixed(120);
+    let run = t.start(|c| c.rare(svc()));
+    assert_eq!(run.pending_calls().len(), 1);
+}
+
+/// `#[flows(unprofiled)]` covers every flow in the impl block.
+const _: () = assert!(Unprofiled::__FLOW_READ_META.unprofiled && Unprofiled::__FLOW_HINTED_META.unprofiled);

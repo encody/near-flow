@@ -31,14 +31,14 @@ Against those costs, the benefit is narrow. The hash only matters when a deploy 
 
 Each step's `SCHEMA_HASH` is the hash of:
 - near-flow's `FORMAT_VERSION` (ADR 0003);
-- every `#[flows(..)]` argument on the impl block (ADR 0003), `schema_version` included, as `key = value` pairs sorted by key, with numbers by value: reordering the arguments or writing `01` for `1` changes nothing. An argument given twice is a compile error;
+- every `#[flows(..)]` argument on the impl block (ADR 0003), `schema_version` included, as `key = value` pairs sorted by key, with numbers by value: reordering the arguments or writing `01` for `1` changes nothing. An argument given twice is a compile error. ADR 0002's `warn_budget_above` and `report_gas_above` are left out: they set a compile warning and a report threshold, and change nothing a continuation resumes, so tuning them rejects nothing in flight;
 - the flow's name, signature and body, and the step's number (ADR 0001).
 
 Tokens are hashed canonically: each token's own text, with spacing set only by the tokens. `TokenStream`'s printed form, whose spacing may change between toolchains, is not used. So a compiler upgrade alone rejects nothing, as ADR 0001 requires.
 
 ### `#[flows(schema_version = N)]`
 
-`schema_version = N`, a `u32`, is a new optional `#[flows(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like every argument, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
+`schema_version = N`, a `u32`, is a new optional `#[flows(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like the other arguments, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
 
 The developer bumps it when a change outside a flow makes continuations written before unsafe to resume. Examples:
 - a carried type's fields, their order or their meaning change;

@@ -297,6 +297,60 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    let run =
+        |method: &'static str| probe.call(method).args_json(json!({ "token": ft.id() })).max_gas().transact();
+    let res = record(run("reported_reads").await?);
+    assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+    let lines = logs(&res);
+    // A resume step's report starts its line's text or follows another note
+    // in it (after `, ` with tracing, `; ` without); a finalizer's says so.
+    let reported = |lines: &[String], what: &str| {
+        let at = [": ", ", ", "; "].map(|sep| format!("{sep}{what} used"));
+        lines
+            .iter()
+            .any(|l| at.iter().any(|a| l.contains(a.as_str())) && l.contains("reserved for its own code"))
+    };
+    for what in ["step 1", "step 2", "finalizer of step 1", "finalizer of step 2"] {
+        assert!(reported(&lines, what), "{what}: {lines:#?}");
+    }
+    let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':');
+    let prefix = format!("near-flow: reported_reads {id}: ");
+    assert!(
+        lines.iter().all(|l| l.starts_with(&prefix)),
+        "every line has the flow's prefix, {prefix:?}: {lines:#?}"
+    );
+
+    // A flow that fails, and one that forwards, in the step after its read.
+    for method in ["reported_failure", "reported_forward"] {
+        let lines = logs(&record(run(method).await?));
+        assert!(reported(&lines, "step 1"), "{method}: {lines:#?}");
+    }
+    Ok(())
+}
+
+/// At the default threshold, a flow within its reservation reports nothing.
+#[tokio::test]
+async fn nothing_is_reported_within_the_default_threshold() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    probe.call("new").transact().await?.into_result()?;
+    ft.call("new").transact().await?.into_result()?;
+    let res =
+        record(probe.call("three_reads").args_json(json!({ "token": ft.id() })).max_gas().transact().await?);
+    assert!(res.is_success(), "{res:#?}");
+    let lines = logs(&res);
+    assert!(!lines.iter().any(|l| l.contains("reserved for its own code")), "{lines:#?}");
+    Ok(())
+}
+
 fn logs(res: &ExecutionFinalResult) -> Vec<String> {
     res.logs().into_iter().map(str::to_owned).filter(|l| l.starts_with("near-flow: ")).collect()
 }
