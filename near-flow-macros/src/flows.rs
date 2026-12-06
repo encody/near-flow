@@ -1316,7 +1316,7 @@ mod tests {
             "{bounded}"
         );
         let unbounded = out(
-            quote! { #[flow::unbounded] let s = String::new(); let _ = X::at(&t).go().await; s.len() as u64 },
+            quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; s.len() as u64 },
         );
         assert!(unbounded.contains("await_exit (1u16 , 0u64"), "{unbounded}");
         assert!(unbounded.contains("1u16 , 0u64 , & __flow_schema"), "{unbounded}");

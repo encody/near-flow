@@ -20,14 +20,14 @@ The macro can't see those types. Carried locals' types are inferred, and `Order`
   - A hand-written impl writes it with `borsh_bounded::layout(name, parts)`, and must change it when its encoding changes. A missing constant is a compile error, so no existing impl silently gets a default.
 - **`CarriedTypes::LAYOUT`** composes the layouts of an `.await`'s carried locals, in order.
 - **The schema:** `FlowMeta::schema(step, layout)` is the step's code hash mixed with that layout. `await_exit` writes it into the continuation, and `check_layout` computes the same from the resuming code's carried types and compares, before any local is restored. A mismatch fails the step with "started by other code, or carries values of other types", as a code change does.
-- **Unbounded locals:** an `.await` that carries a `#[flow::unbounded]` local has no carried-type list, so it passes layout 0 and its schema is the code hash alone, as before.
+- **Unbounded locals:** an `.await` that carries a `#[flow(unbounded)]` local has no carried-type list, so it passes layout 0 and its schema is the code hash alone, as before.
 
 The continuation's encoding doesn't change: no byte is added, and `FORMAT_VERSION` stays. Field names are hashed, so swapping two fields of the same type is refused, and so is a rename. The rename is a needless rejection, but it happens only on a deploy that skipped the drain.
 
 ### When to bump `schema_version`, amended
 
 A contract that deploys without `assert_drained` no longer bumps `schema_version` for a derived carried type's encoding change. It still bumps it for:
-- an encoding change the layout can't see: a hand-written Borsh or `MaxBorshSize` impl whose `BORSH_LAYOUT` wasn't changed, a `serialize_with` function, or a local marked `#[flow::unbounded]`;
+- an encoding change the layout can't see: a hand-written Borsh or `MaxBorshSize` impl whose `BORSH_LAYOUT` wasn't changed, a `serialize_with` function, or a local marked `#[flow(unbounded)]`;
 - a change of meaning without a change of type;
 - a change to code a flow runs before an `.await` and relies on after it.
 

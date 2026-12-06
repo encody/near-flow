@@ -267,7 +267,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `assert_drained` must bump `#[near_flow::flows(schema_version = N)]` whenever a change outside its
   flows (ADR 0005):
   - changes the encoding of a carried type that the layout doesn't see: a hand-written Borsh
-    or `MaxBorshSize` impl, a field's `serialize_with`, or a local marked `#[flow::unbounded]`;
+    or `MaxBorshSize` impl, a field's `serialize_with`, or a local marked `#[flow(unbounded)]`;
   - changes what a carried value means without changing its type;
   - changes code that a flow runs before an `.await` and relies on after it.
 
