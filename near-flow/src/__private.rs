@@ -240,7 +240,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// }
 /// ```
 ///
-/// A budget within `warn_budget_above` gives no warning:
+/// A budget within `warn_prepaid_gas_above` gives no warning:
 ///
 /// ```
 /// #![deny(deprecated)]
@@ -250,7 +250,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled, warn_budget_above = Gas::from_tgas(1000))]
+/// #[near_flow::flows(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1000))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -269,7 +269,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled, warn_budget_above = Gas::from_tgas(1))]
+/// #[near_flow::flows(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -350,8 +350,8 @@ pub struct FlowMeta {
     /// the step code passes them to [`trace_bound`].
     pub bounds: &'static [&'static str],
     /// A receipt using more than this percentage of its reservation is
-    /// reported (`#[flows(report_gas_above = ..)]`).
-    pub report_gas_above: u8,
+    /// reported (`#[flows(report_gas_above_percent = ..)]`).
+    pub report_gas_above_percent: u8,
     /// `#[flow(unprofiled)]` (ADR 0007): planned from the defaults, calls
     /// are built with their own settings, unchecked, resume receipts share
     /// unused gas with them, and nothing is logged for profiling.
@@ -752,7 +752,7 @@ pub fn step_gas_override(gas: near_sdk::Gas) {
 /// Settings as tag fields: what each asks for, and which are overrides.
 fn settings_fields(name: &str, settings: &[(u64, bool)]) -> String {
     format!(
-        " {name}_hints={} {name}_exact={}",
+        " {name}_settings={} {name}_overridden={}",
         joined(settings.iter().map(|s| s.0)),
         joined(settings.iter().enumerate().filter(|(_, s)| s.1).map(|(i, _)| i))
     )
@@ -767,7 +767,7 @@ fn joined<T: ToString>(items: impl Iterator<Item = T>) -> String {
 /// forwarded call.
 fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward: Option<&Pending>) {
     let mut fields = format!(
-        " hint={} exact={} detached={}{}",
+        " setting={} overridden={} detached={}{}",
         step.exact.unwrap_or(step.hint),
         u8::from(step.exact.is_some()),
         step.detached_settings.len(),
@@ -785,7 +785,7 @@ fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward:
     if let Some(p) = forward {
         let (ask, exact) = p.setting();
         fields.push_str(&format!(
-            " forward=1 forward_prebuilt={} forward_hint={ask} forward_exact={}",
+            " forward=1 forward_prebuilt={} forward_setting={ask} forward_overridden={}",
             u8::from(p.prebuilt()),
             u8::from(exact)
         ));
@@ -987,9 +987,9 @@ pub(crate) fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u
 }
 
 /// The report line for a receipt (`what`) whose own code used more than
-/// `report_gas_above` percent of `room`, the gas its reservation left it.
+/// `report_gas_above_percent` percent of `room`, the gas its reservation left it.
 fn usage_report(meta: &FlowMeta, what: impl FnOnce() -> String, used: u64, room: u64) -> Option<String> {
-    let percent = over_threshold(used, room, meta.report_gas_above)?;
+    let percent = over_threshold(used, room, meta.report_gas_above_percent)?;
     Some(format!(
         "{} used {percent}% of the {} reserved for its own code",
         what(),
@@ -1351,7 +1351,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
     }
 }
 
-/// Logs a finalizer that used more than `report_gas_above` percent of its
+/// Logs a finalizer that used more than `report_gas_above_percent` percent of its
 /// gas. All its code is near-flow's, so it logs directly.
 /// `len`: the encoded outcome's length.
 fn report_finalizer(meta: &FlowMeta, args: &FinalizeArgs, len: usize) {

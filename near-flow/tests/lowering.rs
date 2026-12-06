@@ -284,11 +284,6 @@ impl Lab {
         val(a) + val(b)
     }
 
-    /// near-sdk's `.gas(..)`, written in the awaited expression: counted.
-    pub async fn fixed_gas(&mut self, svc: AccountId) -> u64 {
-        val(ext_svc::ext_awaitable(svc).get("f".into()).gas(Gas::from_tgas(25)).await)
-    }
-
     /// A gas setting built in a helper.
     pub async fn hidden_gas(&mut self, svc: AccountId) -> u64 {
         val(hidden(svc).await)
@@ -714,13 +709,6 @@ fn gas_settings_reserve_gas_for_calls() {
     let static_gas: Vec<u64> = run.pending_calls().iter().map(|c| c.static_gas).collect();
     assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas(), Gas::from_tgas(4).as_gas()]);
     assert_eq!(t.take_detached()[0].static_gas, Gas::from_tgas(7).as_gas());
-}
-
-#[test]
-fn near_sdk_gas_counts_as_a_setting() {
-    let mut t = tester();
-    let run = t.start(|c| c.fixed_gas(svc()));
-    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(25).as_gas());
 }
 
 /// A setting built in a helper is a setting like any other: profiling

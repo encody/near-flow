@@ -19,9 +19,13 @@ use proc_macro::TokenStream;
 /// Arguments, all optional, each at most once:
 ///
 /// - `max_result_len = <bytes>`: the longest result a call may return.
-/// - `warn_budget_above = <Gas>`: a flow whose budget is above this gets a
-///   compile warning (default `Gas::from_tgas(500)`). A `Gas` expression the
-///   compiler evaluates, such as `Gas::from_tgas(300)` or a named constant.
+/// - `warn_prepaid_gas_above = <Gas>`: a flow that needs more prepaid gas
+///   than this gets a compile warning (default `Gas::from_tgas(500)`). A
+///   `Gas` expression the compiler evaluates, such as `Gas::from_tgas(300)`
+///   or a named constant.
+/// - `report_gas_above_percent = <1..=100>`: a resume receipt or finalizer
+///   whose own code uses more than this percentage of what its reservation
+///   left it is reported in production (default 90).
 /// - `unprofiled`: every flow is unprofiled, as with
 ///   `#[flow(unprofiled)]` below, and the contract needs no `flow-gas.lock`.
 /// - `schema_version = <n>` (a `u32`): adding or changing it makes every
@@ -32,8 +36,8 @@ use proc_macro::TokenStream;
 ///   applies to this impl block only: a contract with several `#[flows]`
 ///   blocks bumps each block whose flows the change affects.
 ///
-/// Every argument but `gas`, `warn_budget_above` and `report_gas_above` is
-/// part of each flow's schema hash, so changing one rejects in-flight
+/// Every argument but `unprofiled`, `warn_prepaid_gas_above` and
+/// `report_gas_above_percent` is part of each flow's schema hash, so changing one rejects in-flight
 /// continuations the same way; their order and how a number is written don't
 /// count.
 ///

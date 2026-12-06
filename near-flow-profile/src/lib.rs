@@ -224,13 +224,13 @@ impl Lockfile {
                 Measured::Detached { index } => step.and_then(|s| s.detached.get(index).copied()),
             };
             let gas = worst.gas;
-            match (bound, worst.hint) {
+            match (bound, worst.setting) {
                 (None, _) => out.push(format!("{key}: used {gas} gas, and {FILE_NAME} has no bound for it")),
                 (Some(b), _) if gas > b => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
                 // A run would panic asking for more than its plan, or a
                 // changed override would be reserved at its old value.
-                (Some(b), Some(h)) if h > b || (worst.exact && h != b) => {
-                    let what = if worst.exact { "gas override" } else { "gas setting" };
+                (Some(b), Some(h)) if h > b || (worst.overridden && h != b) => {
+                    let what = if worst.overridden { "gas override" } else { "gas setting" };
                     out.push(format!("{key}: {what} of {h} gas, but its bound is {b}"))
                 }
                 _ => {}
@@ -242,13 +242,13 @@ impl Lockfile {
 
 /// Gas settings below the gas actually used: a hint there has no effect, and
 /// an override leaves the item short of what it used.
-pub fn weak_hints(observations: &[Observation]) -> Vec<String> {
+pub fn weak_settings(observations: &[Observation]) -> Vec<String> {
     worst(observations)
         .into_iter()
         .filter_map(|(key, worst)| {
-            let hint = worst.hint?;
+            let hint = worst.setting?;
             (hint < worst.gas).then(|| {
-                if worst.exact {
+                if worst.overridden {
                     format!("{key}: gas override of {hint} is below the {} gas it used", worst.gas)
                 } else {
                     format!(
@@ -291,10 +291,10 @@ impl fmt::Display for Key {
 
 struct Worst {
     gas: u64,
-    hint: Option<u64>,
+    setting: Option<u64>,
     /// Every observation was an override. One that wasn't, a path where the
     /// override isn't written, keeps its usage in the bound.
-    exact: bool,
+    overridden: bool,
     prebuilt: bool,
 }
 
@@ -302,8 +302,8 @@ impl Worst {
     /// An override exactly, when every observation had one; otherwise the
     /// worst usage plus `margin`, at least the largest setting.
     fn bound(&self, margin: Margin) -> u64 {
-        match self.hint {
-            Some(h) if self.exact => h,
+        match self.setting {
+            Some(h) if self.overridden => h,
             hint => margin.bound(self.gas).max(hint.unwrap_or(0)),
         }
     }
@@ -313,10 +313,10 @@ fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
     let mut out: BTreeMap<Key, Worst> = BTreeMap::new();
     for o in observations {
         let key = Key { flow: o.flow.clone(), step: o.step, measured: o.measured };
-        let w = out.entry(key).or_insert(Worst { gas: 0, hint: None, exact: true, prebuilt: false });
+        let w = out.entry(key).or_insert(Worst { gas: 0, setting: None, overridden: true, prebuilt: false });
         w.gas = w.gas.max(o.gas);
-        w.hint = w.hint.max(o.hint);
-        w.exact &= o.exact;
+        w.setting = w.setting.max(o.setting);
+        w.overridden &= o.overridden;
         w.prebuilt |= o.prebuilt;
     }
     out
@@ -335,13 +335,12 @@ pub struct Observation {
     /// The step's layout hash (on [`Measured::Receipt`] only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
-    /// The gas its settings asked for, if any: a hint, near-sdk's static gas
-    /// or an override.
+    /// The gas its settings asked for, if any: a hint or an override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<u64>,
-    /// `hint` is an override: the bound is exactly it.
+    pub setting: Option<u64>,
+    /// `setting` is an override: the bound is exactly it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exact: bool,
+    pub overridden: bool,
     /// A call built with near-sdk's builder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prebuilt: bool,
@@ -378,10 +377,10 @@ pub enum TagKind {
     /// What a step's receipt created, in order: `detached` calls, then either
     /// `calls` awaited calls (resuming into step `next`) or a `forward`ed
     /// call. Also `prebuilt` (indices into the calls), `forward_prebuilt`,
-    /// what the receipt's own `gas_hint!`s or `gas_override!`s ask (`hint`,
-    /// `exact`), and per item what its settings ask, `call_hints`,
-    /// `detached_hints`, `forward_hint` (0: nothing), and which are
-    /// overrides, `call_exact`, `detached_exact` (indices), `forward_exact`.
+    /// what the receipt's own `gas_hint!`s or `gas_override!`s ask (`setting`,
+    /// `overridden`), and per item what its settings ask, `call_settings`,
+    /// `detached_settings`, `forward_setting` (0: nothing), and which are
+    /// overrides, `call_overridden`, `detached_overridden` (indices), `forward_overridden`.
     Schedule,
     Wrap,
 }
@@ -418,7 +417,7 @@ impl Tag {
     }
 }
 
-fn hint(value: u64) -> Option<u64> {
+fn setting(value: u64) -> Option<u64> {
     (value != 0).then_some(value)
 }
 
@@ -457,8 +456,8 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                 measured,
                 gas,
                 layout: None,
-                hint: None,
-                exact: false,
+                setting: None,
+                overridden: false,
                 prebuilt: false,
             };
             match tag.kind {
@@ -471,8 +470,8 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     });
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
-                        hint: end.as_ref().and_then(|t| hint(t.number("hint"))),
-                        exact: end.is_some_and(|t| t.number("exact") == 1),
+                        setting: end.as_ref().and_then(|t| setting(t.number("setting"))),
+                        overridden: end.is_some_and(|t| t.number("overridden") == 1),
                         ..observation(tag.step, Measured::Receipt, r.gas_burnt)
                     })
                 }
@@ -480,21 +479,21 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                 TagKind::Wrap => {}
                 TagKind::Schedule => {
                     let mut children = r.children.iter();
-                    let detached_hints = tag.numbers("detached_hints");
-                    let detached_exact = tag.numbers("detached_exact");
+                    let detached_settings = tag.numbers("detached_settings");
+                    let detached_overridden = tag.numbers("detached_overridden");
                     for index in 0..tag.number("detached") as usize {
                         let Some(child) = children.next() else { break };
                         out.push(Observation {
-                            hint: hint(detached_hints.get(index).copied().unwrap_or(0)),
-                            exact: detached_exact.contains(&(index as u64)),
+                            setting: setting(detached_settings.get(index).copied().unwrap_or(0)),
+                            overridden: detached_overridden.contains(&(index as u64)),
                             ..observation(tag.step, Measured::Detached { index }, subtree(child))
                         });
                     }
                     if tag.number("forward") == 1 {
                         if let Some(child) = children.next() {
                             out.push(Observation {
-                                hint: hint(tag.number("forward_hint")),
-                                exact: tag.number("forward_exact") == 1,
+                                setting: setting(tag.number("forward_setting")),
+                                overridden: tag.number("forward_overridden") == 1,
                                 prebuilt: tag.number("forward_prebuilt") == 1,
                                 ..observation(tag.step, Measured::Forward, subtree(child))
                             });
@@ -503,13 +502,13 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     }
                     let next = tag.number("next") as u16;
                     let prebuilt = tag.numbers("prebuilt");
-                    let call_hints = tag.numbers("call_hints");
-                    let call_exact = tag.numbers("call_exact");
+                    let call_settings = tag.numbers("call_settings");
+                    let call_overridden = tag.numbers("call_overridden");
                     for index in 0..tag.number("calls") as usize {
                         let Some(child) = children.next() else { break };
                         out.push(Observation {
-                            hint: hint(call_hints.get(index).copied().unwrap_or(0)),
-                            exact: call_exact.contains(&(index as u64)),
+                            setting: setting(call_settings.get(index).copied().unwrap_or(0)),
+                            overridden: call_overridden.contains(&(index as u64)),
                             prebuilt: prebuilt.contains(&(index as u64)),
                             ..observation(next, Measured::Call { index }, subtree(child))
                         });
@@ -586,8 +585,8 @@ mod tests {
             measured,
             gas,
             layout: None,
-            hint: None,
-            exact: false,
+            setting: None,
+            overridden: false,
             prebuilt: false,
         }
     }
@@ -601,7 +600,7 @@ mod tests {
                 1,
                 &[
                     "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
-                    "near-flow-profile: pkg f schedule 0 hint=7 exact=0 next=1 calls=2 prebuilt=1 detached=1 forward=0 call_hints=0,9 call_exact=1 detached_hints=0 detached_exact=",
+                    "near-flow-profile: pkg f schedule 0 setting=7 overridden=0 next=1 calls=2 prebuilt=1 detached=1 forward=0 call_settings=0,9 call_overridden=1 detached_settings=0 detached_overridden=",
                 ],
                 &[2, 3, 5, 6, 7],
                 10,
@@ -614,7 +613,7 @@ mod tests {
                 6,
                 &[
                     "near-flow-profile: pkg f resume 1 layout=00000000000000bb",
-                    "near-flow-profile: pkg f schedule 1 detached=0 forward=1 forward_prebuilt=1 forward_hint=70",
+                    "near-flow-profile: pkg f schedule 1 detached=0 forward=1 forward_prebuilt=1 forward_setting=70",
                 ],
                 &[8, 9],
                 40,
@@ -627,15 +626,15 @@ mod tests {
         got.sort_by_key(|o| (o.step, o.measured));
         let mut entry = obs("f", 0, Measured::Receipt, 10);
         entry.layout = Some("00000000000000aa".into());
-        entry.hint = Some(7);
+        entry.setting = Some(7);
         let mut resume = obs("f", 1, Measured::Receipt, 40);
         resume.layout = Some("00000000000000bb".into());
         let mut call_b = obs("f", 1, Measured::Call { index: 1 }, 30);
-        call_b.hint = Some(9);
-        call_b.exact = true;
+        call_b.setting = Some(9);
+        call_b.overridden = true;
         call_b.prebuilt = true;
         let mut forward = obs("f", 1, Measured::Forward, 60);
-        forward.hint = Some(70);
+        forward.setting = Some(70);
         forward.prebuilt = true;
         assert_eq!(
             got,
@@ -689,15 +688,15 @@ mod tests {
     fn settings_raise_or_set_bounds() {
         let mut lock = Lockfile::new();
         let mut hinted = obs("f", 1, Measured::Call { index: 0 }, 10);
-        hinted.hint = Some(50);
+        hinted.setting = Some(50);
         let mut overridden = obs("f", 1, Measured::Call { index: 1 }, 10);
-        overridden.hint = Some(5);
-        overridden.exact = true;
+        overridden.setting = Some(5);
+        overridden.overridden = true;
         let mut low_hint = obs("f", 1, Measured::Call { index: 2 }, 10);
-        low_hint.hint = Some(3);
+        low_hint.setting = Some(3);
         lock.apply(&[hinted, overridden.clone(), low_hint], Margin { percent: 20, floor: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![50, 5, 12]);
-        let weak = weak_hints(&[overridden]);
+        let weak = weak_settings(&[overridden]);
         assert!(weak[0].contains("gas override of 5 is below the 10 gas it used"), "{weak:?}");
     }
 
@@ -706,8 +705,8 @@ mod tests {
     #[test]
     fn an_override_on_some_runs_is_a_floor() {
         let mut overridden = obs("f", 1, Measured::Call { index: 0 }, 4);
-        overridden.hint = Some(5);
-        overridden.exact = true;
+        overridden.setting = Some(5);
+        overridden.overridden = true;
         let mut lock = Lockfile::new();
         lock.apply(
             &[overridden, obs("f", 1, Measured::Call { index: 0 }, 20)],
@@ -736,12 +735,12 @@ mod tests {
         let mut lock = Lockfile::new();
         lock.apply(&[obs("f", 1, Measured::Call { index: 0 }, 10)], margin);
         let mut raised = obs("f", 1, Measured::Call { index: 0 }, 10);
-        raised.hint = Some(50);
+        raised.setting = Some(50);
         let v = lock.violations(&[raised]);
         assert!(v.len() == 1 && v[0].contains("gas setting of 50 gas, but its bound is 10"), "{v:?}");
         let mut lowered = obs("f", 1, Measured::Call { index: 0 }, 5);
-        lowered.hint = Some(8);
-        lowered.exact = true;
+        lowered.setting = Some(8);
+        lowered.overridden = true;
         let v = lock.violations(&[lowered]);
         assert!(v.len() == 1 && v[0].contains("gas override of 8 gas"), "{v:?}");
     }
@@ -755,8 +754,8 @@ mod tests {
             &[
                 "near-flow-profile: pkg outer entry 0 layout=00000000000000aa",
                 "near-flow-profile: pkg inner entry 0 layout=00000000000000bb",
-                "near-flow-profile: pkg inner schedule 0 hint=2 exact=1 detached=0 forward=0",
-                "near-flow-profile: pkg outer schedule 0 hint=9 exact=0 detached=0 forward=0",
+                "near-flow-profile: pkg inner schedule 0 setting=2 overridden=1 detached=0 forward=0",
+                "near-flow-profile: pkg outer schedule 0 setting=9 overridden=0 detached=0 forward=0",
             ],
             &[],
             10,
@@ -764,7 +763,7 @@ mod tests {
         let got = observe(&receipts);
         let setting = |flow: &str| {
             let o = got.iter().find(|o| o.flow == flow && o.measured == Measured::Receipt).unwrap();
-            (o.hint, o.exact)
+            (o.setting, o.overridden)
         };
         assert_eq!(setting("outer"), (Some(9), false));
         assert_eq!(setting("inner"), (Some(2), true));
@@ -791,10 +790,10 @@ mod tests {
     #[test]
     fn weak_hints_are_those_below_measured_usage() {
         let mut low = obs("f", 1, Measured::Call { index: 0 }, 50);
-        low.hint = Some(40);
+        low.setting = Some(40);
         let mut high = obs("f", 2, Measured::Receipt, 50);
-        high.hint = Some(60);
-        let weak = weak_hints(&[low, high]);
+        high.setting = Some(60);
+        let weak = weak_settings(&[low, high]);
         assert_eq!(weak.len(), 1, "{weak:?}");
         assert!(weak[0].contains("step 1 call 0: gas hint of 40 is below the 50 gas it used"), "{}", weak[0]);
     }

@@ -16,10 +16,10 @@ struct Args {
     unprofiled: bool,
     /// A budget above this gives a compile warning: a `Gas` expression,
     /// written as given, and how the warning names it.
-    warn_budget_above: (TokenStream, String),
+    warn_prepaid_gas_above: (TokenStream, String),
     /// A receipt using more than this percentage of its reservation is
     /// reported, in production too.
-    report_gas_above: u8,
+    report_gas_above_percent: u8,
     /// Every argument but [`UNHASHED_ARGS`], as `key = value` sorted by
     /// key: they are part of `SCHEMA_HASH`, but not their order or how a
     /// number is written.
@@ -27,20 +27,20 @@ struct Args {
 }
 
 const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `unprofiled`, \
-                             `warn_budget_above = <Gas>`, `report_gas_above = <percent>` or `schema_version = <n>`";
+                             `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>` or `schema_version = <n>`";
 
-/// `#[flows(max_result_len = N, unprofiled, warn_budget_above = T,
-/// report_gas_above = P, schema_version = N)]`, all
+/// `#[flows(max_result_len = N, unprofiled, warn_prepaid_gas_above = T,
+/// report_gas_above_percent = P, schema_version = N)]`, all
 /// optional, each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args = Args {
         cap: quote!(::core::option::Option::None),
         unprofiled: false,
-        warn_budget_above: (
+        warn_prepaid_gas_above: (
             quote!(::near_flow::__private::near_sdk::Gas::from_tgas(500)),
             crate::gas::tgas(500 * crate::gas::TGAS),
         ),
-        report_gas_above: 90,
+        report_gas_above_percent: 90,
         text: String::new(),
     };
     let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
@@ -75,16 +75,17 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                 nv.span(),
                 "near-flow: `gas = ..` is now `unprofiled`: `#[flows(unprofiled)]` (ADR 0007)",
             ));
-        } else if key == "warn_budget_above" {
+        } else if key == "warn_prepaid_gas_above" {
             let gas = gas_expr(&key, &nv.value)?;
-            args.warn_budget_above = (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
-        } else if key == "report_gas_above" {
+            args.warn_prepaid_gas_above =
+                (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
+        } else if key == "report_gas_above_percent" {
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            args.report_gas_above = lit.base10_parse()?;
-            if !(1..=100).contains(&args.report_gas_above) {
+            args.report_gas_above_percent = lit.base10_parse()?;
+            if !(1..=100).contains(&args.report_gas_above_percent) {
                 return Err(syn::Error::new(
                     lit.span(),
-                    "near-flow: `report_gas_above` is a percentage, 1 to 100",
+                    "near-flow: `report_gas_above_percent` is a percentage, 1 to 100",
                 ));
             }
         } else if key == "schema_version" {
@@ -110,7 +111,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
 /// they stay out of the schema hash (ADR 0005): thresholds for diagnostics,
 /// and how gas is planned, which a continuation carries as its reservation
 /// (ADR 0007).
-const UNHASHED_ARGS: [&str; 3] = ["warn_budget_above", "report_gas_above", "unprofiled"];
+const UNHASHED_ARGS: [&str; 3] = ["warn_prepaid_gas_above", "report_gas_above_percent", "unprofiled"];
 
 /// A gas argument's value: an expression of type `Gas` the compiler
 /// evaluates, such as `Gas::from_tgas(200)` or a named constant. A bare
@@ -164,8 +165,7 @@ struct FlowOpts {
 }
 
 const FLOW_OPTS_EXPECTED: &str = "near-flow: expected `#[flow(unprofiled)]` or `#[flow(unprofiled, \
-                                  min_prepaid_gas = <Gas>)]` (`max_iterations`, `stored` and `legacy` are not \
-                                  available yet)";
+                                  min_prepaid_gas = <Gas>)]`";
 
 /// `#[flow(unprofiled, min_prepaid_gas = G)]` on a flow, at most once.
 fn parse_flow_opts(attrs: &[syn::Attribute]) -> syn::Result<FlowOpts> {
@@ -590,14 +590,14 @@ fn expand_flow(
     // condition holds.
     let mut checks = TokenStream::new();
     let budget_note = format!(
-        "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_budget_above` allows, which leaves \
+        "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
          a calling contract little room",
-        args.warn_budget_above.1
+        args.warn_prepaid_gas_above.1
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
         {
-            let above = as_gas(&args.warn_budget_above.0);
+            let above = as_gas(&args.warn_prepaid_gas_above.0);
             quote!(<#self_ty>::#budget_const > #above)
         },
         &budget_note,
@@ -618,7 +618,7 @@ fn expand_flow(
         )
     };
 
-    let report_gas_above = args.report_gas_above;
+    let report_gas_above_percent = args.report_gas_above_percent;
     let entry_location = crate::analysis::location(f.sig.ident.span());
     let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
     let exits = rw.exits.borrow().clone();
@@ -691,7 +691,7 @@ fn expand_flow(
             steps: &[#(#step_locations),*],
             exits: &[#((#exit_kinds, #exit_locations)),*],
             bounds: &[#(#bound_labels),*],
-            report_gas_above: #report_gas_above,
+            report_gas_above_percent: #report_gas_above_percent,
             unprofiled: #unprofiled,
         };
 
@@ -906,7 +906,6 @@ mod tests {
             quote! { let r = X::at(&t).get().gas_hint(Gas::from_tgas(a)).await; Ok(a) },
             quote! { let g = Gas::from_tgas(5); X::at(&t).go().gas_override(g).detach(); Ok(a) },
             quote! { if a > 1 { near_flow::gas_hint!(Gas::from_tgas(self.n)); } Ok(a) },
-            quote! { let r = ext_meter::ext_awaitable(t).gas(a).await; Ok(a) },
         ] {
             assert_eq!(expand_err(body.clone()), "", "{body}");
         }
@@ -922,33 +921,36 @@ mod tests {
 
     #[test]
     fn gas_arguments_parse_and_are_checked() {
-        let args = super::parse_args(quote!(warn_budget_above = Gas::from_tgas(200), report_gas_above = 75))
-            .unwrap();
-        assert_eq!(args.warn_budget_above.1, "`Gas::from_tgas(200)`");
+        let args = super::parse_args(quote!(
+            warn_prepaid_gas_above = Gas::from_tgas(200),
+            report_gas_above_percent = 75
+        ))
+        .unwrap();
+        assert_eq!(args.warn_prepaid_gas_above.1, "`Gas::from_tgas(200)`");
         let shown = |t| super::shown(&t);
         assert_eq!(shown(quote!(near_sdk::Gas::from_tgas(LIMIT + 1))), "near_sdk::Gas::from_tgas(LIMIT + 1)");
         assert_eq!(
             shown(quote!(Gas::from_ggas(200_500).saturating_mul(2))),
             "Gas::from_ggas(200_500).saturating_mul(2)"
         );
-        assert_eq!(args.report_gas_above, 75);
-        let err = super::parse_args(quote!(warn_budget_above = 200)).err().unwrap().to_string();
+        assert_eq!(args.report_gas_above_percent, 75);
+        let err = super::parse_args(quote!(warn_prepaid_gas_above = 200)).err().unwrap().to_string();
         assert!(
-            err.contains("takes a `Gas` expression, such as `warn_budget_above = Gas::from_tgas(200)`"),
+            err.contains("takes a `Gas` expression, such as `warn_prepaid_gas_above = Gas::from_tgas(200)`"),
             "{err}"
         );
-        let err = super::parse_args(quote!(report_gas_above = 0)).err().unwrap().to_string();
+        let err = super::parse_args(quote!(report_gas_above_percent = 0)).err().unwrap().to_string();
         assert!(err.contains("a percentage, 1 to 100"), "{err}");
-        assert!(super::parse_args(quote!(report_gas_above = 101)).is_err());
-        assert!(super::parse_args(quote!(warn_budget_above = "x")).is_err());
-        assert!(super::parse_args(quote!(warn_budget_above = LIMIT)).is_ok(), "a named constant");
+        assert!(super::parse_args(quote!(report_gas_above_percent = 101)).is_err());
+        assert!(super::parse_args(quote!(warn_prepaid_gas_above = "x")).is_err());
+        assert!(super::parse_args(quote!(warn_prepaid_gas_above = LIMIT)).is_ok(), "a named constant");
         // Diagnostics don't reach the schema hash; other arguments do.
         let text = |a| super::parse_args(a).unwrap().text;
         assert_eq!(
-            text(quote!(report_gas_above = 75, warn_budget_above = Gas::from_tgas(200))),
+            text(quote!(report_gas_above_percent = 75, warn_prepaid_gas_above = Gas::from_tgas(200))),
             text(quote!())
         );
-        assert_ne!(text(quote!(schema_version = 2, report_gas_above = 75)), text(quote!()));
+        assert_ne!(text(quote!(schema_version = 2, report_gas_above_percent = 75)), text(quote!()));
     }
 
     /// Without a lockfile (this crate has none), every site is a gap: native
@@ -968,7 +970,7 @@ mod tests {
         let out = super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string();
         assert!(out.contains("the entry (never profiled)"), "{out}");
         assert!(out.contains("cfg (target_arch = \"wasm32\")") && out.contains("PROFILE"), "{out}");
-        assert!(out.contains("warn_budget_above"), "the budget warning is emitted: {out}");
+        assert!(out.contains("warn_prepaid_gas_above"), "the budget warning is emitted: {out}");
         assert!(out.contains("There is no flow-gas.lock") && out.contains("#[flow(unprofiled)]"), "{out}");
     }
 
@@ -1213,7 +1215,7 @@ mod tests {
         assert!(err(none(), quote!(#[flow(unprofiled, min_prepaid_gas = 120)]))
             .contains("such as `min_prepaid_gas = Gas::from_tgas(120)`"));
         assert!(err(none(), quote!(#[flow(unprofiled, budget = Gas::from_tgas(1))])).contains("expected"));
-        assert!(err(none(), quote!(#[flow(stored)])).contains("not available yet"));
+        assert!(err(none(), quote!(#[flow(stored)])).contains("expected"));
         assert!(err(none(), quote!(#[flow(unprofiled, unprofiled)])).contains("expected"));
         assert!(err(none(), quote!(#[flow(unprofiled)] #[flow(unprofiled)])).contains("one `#[flow(..)]`"));
         assert!(err(quote!(gas = "manual"), none()).contains("is now `unprofiled`"));

@@ -37,7 +37,8 @@ enum NearFlow {
 #[derive(clap::Args)]
 struct Args {
     /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none, or uses more than its gas hint (for CI).
+    /// none, if a gas setting is above its bound or an override no longer
+    /// equals it, or if a setting is below the gas used (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
@@ -181,7 +182,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         };
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
         let existing = load(&path)?;
-        let weak = near_flow_profile::weak_hints(&observations);
+        let weak = near_flow_profile::weak_settings(&observations);
         if args.check {
             let lock = existing.unwrap_or_else(Lockfile::new);
             violations.extend(lock.violations(&observations).into_iter().map(|v| format!("{package}: {v}")));

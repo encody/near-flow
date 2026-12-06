@@ -62,7 +62,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **Typed calls.** `#[near_flow::ext(ext_ft)]` replaces `#[ext_contract(ext_ft)]` and
   expands to it. `ext_ft::ext(..)` is near-sdk's untyped builder, unchanged;
   `ext_ft::ext_awaitable(account)` is the typed one, whose methods return `Call<R>`. Set
-  `.deposit(..)`, `.gas(..)` and `.gas_weight(..)` after the method; they are applied with
+  `.deposit(..)`, `.gas_hint(..)`, `.gas_override(..)` and `.gas_weight(..)` after the method; they are applied with
   near-sdk's `with_*` setters, and arguments are encoded by near-sdk's generated method.
   Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
 - **Untyped promises** become awaitable at the end of the chain: `.returns::<R>()` (JSON),
@@ -159,10 +159,14 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   | Setting | Applies to | Effect |
   | --- | --- | --- |
-  | `.gas_hint(g)`, near-sdk's `.gas(g)` | a call | at least `g`: the larger of `g` and the profiled bound |
+  | `.gas_hint(g)` | a call | at least `g`: the larger of `g` and the profiled bound |
   | `.gas_override(g)` | a call | exactly `g`, whatever was profiled |
   | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` (hints in a step add up) |
   | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` (overrides in a step add up) |
+
+  On a call, the last `.gas_hint(..)` or `.gas_override(..)` wins, as for any builder
+  setting. In a step, `gas_hint!`s and `gas_override!`s add up instead: each helper the
+  step calls can declare its own part.
 
   Settings are runtime values (ADR 0007): any expression (`Gas::from_tgas(self.n)`, a
   per-item hint inside a join), written anywhere in the step's code, helpers included.
@@ -175,12 +179,12 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   override below the gas used gives a profiling warning. A setting doesn't stand in for a
   measurement: a call or step no test reaches is still a gap.
 
-  A budget above 500 Tgas gives a compile warning, since a contract calling the flow needs
-  room for its own receipts (`#[flows(warn_budget_above = Gas::from_tgas(300))]`, any `Gas`
+  A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
+  contract calling the flow needs room for its own receipts (`#[flows(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
   expression the compiler can evaluate). In production, a
   resume receipt or finalizer whose own code uses more than 90% of what its reservation left
   it, past the static gas and fees of the receipts it creates
-  (`#[flows(report_gas_above = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
+  (`#[flows(report_gas_above_percent = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
   the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next
   resume's first line or, when the flow ends there, in a `__flow_note` receipt, whose gas
   every flow reserves on its ending paths. It catches state, inputs or callees outgrowing

@@ -166,7 +166,7 @@ impl Source {
     fn build_with_gas(self, gas: Gas) -> Promise {
         match self {
             Source::Lazy { build, mut config } => {
-                config.static_gas = config.static_gas.max(gas);
+                config.static_gas = gas;
                 build(config)
             }
             Source::Built(p) => p,
@@ -234,13 +234,6 @@ impl<R, F> Call<R, F, Configurable> {
     /// Attaches a deposit (near-sdk's `with_attached_deposit`).
     pub fn deposit(mut self, amount: NearToken) -> Self {
         self.config().deposit = amount;
-        self
-    }
-
-    /// Sets the static minimum gas (near-sdk's `with_static_gas`). An
-    /// override: by default calls rely on their gas weight.
-    pub fn gas(mut self, gas: Gas) -> Self {
-        self.config().static_gas = gas;
         self
     }
 
@@ -408,7 +401,7 @@ impl Pending {
     /// or 0 for a promise near-sdk's builder built.
     pub(crate) fn static_gas(&self, min: Gas) -> Gas {
         match &self.source {
-            Source::Lazy { config, .. } => self.asked(min).max(config.static_gas),
+            Source::Lazy { .. } => self.asked(min),
             Source::Built(_) => Gas::from_gas(0),
         }
     }
