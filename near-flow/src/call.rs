@@ -157,12 +157,8 @@ enum Source {
 }
 
 impl Source {
-    fn build(self) -> Promise {
-        self.build_with_gas(Gas::from_gas(0))
-    }
-
-    /// A call configured after the method gets at least `gas` static gas; a
-    /// prebuilt promise keeps the gas near-sdk's builder gave it.
+    /// A call configured after the method gets `gas` static gas; a prebuilt
+    /// promise keeps the gas near-sdk's builder gave it.
     fn build_with_gas(self, gas: Gas) -> Promise {
         match self {
             Source::Lazy { build, mut config } => {
@@ -272,7 +268,8 @@ impl<R, F, S> Call<R, F, S> {
     /// used. Any expression, set anywhere before the call is awaited,
     /// forwarded or detached (ADR 0007). In an unprofiled flow, its static gas.
     pub fn gas_hint(mut self, gas: Gas) -> Self {
-        self.hint = Some(gas);
+        // The last setting wins, as for any builder setting.
+        (self.hint, self.exact) = (Some(gas), None);
         self
     }
 
@@ -283,8 +280,15 @@ impl<R, F, S> Call<R, F, S> {
     /// Recorded by profiling as [`Call::gas_hint`] is; in an unprofiled flow,
     /// its static gas.
     pub fn gas_override(mut self, gas: Gas) -> Self {
-        self.exact = Some(gas);
+        (self.hint, self.exact) = (None, Some(gas));
         self
+    }
+
+    /// What its settings ask for, built outside a flow: a hint or an
+    /// override is its static gas.
+    fn into_promise(self) -> Promise {
+        let gas = self.exact.or(self.hint).unwrap_or(Gas::from_gas(0));
+        self.source.build_with_gas(gas)
     }
 
     /// Skips decoding: resolves to the raw bytes. Only
@@ -326,13 +330,13 @@ impl<R, F, S> Call<R, F, S> {
 
 impl<R, F, S> From<Call<R, F, S>> for Promise {
     fn from(call: Call<R, F, S>) -> Promise {
-        call.source.build()
+        call.into_promise()
     }
 }
 
 impl<R, F, S> From<Call<R, F, S>> for PromiseOrValue<R> {
     fn from(call: Call<R, F, S>) -> PromiseOrValue<R> {
-        PromiseOrValue::Promise(call.source.build())
+        PromiseOrValue::Promise(call.into_promise())
     }
 }
 
@@ -576,5 +580,38 @@ impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
         let count = results.len() / A::CALLS;
         let mut results = results.into_iter();
         (0..count).map(|_| A::resume(&mut results)).collect()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    /// The static gas a call converted into a `Promise` is built with.
+    fn built_with(configure: impl FnOnce(Call<u64>) -> Call<u64>) -> u64 {
+        let seen = Rc::new(Cell::new(u64::MAX));
+        let s = seen.clone();
+        let call = Call::<u64>::__lazy(move |config| {
+            s.set(config.static_gas.as_gas());
+            Promise::new("svc.near".parse().unwrap())
+        });
+        let _ = Promise::from(configure(call));
+        seen.get()
+    }
+
+    #[test]
+    fn a_call_outside_a_flow_is_built_with_its_setting() {
+        assert_eq!(built_with(|c| c), 0);
+        assert_eq!(built_with(|c| c.gas_hint(Gas::from_tgas(5))), Gas::from_tgas(5).as_gas());
+        assert_eq!(built_with(|c| c.gas_override(Gas::from_tgas(30))), Gas::from_tgas(30).as_gas());
+    }
+
+    #[test]
+    fn the_last_gas_setting_wins() {
+        let hinted = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20));
+        assert_eq!(built_with(hinted), Gas::from_tgas(20).as_gas());
+        let overridden = |c: Call<u64>| c.gas_hint(Gas::from_tgas(20)).gas_override(Gas::from_tgas(5));
+        assert_eq!(built_with(overridden), Gas::from_tgas(5).as_gas());
     }
 }

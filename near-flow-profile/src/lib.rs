@@ -250,6 +250,11 @@ pub fn weak_settings(observations: &[Observation]) -> Vec<String> {
             (hint < worst.gas).then(|| {
                 if worst.overridden {
                     format!("{key}: gas override of {hint} is below the {} gas it used", worst.gas)
+                } else if worst.any_overridden {
+                    format!(
+                        "{key}: gas override of {hint}, on some runs, is below the {} gas a run used",
+                        worst.gas
+                    )
                 } else {
                     format!(
                         "{key}: gas hint of {hint} is below the {} gas it used, so it has no effect",
@@ -292,9 +297,12 @@ impl fmt::Display for Key {
 struct Worst {
     gas: u64,
     setting: Option<u64>,
-    /// Every observation was an override. One that wasn't, a path where the
-    /// override isn't written, keeps its usage in the bound.
+    /// Every observation whose settings are known was an override. One that
+    /// wasn't, a path where the override isn't written, keeps its usage in
+    /// the bound.
     overridden: bool,
+    /// Some observation was an override.
+    any_overridden: bool,
     prebuilt: bool,
 }
 
@@ -313,10 +321,19 @@ fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
     let mut out: BTreeMap<Key, Worst> = BTreeMap::new();
     for o in observations {
         let key = Key { flow: o.flow.clone(), step: o.step, measured: o.measured };
-        let w = out.entry(key).or_insert(Worst { gas: 0, setting: None, overridden: true, prebuilt: false });
+        let w = out.entry(key).or_insert(Worst {
+            gas: 0,
+            setting: None,
+            overridden: true,
+            any_overridden: false,
+            prebuilt: false,
+        });
         w.gas = w.gas.max(o.gas);
         w.setting = w.setting.max(o.setting);
-        w.overridden &= o.overridden;
+        if !o.settings_unknown {
+            w.overridden &= o.overridden;
+        }
+        w.any_overridden |= o.overridden;
         w.prebuilt |= o.prebuilt;
     }
     out
@@ -344,6 +361,10 @@ pub struct Observation {
     /// A call built with near-sdk's builder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prebuilt: bool,
+    /// A receipt that panicked before logging what its settings asked for:
+    /// it neither has nor lacks an override.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_unknown: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -432,6 +453,27 @@ pub struct Receipt {
 }
 
 /// Measures every generated receipt among one transaction's receipts.
+/// Pairs each entry or resume tag with the schedule tag its step ends with,
+/// by index into `tags`. A flow entered from another flow's step runs inside
+/// it, so its tags nest: a schedule tag ends the innermost open step of the
+/// same flow and step, even one entered twice.
+fn schedule_tags(tags: &[Tag]) -> HashMap<usize, usize> {
+    let (mut open, mut ends) = (Vec::new(), HashMap::new());
+    for (i, t) in tags.iter().enumerate() {
+        let key = (&t.package, &t.flow, t.step);
+        match t.kind {
+            TagKind::Entry | TagKind::Resume => open.push((i, key)),
+            TagKind::Schedule => {
+                if let Some(at) = open.iter().rposition(|&(_, k)| k == key) {
+                    ends.insert(open.remove(at).0, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
 pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
     let by_id: HashMap<[u8; 32], &Receipt> = receipts.iter().map(|r| (r.id, r)).collect();
     let subtree = |id: &[u8; 32]| -> u64 {
@@ -448,7 +490,9 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
 
     let mut out = Vec::new();
     for r in receipts {
-        for tag in r.logs.iter().filter_map(|l| Tag::parse(l)) {
+        let tags: Vec<Tag> = r.logs.iter().filter_map(|l| Tag::parse(l)).collect();
+        let ends = schedule_tags(&tags);
+        for (i, tag) in tags.iter().enumerate() {
             let observation = |step: u16, measured: Measured, gas: u64| Observation {
                 package: tag.package.clone(),
                 flow: tag.flow.clone(),
@@ -459,19 +503,19 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                 setting: None,
                 overridden: false,
                 prebuilt: false,
+                settings_unknown: false,
             };
             match tag.kind {
                 TagKind::Entry | TagKind::Resume => {
-                    // The receipt's own settings are known when it ends: on
-                    // its flow's schedule tag, not a nested flow's.
-                    let end = r.logs.iter().filter_map(|l| Tag::parse(l)).find(|t| {
-                        t.kind == TagKind::Schedule
-                            && (&t.package, &t.flow, t.step) == (&tag.package, &tag.flow, tag.step)
-                    });
+                    // The receipt's own settings are known when it ends, on
+                    // its own schedule tag. A receipt that panicked first has
+                    // none: its settings are unknown, not absent.
+                    let end = ends.get(&i).map(|&j| &tags[j]);
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
-                        setting: end.as_ref().and_then(|t| setting(t.number("setting"))),
+                        setting: end.and_then(|t| setting(t.number("setting"))),
                         overridden: end.is_some_and(|t| t.number("overridden") == 1),
+                        settings_unknown: end.is_none(),
                         ..observation(tag.step, Measured::Receipt, r.gas_burnt)
                     })
                 }
@@ -588,6 +632,7 @@ mod tests {
             setting: None,
             overridden: false,
             prebuilt: false,
+            settings_unknown: false,
         }
     }
 
@@ -713,6 +758,46 @@ mod tests {
             Margin { percent: 0, floor: 0 },
         );
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![20]);
+    }
+
+    /// A receipt that panicked before logging its settings neither has nor
+    /// lacks its step's `gas_override!`: the override stays exact.
+    #[test]
+    fn a_panicked_receipt_keeps_its_steps_override() {
+        let receipts = vec![
+            receipt(
+                1,
+                &[
+                    "near-flow-profile: pkg f resume 1 layout=00000000000000aa",
+                    "near-flow-profile: pkg f schedule 1 setting=3 overridden=1 detached=0 forward=0",
+                ],
+                &[],
+                2,
+            ),
+            receipt(2, &["near-flow-profile: pkg f resume 1 layout=00000000000000aa"], &[], 10),
+        ];
+        let mut lock = Lockfile::new();
+        lock.apply(&observe(&receipts), Margin { percent: 20, floor: 0 });
+        assert_eq!(lock.step("f", 1).unwrap().receipt, Some(3));
+    }
+
+    /// A flow entered twice in one receipt: each entry takes the schedule tag
+    /// its own run ended with, the inner one's first.
+    #[test]
+    fn a_flow_entered_twice_pairs_its_tags_by_nesting() {
+        let receipts = vec![receipt(
+            1,
+            &[
+                "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
+                "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
+                "near-flow-profile: pkg f schedule 0 setting=2 overridden=1 detached=0 forward=0",
+                "near-flow-profile: pkg f schedule 0 setting=9 overridden=0 detached=0 forward=0",
+            ],
+            &[],
+            10,
+        )];
+        let got: Vec<_> = observe(&receipts).into_iter().map(|o| (o.setting, o.overridden)).collect();
+        assert_eq!(got, vec![(Some(9), false), (Some(2), true)], "outer first, as logged");
     }
 
     /// A failed run may stop before an item's worst path: its observations

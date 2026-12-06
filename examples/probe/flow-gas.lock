@@ -5,7 +5,7 @@ version = 2
 
 [flows.balances_at_once.steps.0]
 layout = "3678288635299553"
-receipt = 6146652184817
+receipt = 6146126937387
 
 [flows.balances_at_once.steps.1]
 layout = "583244ce40d0455c"
@@ -15,7 +15,7 @@ calls = [2399124260191, 2399124260191, 2399124260191, 2399124260191, 23991242601
 
 [flows.balances_except.steps.0]
 layout = "0bbebaeb758df0cf"
-receipt = 4382317645979
+receipt = 4382409794651
 
 [flows.balances_except.steps.2]
 layout = "a511122f35f4eb84"
@@ -25,17 +25,17 @@ calls = [2386918513712]
 
 [flows.balances_in_turn.steps.0]
 layout = "a495ff02a5d9955b"
-receipt = 4407162986840
+receipt = 4407093875336
 
 [flows.balances_in_turn.steps.2]
 layout = "b76ed977539f439c"
-receipt = 4195530771917
-finalize = 2327629414038
+receipt = 4195372448699
+finalize = 2327596462179
 calls = [2399124260191]
 
 [flows.read_then_forward.steps.0]
 layout = "8137089fe8203e87"
-receipt = 4347671238513
+receipt = 4347763387185
 
 [flows.read_then_forward.steps.1]
 layout = "7c5e17adc1a42095"
@@ -46,7 +46,7 @@ forward = 2399124260191
 
 [flows.reported_failure.steps.0]
 layout = "e862d1c4d3b1c8b6"
-receipt = 4335876967834
+receipt = 4335738744826
 
 [flows.reported_failure.steps.1]
 layout = "d5c27ade5996543a"
@@ -56,18 +56,18 @@ calls = [2379350104814]
 
 [flows.reported_forward.steps.0]
 layout = "d2affdb0ae8bf56d"
-receipt = 4341939413788
+receipt = 4341359590511
 
 [flows.reported_forward.steps.1]
 layout = "74dfad93e07e51e7"
-receipt = 4203484025989
-finalize = 2393226103935
+receipt = 4203195336604
+finalize = 2392677932501
 calls = [2379350104814]
-forward = 2499033910224
+forward = 2498685715601
 
 [flows.reported_reads.steps.0]
 layout = "57c0f150bc3efc8d"
-receipt = 4306304142573
+receipt = 4306626662925
 
 [flows.reported_reads.steps.1]
 layout = "bfa26da06f43ea78"
@@ -83,7 +83,7 @@ calls = [2379350104814]
 
 [flows.reserve_and_check.steps.0]
 layout = "cb3b63682ce1e6ea"
-receipt = 4653486438982
+receipt = 4653451037132
 
 [flows.reserve_and_check.steps.1]
 layout = "978abb1964e16a46"
@@ -93,7 +93,7 @@ calls = [2387078536687]
 
 [flows.three_reads.steps.0]
 layout = "00ffc19f50d6cc54"
-receipt = 4335634233256
+receipt = 4335611196088
 
 [flows.three_reads.steps.1]
 layout = "fcd1c93e59bdb32d"

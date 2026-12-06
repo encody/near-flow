@@ -1,6 +1,6 @@
 # ADR 0007: Gas settings are recorded by profiling, and a flow can opt out of profiling
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-05
 - **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flows(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in `SCHEMA_HASH`
 
@@ -120,6 +120,11 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 
 ## Rollout
 
+All shipped in #20:
+
 1. A and B: runtime settings, recorded settings in the profiler and the second pass; re-profile the examples.
 2. D, F and G: `#[flow(unprofiled, min_prepaid_gas = ..)]`, `#[flows(unprofiled)]`, the unprofiled resume weight, and removing `gas = "manual"`, with tests.
-3. Document C, D and E in the README.
+3. C, D and E documented in the README.
+4. H: the renames, and removing `Call::gas(..)`.
+
+Not covered, and not planned: the static gas of a call built with near-sdk's builder (A). The open questions above wait for a flow that needs them.
