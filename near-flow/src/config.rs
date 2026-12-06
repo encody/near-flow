@@ -59,7 +59,7 @@ pub const NOTE_GAS: Gas = Gas::from_gas(costs::defaults::NOTE);
 /// The default cap on a continuation's encoding
 /// (`#[flows(max_continuation_len = ..)]`). Every `.await` checks at compile
 /// time that what it carries fits (ADR 0003); the budget charges what it
-/// carries at its types' bounds, and this cap only for `#[flow::unbounded]`
+/// carries at its types' bounds, and this cap only for `#[flow(unbounded)]`
 /// locals.
 pub const MAX_CONTINUATION_LEN: usize = costs::defaults::MAX_CONTINUATION_LEN;
 

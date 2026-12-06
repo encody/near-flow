@@ -195,7 +195,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   (`MaxJsonLen`, `MaxBorshSize`, from the interface method's signature), the continuation at
   what it carries' bound. A type without a bound is charged at its cap:
   `#[flows(max_args_len = ..)]` (64 KiB by default; `.max_args_len(n)` lowers it per call),
-  the result cap, `#[flows(max_continuation_len = ..)]` (16 KiB) for `#[flow::unbounded]`
+  the result cap, `#[flows(max_continuation_len = ..)]` (16 KiB) for `#[flow(unbounded)]`
   locals. Each byte is priced at the costliest shape per byte near-flow's sandbox tests
   measure on its probe, plus 20% for other builds (`near_flow::config::prices`: 0.7 Tgas a KiB
   to decode JSON); the sending receipt reserves encoding and sending, the resume decoding, and

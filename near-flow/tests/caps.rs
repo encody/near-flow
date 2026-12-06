@@ -39,7 +39,7 @@ impl Caps {
     }
 
     /// Carries `note` without a bound.
-    pub async fn carry(&mut self, svc: AccountId, #[flow::unbounded] note: String) -> String {
+    pub async fn carry(&mut self, svc: AccountId, #[flow(unbounded)] note: String) -> String {
         let _ = ext_svc::ext_awaitable(svc).get("k".into()).gas_hint(Gas::from_tgas(5)).await;
         note
     }

@@ -662,18 +662,25 @@ impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use std::{cell::Cell, rc::Rc};
 
     /// The static gas a call converted into a `Promise` is built with.
     fn built_with(configure: impl FnOnce(Call<u64>) -> Call<u64>) -> u64 {
-        let seen = Rc::new(Cell::new(u64::MAX));
-        let s = seen.clone();
-        let call = Call::<u64>::__lazy(move |config| {
-            s.set(config.static_gas.as_gas());
-            Promise::new("svc.near".parse().unwrap())
-        });
-        let _ = Promise::from(configure(call));
-        seen.get()
+        let bounds = crate::__private::bound::CallBounds::default();
+        let call = Call::<u64>::__ext("svc.near".parse().unwrap(), "get", b"{}".to_vec(), bounds);
+        let before = near_sdk::test_utils::get_created_receipts().len();
+        drop(Promise::from(configure(call)));
+        let receipts = near_sdk::test_utils::get_created_receipts();
+        let receipt = receipts[before..].last().expect("a receipt");
+        receipt
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                near_sdk::mock::MockAction::FunctionCallWeight { prepaid_gas, .. } => {
+                    Some(prepaid_gas.as_gas())
+                }
+                _ => None,
+            })
+            .expect("a function call")
     }
 
     #[test]

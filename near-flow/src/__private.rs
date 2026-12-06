@@ -247,7 +247,7 @@ pub mod bound {
         }
     }
 
-    /// A continuation carrying a `#[flow::unbounded]` local: its cap, every
+    /// A continuation carrying a `#[flow(unbounded)]` local: its cap, every
     /// byte priced as a carried local's.
     pub fn unbounded_continuation(cap: usize) -> Size {
         let len = cap as u64;
