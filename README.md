@@ -272,8 +272,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
     or `MaxBorshSize` impl, a dependency's type whose impl borsh-bounded writes (near-sdk's
     `AccountId`, `PublicKey` and the like, after a near-sdk upgrade), or a field's
     `serialize_with`;
-  - changes any local carried across an `.await` that also carries a `#[flow(unbounded)]`
-    local: such an `.await` checks none of what it carries;
+  - changes the type of a `#[flow(unbounded)]` local, which has no layout;
   - changes what a carried value means without changing its type;
   - changes code that a flow runs before an `.await` and relies on after it.
 

@@ -758,14 +758,10 @@ impl FlowMeta {
     }
 
     /// The schema a continuation into `step` carries: the step's code hash,
-    /// mixed with the layout of what it carries. `layout` is 0 when a local
-    /// is carried without a bound, and so without a layout.
+    /// mixed with the layout of what it carries with a bound.
     pub fn schema(&self, step: u16, layout: u64) -> [u8; 8] {
         let code =
             *self.schemas.get(step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
-        if layout == 0 {
-            return code;
-        }
         borsh_bounded::layout("schema", &[u64::from_le_bytes(code), layout]).to_le_bytes()
     }
 

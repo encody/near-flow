@@ -1321,8 +1321,8 @@ mod tests {
         assert!(out.contains("There is no flow-gas.lock") && out.contains("#[flow(unprofiled)]"), "{out}");
     }
 
-    /// An `.await` carrying only bounded locals writes and checks their
-    /// layout; one carrying an unbounded local has none to give.
+    /// An `.await` writes and checks the layout of the locals it carries
+    /// with a bound, beside any it carries unbounded.
     #[test]
     fn carried_layouts_reach_the_schema() {
         let out = |body: proc_macro2::TokenStream| {
@@ -1342,11 +1342,11 @@ mod tests {
             bounded.contains("check_layout (& Self :: __FLOW_F_META , 1u16 , __flow_cw0 . layout ()"),
             "{bounded}"
         );
-        let unbounded = out(
-            quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; s.len() as u64 },
-        );
-        assert!(unbounded.contains("await_exit (1u16 , 0u64"), "{unbounded}");
-        assert!(unbounded.contains("1u16 , 0u64 , & __flow_schema"), "{unbounded}");
+        let mixed = out(quote! {
+            #[flow(unbounded)] let s = String::new(); let n = 1u64; let _ = X::at(&t).go().await; s.len() as u64 + n
+        });
+        assert!(mixed.contains("__flow_cw0 . bind (& (& n , ())"), "only the bounded local: {mixed}");
+        assert!(mixed.contains("await_exit (1u16 , __flow_cw0 . layout ()"), "{mixed}");
     }
 
     #[test]

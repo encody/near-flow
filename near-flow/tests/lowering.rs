@@ -901,5 +901,4 @@ fn what_an_await_carries_sets_its_layout() {
     let b = <(u128, (u64, ())) as CarriedTypes>::LAYOUT;
     assert_ne!(a, b, "the order of carried locals counts");
     assert_ne!(a, <(u64, ()) as CarriedTypes>::LAYOUT, "so does their number");
-    assert_ne!(a, 0, "0 means no layout (an unbounded local)");
 }
