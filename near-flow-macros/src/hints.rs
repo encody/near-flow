@@ -1,19 +1,17 @@
 //! Where a flow creates cross-contract calls: the calls an `.await` waits
 //! for, a `join_at_most`'s bound, and `.detach()` sites, with what the plan
-//! reads from each call's chain to size it (ADR 0002 C). Gas settings on
-//! them are runtime values: profiling records them (ADR 0007).
+//! reads from each call's chain to size it (ADR 0002 C). Settings on them
+//! are runtime values: profiling records gas settings (ADR 0007), and a
+//! size setting can only lower what the plan charged.
 
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
-use syn::{Expr, Stmt, Token};
+use syn::{Expr, Token};
 
 /// What the plan reads from a call's builder chain: what bounds the sizes
 /// it charges.
 #[derive(Clone, Debug, Default)]
 pub struct CallSite {
-    /// `.max_result_len(..)` written as a literal, which the budget charges;
-    /// any other is checked when the call is awaited.
-    pub result_cap: Option<Expr>,
     /// The `#[near_flow::ext]` method it calls, when written in the chain.
     pub ext: Option<ExtMethod>,
     /// `.raw()`: the result isn't decoded, so its type's bound doesn't apply.
@@ -61,15 +59,7 @@ pub fn call_site(call: &Expr) -> CallSite {
     loop {
         match e {
             Expr::MethodCall(m) => {
-                if configures(m) {
-                    out.raw |= m.method == "raw";
-                    if m.method == "max_result_len" {
-                        if let Some(arg @ Expr::Lit(_)) = m.args.first() {
-                            // The outermost setting wins, as at run time.
-                            out.result_cap.get_or_insert_with(|| arg.clone());
-                        }
-                    }
-                }
+                out.raw |= m.method == "raw" && configures(m);
                 if let Some(module) = ext_module(&m.receiver) {
                     out.ext = Some(ExtMethod { module, method: m.method.clone() });
                 }
@@ -82,52 +72,10 @@ pub fn call_site(call: &Expr) -> CallSite {
     }
 }
 
-/// The result cap on the calls a `join_at_most` joins: the one on the call a
-/// closure in its operand returns (`ids.map(|id| svc.get(id).max_result_len(64))`),
-/// or on a call chain written outside closures. Other chains in a closure
-/// aren't the joined call.
-fn join_item_cap(operand: &Expr) -> Option<Expr> {
-    struct Finder {
-        found: Option<Expr>,
-        closures: usize,
-    }
-    impl<'ast> Visit<'ast> for Finder {
-        fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
-            if self.found.is_none() {
-                self.found = call_site(tail(&c.body)).result_cap;
-            }
-            self.closures += 1;
-            syn::visit::visit_expr_closure(self, c);
-            self.closures -= 1;
-        }
-        fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-            if self.found.is_none() && self.closures == 0 && m.method == "max_result_len" && configures(m) {
-                self.found = call_site(&Expr::MethodCall(m.clone())).result_cap;
-                return;
-            }
-            syn::visit::visit_expr_method_call(self, m);
-        }
-    }
-    let mut finder = Finder { found: None, closures: 0 };
-    finder.visit_expr(operand);
-    finder.found
-}
-
-/// The value an expression ends with: a block's tail.
-fn tail(e: &Expr) -> &Expr {
-    match e {
-        Expr::Block(b) => match b.block.stmts.last() {
-            Some(Stmt::Expr(e, None)) => tail(e),
-            _ => e,
-        },
-        _ => e,
-    }
-}
-
-/// What the plan sees of the calls a `join_at_most` joins: their result cap
-/// and interface method, as for any other call.
+/// What the plan sees of the calls a `join_at_most` joins: their interface
+/// method, as for any other call.
 pub fn join_call(operand: &Expr) -> CallSite {
-    CallSite { result_cap: join_item_cap(operand), ext: sole_ext_call(operand), raw: contains_raw(operand) }
+    CallSite { ext: sole_ext_call(operand), raw: contains_raw(operand) }
 }
 
 /// The one `#[near_flow::ext]` call written anywhere in `operand` (in a

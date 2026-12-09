@@ -711,15 +711,3 @@ async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
     assert_eq!(res.json::<String>()?, "14");
     Ok(())
 }
-
-/// Profiles each contract's `__flow_note` and `__flow_reject`, which every
-/// flow can create.
-#[tokio::test]
-async fn contract_wide_receipts_are_profiled() -> anyhow::Result<()> {
-    let worker = near_workspaces::sandbox().await?;
-    for package in ["near-flow-example-exchange", "near-flow-example-probe"] {
-        let contract = worker.dev_deploy(&wasm(package)).await?;
-        near_flow_profile::record_own_receipts(&worker, &contract, package).await;
-    }
-    Ok(())
-}

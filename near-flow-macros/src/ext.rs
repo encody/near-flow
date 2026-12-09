@@ -146,14 +146,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 #((&::near_flow::__private::bound::Probe::<#arg_tys>::NEW).borsh_bound()),*
             ]))
         } else {
-            // `"name":` before each value.
-            let keys = arg_names.iter().map(|n| {
-                let name = n.to_string();
-                name.strip_prefix("r#").unwrap_or(&name).len() + 3
-            });
-            quote!(::near_flow::__private::bound::json_object(&[
-                #((&::near_flow::__private::bound::Probe::<#arg_tys>::NEW).json_bound().map(|b| b + #keys)),*
-            ]))
+            json_args_bound(&arg_names, &arg_tys)
         };
         let result_bound = if borsh_result {
             quote!((&::near_flow::__private::bound::Probe::<#ret>::NEW).borsh_bound())
@@ -161,11 +154,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             quote!((&::near_flow::__private::bound::Probe::<#ret>::NEW).json_bound())
         };
 
+        let probes = probes();
         bounds.push(quote! {
             #(#cfgs)*
             pub fn #method() -> ::near_flow::__private::bound::CallBounds {
-                #[allow(unused_imports)]
-                use ::near_flow::__private::bound::{BorshBound as _, JsonBound as _, NoBorshBound as _, NoJsonBound as _};
+                #probes
                 ::near_flow::__private::bound::CallBounds {
                     args: #args_bound,
                     borsh_args: #borsh_args,
@@ -229,4 +222,26 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             }
         }
     })
+}
+
+/// Brings the bound probes' autoref traits into scope, for
+/// `(&Probe::<T>::NEW).json_bound()` and `.borsh_bound()`.
+pub fn probes() -> TokenStream {
+    quote! {
+        #[allow(unused_imports)]
+        use ::near_flow::__private::bound::{BorshBound as _, JsonBound as _, NoBorshBound as _, NoJsonBound as _};
+    }
+}
+
+/// JSON arguments' bound, `Option<usize>` tokens: `{"name":value,..}` with
+/// each value at its type's bound (with [`probes`] in scope).
+pub fn json_args_bound(names: &[Ident], tys: &[Type]) -> TokenStream {
+    // `"name":` before each value.
+    let keys = names.iter().map(|n| {
+        let name = n.to_string();
+        name.strip_prefix("r#").unwrap_or(&name).len() + 3
+    });
+    quote!(::near_flow::__private::bound::json_object(&[
+        #((&::near_flow::__private::bound::Probe::<#tys>::NEW).json_bound().map(|b| b + #keys)),*
+    ]))
 }

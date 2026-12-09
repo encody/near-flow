@@ -555,10 +555,9 @@ fn schedule_tags(tags: &[Tag]) -> HashMap<usize, usize> {
     ends
 }
 
-/// Measures every generated receipt among one transaction's receipts.
-/// `package` names the contract of receipts whose tags don't, the
-/// contract-wide ones, when no receipt with a tag created them.
-pub fn observe(receipts: &[Receipt], package: Option<&str>) -> Vec<Observation> {
+/// Measures every generated receipt among one transaction's receipts. The
+/// contract-wide ones are their creator's contract's.
+pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
     let by_id: HashMap<&str, &Receipt> = receipts.iter().map(|r| (r.id.as_str(), r)).collect();
     // What a call's static gas pays for: everything its receipt and every
     // receipt it causes burn, but its own execution fee.
@@ -615,11 +614,7 @@ pub fn observe(receipts: &[Receipt], package: Option<&str>) -> Vec<Observation> 
                 }
                 TagKind::Finalize => out.push(observation(tag.step, Measured::Finalize, r.code())),
                 TagKind::Note | TagKind::Reject | TagKind::Wrap => {
-                    let Some(package) =
-                        parent_package.get(r.id.as_str()).cloned().or(package.map(str::to_owned))
-                    else {
-                        continue;
-                    };
+                    let Some(package) = parent_package.get(r.id.as_str()).cloned() else { continue };
                     let measured = match tag.kind {
                         TagKind::Note => Measured::Note,
                         TagKind::Reject => Measured::Reject,
@@ -863,6 +858,8 @@ mod rpc {
             ("write_register_byte", WRITE_REGISTER_BYTE),
             ("read_memory_byte", READ_MEMORY_BYTE),
             ("write_memory_byte", WRITE_MEMORY_BYTE),
+            ("log_byte", LOG_BYTE),
+            ("utf8_decoding_byte", UTF8_DECODING_BYTE),
         ] {
             assert_eq!(
                 ext.get(name).copied(),
@@ -913,15 +910,6 @@ pub async fn record(
     worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
     result: &near_workspaces::result::ExecutionFinalResult,
 ) {
-    record_as(worker, result, None).await
-}
-
-#[cfg(feature = "sandbox")]
-async fn record_as(
-    worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
-    result: &near_workspaces::result::ExecutionFinalResult,
-    package: Option<&str>,
-) {
     use std::sync::Mutex;
     static CHECKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let Some(path) = std::env::var_os(OUT_ENV) else { return };
@@ -932,32 +920,8 @@ async fn record_as(
     }
     let tx = result.outcome();
     let receipts = rpc::receipts(&addr, tx.transaction_hash.to_string(), tx.executor_id.as_str()).await;
-    append(std::path::Path::new(&path), &observe(&receipts, package))
+    append(std::path::Path::new(&path), &observe(&receipts))
         .expect("near-flow-profile: writing observations");
-}
-
-/// Exercises a profiled contract's `__flow_note` and `__flow_reject` with
-/// the longest input near-flow sends them, and records their gas: every
-/// flow can create both. Does nothing when not profiling.
-#[cfg(feature = "sandbox")]
-pub async fn record_own_receipts(
-    worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
-    contract: &near_workspaces::Contract,
-    package: &str,
-) {
-    if !profiling() {
-        return;
-    }
-    for method in ["__flow_note", "__flow_reject"] {
-        let result = contract
-            .call(method)
-            .args(vec![b'x'; MAX_LINE])
-            .max_gas()
-            .transact()
-            .await
-            .unwrap_or_else(|e| panic!("near-flow-profile: calling {method}: {e}"));
-        record_as(worker, &result, Some(package)).await;
-    }
 }
 
 /// Records the size of a contract's Wasm as it is deployed in sandbox tests.
@@ -1067,7 +1031,7 @@ mod tests {
             receipt(8, &[], &[], 60),
             receipt(9, &["near-flow-profile: - - wrap 0"], &[], 3),
         ];
-        let mut got = observe(&receipts, None);
+        let mut got = observe(&receipts);
         got.sort_by_key(|o| (o.step, o.measured));
         let mut entry = obs("f", 0, Measured::Receipt, 10);
         entry.layout = Some("00000000000000aa".into());
@@ -1125,15 +1089,14 @@ mod tests {
             refund,
             fee(receipt(5, &["near-flow-profile: - - note 0"], &[], 40), 900, 0),
         ];
-        let got = observe(&receipts, None);
+        let got = observe(&receipts);
         let gas = |m: Measured| got.iter().find(|o| o.measured == m).map(|o| (o.package.as_str(), o.gas));
         // What it spent (700), less creating receipts (200); its own fee isn't its gas.
         assert_eq!(gas(Measured::Receipt), Some(("pkg", 500)));
         // The call and its child burn 1200, of which 800 is the call's own fee.
         assert_eq!(gas(Measured::Call { index: 0 }), Some(("pkg", 400)));
         assert_eq!(gas(Measured::Note), Some(("pkg", 40)), "its creator names the contract");
-        assert!(observe(&receipts[4..], None).is_empty());
-        assert_eq!(observe(&receipts[4..], Some("other"))[0].package, "other");
+        assert!(observe(&receipts[4..]).is_empty());
     }
 
     #[test]
@@ -1230,7 +1193,7 @@ mod tests {
             receipt(2, &["near-flow-profile: pkg f resume 1 layout=00000000000000aa"], &[], 10),
         ];
         let mut lock = Lockfile::new();
-        lock.apply(&observe(&receipts, None), Margin { percent: 20, floor: 0 });
+        lock.apply(&observe(&receipts), Margin { percent: 20, floor: 0 });
         assert_eq!(lock.step("f", 1).unwrap().receipt, Some(3));
     }
 
@@ -1249,7 +1212,7 @@ mod tests {
             &[],
             10,
         )];
-        let got: Vec<_> = observe(&receipts, None).into_iter().map(|o| (o.setting, o.overridden)).collect();
+        let got: Vec<_> = observe(&receipts).into_iter().map(|o| (o.setting, o.overridden)).collect();
         assert_eq!(got, vec![(Some(9), false), (Some(2), true)], "outer first, as logged");
     }
 
@@ -1298,7 +1261,7 @@ mod tests {
             &[],
             10,
         )];
-        let got = observe(&receipts, None);
+        let got = observe(&receipts);
         let setting = |flow: &str| {
             let o = got.iter().find(|o| o.flow == flow && o.measured == Measured::Receipt).unwrap();
             (o.setting, o.overridden)

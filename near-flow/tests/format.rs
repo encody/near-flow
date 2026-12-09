@@ -26,10 +26,9 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         labels: vec!["a.b".into()],
         notes: vec!["n".into()],
         dropped_notes: 4,
-        state_len: 13,
     };
     let finalize = FinalizeArgs { flow: 7, step: 2, outermost: true, trace: BoundedString::truncating("t") };
-    let wrap = WrapArgs { exit: 3, trace_prefix: BoundedString::truncating("p") };
+    let wrap = WrapArgs { exit: 3, max_len: 6, trace_prefix: BoundedString::truncating("p") };
     vec![
         ("Continuation", borsh::to_vec(&cont).unwrap()),
         ("FinalizeArgs", borsh::to_vec(&finalize).unwrap()),
@@ -47,10 +46,10 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
 const RECORDED: &[(&str, &str)] = &[
     (
         "Continuation",
-        "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e6201000000010000006e04000d00000000000000",
+        "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e6201000000010000006e0400",
     ),
     ("FinalizeArgs", "07000000000000000200010100000074"),
-    ("WrapArgs", "03000100000070"),
+    ("WrapArgs", "0300060000000100000070"),
     ("FlowOutcome::Done", "0001000000010400"),
     ("FlowOutcome::Failed", "0101000000020500"),
     ("drain::InFlight", "070000000000000001000000660900000000000000"),
@@ -96,7 +95,6 @@ fn both<'a>(
         labels: Labels(vec![label.to_owned()], PhantomData),
         notes: BoundedVec::try_from(vec![BoundedString::truncating(note)]).unwrap(),
         dropped_notes: 2,
-        state_len: 3,
     };
     let raw = Continuation {
         flow: u64::MAX,
@@ -109,7 +107,6 @@ fn both<'a>(
         labels: vec![label.to_owned()],
         notes: vec![note.to_owned()],
         dropped_notes: 2,
-        state_len: 3,
     };
     (typed, raw)
 }
@@ -141,7 +138,11 @@ fn the_largest_messages_encode_to_their_bounds() {
         trace: BoundedString::truncating(&"t".repeat(TRACE_ID_LEN)),
     };
     assert_eq!(borsh::to_vec(&finalize).unwrap().len(), FinalizeArgs::MAX_BORSH_SIZE);
-    let wrap = WrapArgs { exit: u16::MAX, trace_prefix: BoundedString::truncating(&"p".repeat(10_000)) };
+    let wrap = WrapArgs {
+        exit: u16::MAX,
+        max_len: u32::MAX,
+        trace_prefix: BoundedString::truncating(&"p".repeat(10_000)),
+    };
     assert_eq!(borsh::to_vec(&wrap).unwrap().len(), WrapArgs::MAX_BORSH_SIZE);
 }
 

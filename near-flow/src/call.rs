@@ -53,7 +53,7 @@ pub enum Unreadable {
     /// The bytes did not decode as the expected type. Only their length is
     /// kept: the result itself is in the callee's execution outcome.
     Undecodable { len: usize },
-    /// The result exceeded the length cap ([`crate::config::MAX_RESULT_LEN`] by default); the payload length is
+    /// The result exceeded its length cap (16 KiB by default); the payload length is
     /// given.
     TooLong(usize),
 }
@@ -195,7 +195,6 @@ pub struct Prebuilt;
 pub struct Call<R, F = Json, S = Configurable> {
     source: Source,
     max_result_len: Option<usize>,
-    max_args_len: Option<usize>,
     /// The encoded arguments' length, when `#[near_flow::ext]` built them.
     args_len: Option<usize>,
     /// The bounds of the arguments' and the result's types, when
@@ -233,7 +232,6 @@ impl<R, F> Call<R, F, Configurable> {
         Call {
             source: Source::Lazy { build: Box::new(build), config: CallConfig::default() },
             max_result_len: bounds.result_cap,
-            max_args_len: None,
             args_len: Some(args_len),
             args_bound: bounds.args,
             result_bound: bounds.result,
@@ -270,7 +268,6 @@ impl<R, F, S> Call<R, F, S> {
         Call {
             source: Source::Built(p),
             max_result_len: None,
-            max_args_len: None,
             args_len: None,
             args_bound: None,
             result_bound: None,
@@ -281,22 +278,14 @@ impl<R, F, S> Call<R, F, S> {
         }
     }
 
-    /// Caps the result length read for this call (default: the contract's
-    /// `#[flows(max_result_len = ..)]`, else the interface method's
-    /// `#[max_result_len(..)]`, else 16 KiB). Longer results are
-    /// [`Unreadable::TooLong`].
+    /// Lowers the result length read for this call below the cap its flow's
+    /// budget charged (the interface method's `#[max_result_len(..)]`, else
+    /// the contract's `#[flows(max_result_len = ..)]`, else 16 KiB, or the
+    /// result type's bound if smaller). Longer results are
+    /// [`Unreadable::TooLong`]. Raise a cap where the budget sees it: on the
+    /// interface method, or in `#[flows]`.
     pub fn max_result_len(mut self, len: usize) -> Self {
         self.max_result_len = Some(len);
-        self
-    }
-
-    /// Lowers the cap on this call's encoded arguments below the contract's
-    /// `#[flows(max_args_len = ..)]` (64 KiB by default), which the flow's
-    /// budget charges unless the arguments' types have a smaller bound. An
-    /// awaited call over its cap is never sent: the `.await` resolves every
-    /// call in it as [`Reverted`]. A detached or forwarded one panics.
-    pub fn max_args_len(mut self, len: usize) -> Self {
-        self.max_args_len = Some(len);
         self
     }
 
@@ -335,7 +324,6 @@ impl<R, F, S> Call<R, F, S> {
         Call {
             source: self.source,
             max_result_len: self.max_result_len,
-            max_args_len: self.max_args_len,
             args_len: self.args_len,
             args_bound: self.args_bound,
             result_bound: None,
@@ -363,7 +351,6 @@ impl<R, F, S> Call<R, F, S> {
         Pending {
             source: self.source,
             max_result_len: self.max_result_len,
-            max_args_len: self.max_args_len,
             args_len: self.args_len,
             args_bound: self.args_bound,
             result_bound: self.result_bound,
@@ -427,7 +414,6 @@ pub struct Forwarded<R> {
 pub struct Pending {
     source: Source,
     pub(crate) max_result_len: Option<usize>,
-    pub(crate) max_args_len: Option<usize>,
     pub(crate) args_len: Option<usize>,
     pub(crate) args_bound: Option<usize>,
     pub(crate) result_bound: Option<usize>,
@@ -508,25 +494,17 @@ impl Pending {
         matches!(self.source, Source::Built(_))
     }
 
-    /// The most argument bytes the budget can have charged for this call:
-    /// its arguments' bound, under the contract's cap, which the call's own
-    /// cap can only lower. A call near-sdk's builder built isn't measured.
+    /// The most argument bytes the budget charges for this call: its
+    /// arguments' bound, under the contract's cap. A call near-sdk's builder
+    /// built isn't measured.
     pub(crate) fn args_limit(&self, contract_cap: usize) -> usize {
-        let own = self.max_args_len.unwrap_or(contract_cap).min(contract_cap);
-        self.args_bound.map_or(own, |b| b.min(own))
+        self.args_bound.map_or(contract_cap, |b| b.min(contract_cap))
     }
 
-    /// Its arguments' length, when it is over [`Pending::args_limit`].
-    pub(crate) fn args_over(&self, contract_cap: usize) -> Option<(usize, usize)> {
-        let limit = self.args_limit(contract_cap);
-        self.args_len.filter(|&len| len > limit).map(|len| (len, limit))
-    }
-
-    /// The result cap a resume reads it with: its own, else the contract's,
-    /// else the default; lowered to the result type's bound.
-    pub(crate) fn result_cap(&self, contract_cap: Option<usize>) -> usize {
-        let cap = self.max_result_len.or(contract_cap).unwrap_or(crate::config::MAX_RESULT_LEN);
-        self.result_bound.map_or(cap, |b| b.min(cap))
+    /// The result cap a resume reads it with: `charged`, what the budget
+    /// charged for it, lowered by the call's own cap and its type's bound.
+    pub(crate) fn result_cap(&self, charged: usize) -> usize {
+        [self.max_result_len, self.result_bound].into_iter().flatten().fold(charged, usize::min)
     }
 }
 

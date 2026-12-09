@@ -37,8 +37,6 @@ pub struct Param {
 /// Per-contract settings the lowering needs.
 pub struct Options<'a> {
     pub meta: &'a TokenStream,
-    /// The contract's default result length cap (`Option<usize>` tokens).
-    pub cap: &'a TokenStream,
     /// Prefix of the flow's generated gas constants.
     pub prefix: &'a str,
     /// `trace_labels` and `trace_notes`, for the continuation's bound.
@@ -92,7 +90,7 @@ pub struct Edges {
     /// The calls awaited to resume into this segment.
     pub calls: Vec<CallSite>,
     /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`, and
-    /// the result cap and interface method of the call it joins.
+    /// the call it joins.
     pub join_at_most: Option<Count>,
     pub join_call: CallSite,
     /// The segment panics before it can do anything else, so its receipt
@@ -608,49 +606,29 @@ impl<'a> Lowerer<'a> {
             }
         };
         let operand = self.rw.rewrite_expr(operand);
-        let step_cost = format_ident!("{}STEP{}_AT", self.opts.prefix, next);
+        let names = crate::gas::Names { prefix: self.opts.prefix };
+        let step_cost = names.receipt_at(next);
         let loop_terms = self.loop_stack.iter().map(|&l| {
-            let cost = format_ident!("{}LOOP{}_AT", self.opts.prefix, l);
+            let cost = names.iteration_at(l);
             let iter = iter_var(l);
             let count = self.loops[l].count.tokens();
             quote!(+ __flow_costs[Self::#cost] * (#count - #iter))
         });
         let reserve = quote!(__flow_costs[Self::#step_cost] #(#loop_terms)*);
-        let sizes_at = format_ident!("{}SIZES{}", self.opts.prefix, next);
-        let sizes_end = format_ident!("{}SIZES{}_END", self.opts.prefix, next);
-        // How many receipts from here on load the contract's state.
-        let load_cost = format_ident!("{}LOADS_STEP{}", self.opts.prefix, next);
-        let load_terms = self.loop_stack.iter().map(|&l| {
-            let cost = format_ident!("{}LOADS_LOOP{}", self.opts.prefix, l);
-            let iter = iter_var(l);
-            let count = self.loops[l].count.tokens();
-            quote!(+ Self::#cost * (#count - #iter))
-        });
-        let loads = quote!(Self::#load_cost #(#load_terms)*);
+        let (sizes_at, sizes_end) = (names.sizes_at(next), names.sizes_end(next));
         let w = await_witness(aw);
         let stash = self.stash_carried(&captured);
         let (fits, continuation) = self.fits(&captured, operand_span, aw);
         self.continuations[next as usize] = Some(continuation);
         let meta = self.opts.meta;
-        let cap = self.opts.cap;
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #calls_check
             #fits
             #w.bind(&__flow_call);
             let __flow_planned = &__flow_sizes[Self::#sizes_at..Self::#sizes_end];
-            let (__flow_calls, __flow_meta) =
-                ::near_flow::__private::await_calls(__flow_call, __flow_planned, #cap, &#meta);
-            match #meta.await_exit(#next, #stash, __flow_meta, #reserve, #loads, __flow_calls, __flow_planned[0]) {
-                // Arguments over their cap: nothing was sent, and every call
-                // resolves as reverted, here in this receipt.
-                ::near_flow::__private::Awaiting::Unsent { next, results } => {
-                    __flow_cont = next;
-                    __flow_results = results.into_iter();
-                    continue '__flow_loop;
-                }
-                ::near_flow::__private::Awaiting::Exit(exit) => return exit,
-            }
+            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, __flow_planned, &#meta);
+            return #meta.await_exit(#next, #stash, __flow_meta, #reserve, __flow_calls, __flow_planned[0]);
         };
 
         let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, &__flow_schema););

@@ -1,6 +1,6 @@
-//! Size caps (ADR 0002, C): arguments over their cap are never sent, an
-//! unbounded continuation over its cap fails the flow, and a cap the budget
-//! didn't see panics.
+//! Size caps (ADR 0002, C): every size the budget charges is a ceiling.
+//! Arguments or a continuation over theirs fail the flow; a result is read at
+//! most at its own, whatever cap the call sets.
 
 use near_flow::{BoundedString, FlowTester};
 use near_sdk::test_utils::VMContextBuilder;
@@ -15,27 +15,28 @@ pub trait Svc {
 
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
-pub struct Caps {
-    log: Vec<String>,
-}
+pub struct Caps {}
 
 #[near_flow::flows(unprofiled, max_args_len = 32, max_continuation_len = 4096)]
 #[near]
 impl Caps {
     #[init]
     pub fn new() -> Self {
-        Self { log: Vec::new() }
+        Self {}
     }
 
-    /// Debits, then reads `key`; refunds if the read reverted.
+    /// Reads `key`, whose type has no bound.
     pub async fn read(&mut self, svc: AccountId, key: String) -> String {
-        self.log.push("debit".to_owned());
         let r = ext_svc::ext_awaitable(svc).get(key).gas_hint(Gas::from_tgas(5)).await;
         if r.is_err() {
-            self.log.push("refund".to_owned());
             return "reverted".to_owned();
         }
         "read".to_owned()
+    }
+
+    /// Detaches a read of `key`.
+    pub async fn detach_read(&mut self, svc: AccountId, key: String) {
+        ext_svc::ext_awaitable(svc).get(key).gas_hint(Gas::from_tgas(5)).detach();
     }
 
     /// Carries `note` without a bound.
@@ -44,8 +45,8 @@ impl Caps {
         note
     }
 
-    /// A result cap the budget can't see, above the contract's, for a
-    /// result type with no bound.
+    /// A result cap above the one the budget charged, for a result type
+    /// with no bound.
     pub async fn wide(&mut self, svc: AccountId, cap: u64) -> String {
         let r =
             ext_svc::ext_awaitable(svc).name().gas_hint(Gas::from_tgas(5)).max_result_len(cap as usize).await;
@@ -65,10 +66,6 @@ impl Caps {
         near_flow::gas_override!(Gas::from_tgas(3));
         r.ok().and_then(Result::ok).unwrap_or(0)
     }
-
-    pub fn log(&self) -> Vec<String> {
-        self.log.clone()
-    }
 }
 
 fn tester() -> FlowTester<Caps> {
@@ -85,15 +82,25 @@ fn svc() -> AccountId {
 }
 
 #[test]
-fn arguments_over_their_cap_are_never_sent_and_resolve_as_reverted() {
-    let mut t = tester();
-    let run = t.start(|c| c.read(svc(), "k".repeat(40)));
-    assert!(run.pending_calls().is_empty(), "nothing was sent");
-    assert_eq!(run.result::<String>().as_deref(), Some("reverted"));
-    assert_eq!(t.contract().log(), ["debit", "refund"], "the flow's own compensation ran");
+#[should_panic(
+    expected = "the call to svc.near get has 50 bytes of arguments, over the 32 its budget charged"
+)]
+fn awaited_arguments_over_their_cap_fail_the_flow() {
+    tester().start(|c| c.read(svc(), "k".repeat(40)));
+}
 
-    let run = t.start(|c| c.read(svc(), "k".into()));
-    assert_eq!(run.pending_calls().len(), 1, "a short key is sent");
+#[test]
+#[should_panic(
+    expected = "the call to svc.near get has 50 bytes of arguments, over the 32 its budget charged"
+)]
+fn detached_arguments_over_their_cap_fail_the_flow() {
+    tester().start(|c| c.detach_read(svc(), "k".repeat(40)));
+}
+
+#[test]
+fn arguments_under_their_cap_are_sent() {
+    let run = tester().start(|c| c.read(svc(), "k".into()));
+    assert_eq!(run.pending_calls().len(), 1);
 }
 
 #[test]
@@ -103,30 +110,35 @@ fn an_unbounded_continuation_under_its_cap_is_sent() {
 }
 
 #[test]
+#[should_panic(expected = "what it carries into step 1 is 5160 bytes, over the 4096 its budget charged")]
 fn an_unbounded_continuation_over_its_cap_fails_the_flow() {
-    let run = tester().start(|c| c.carry(svc(), "n".repeat(5000)));
-    let error = run.error().unwrap();
-    assert!(
-        error.contains("what it carries into step 1 is 5168 bytes, over the 4096 its budget charged"),
-        "{error}"
-    );
+    tester().start(|c| c.carry(svc(), "n".repeat(5000)));
 }
 
 #[test]
-#[should_panic(expected = "has a result cap of 32768 bytes, above the 16384 its flow `wide` budgeted for")]
-fn a_result_cap_the_budget_didnt_see_panics() {
-    tester().start(|c| c.wide(svc(), 32 * 1024));
+fn a_result_cap_above_its_charge_reads_at_the_charge() {
+    let mut t = tester();
+    let run = t.start(|c| c.wide(svc(), 32 * 1024));
+    run.resolve_raw(0, near_flow::RawResult::Successful(b"\"x\"".to_vec()));
+    t.settle();
+    assert_eq!(run.result::<String>().as_deref(), Some("x"));
+    let run = t.start(|c| c.wide(svc(), 32 * 1024));
+    let long = serde_json::to_vec(&"n".repeat(16 * 1024)).unwrap();
+    run.resolve_raw(0, near_flow::RawResult::Successful(long));
+    t.settle();
+    assert_eq!(run.result::<String>().as_deref(), Some(""), "too long at the charged 16 KiB");
 }
 
 #[test]
-#[should_panic(expected = "needs at least 40.3 Tgas of prepaid gas (40363391542000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 41.3 Tgas of prepaid gas (41303370988646 gas), got 20.0 Tgas")]
 fn bounded_interfaces_are_charged_at_their_bounds() {
-    // An unprofiled flow's 40.1 Tgas of defaults and receipt fees, then 0.2
+    // An unprofiled flow's 40.1 Tgas of defaults and receipt fees, then 0.6
     // Tgas by size: the call's arguments at this contract's 32-byte cap
     // (their type's bound, `{"key":..}`, is 106), its result at its type's
-    // (a `u64`, 20), the continuation's trace fields, and reading the
-    // (empty) state. `unprofiled_gas`'s flow, with a `String` key under the
-    // default 64 KiB cap, is charged 65.2 Tgas.
+    // (a `u64`, 20), the continuation's trace fields, the flow's parameters
+    // at their bound and its outcome (a `u64`, or an error line), and
+    // reading the (empty) state. `unprofiled_gas`'s flow, with a `String`
+    // key under the default 64 KiB cap, is charged more.
     let mut t = tester();
     testing_env!(VMContextBuilder::new()
         .current_account_id("caps.near".parse().unwrap())
@@ -138,9 +150,9 @@ fn bounded_interfaces_are_charged_at_their_bounds() {
 
 #[test]
 fn a_resume_is_reserved_decoding_its_results_at_their_cap() {
-    use near_flow::config::{prices, MAX_RESULT_LEN};
+    use near_flow::config::prices;
     let run = tester().start(|c| c.named(svc()));
-    let decode = MAX_RESULT_LEN as u64 * prices::JSON_DECODE_BYTE;
+    let decode = 16 * 1024 * prices::JSON_DECODE_BYTE;
     assert!(run.resume_gas().unwrap() > decode, "{} for {decode}", run.resume_gas().unwrap());
 }
 

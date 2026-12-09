@@ -1963,6 +1963,7 @@ dependencies = [
  "near-flow",
  "near-flow-macros",
  "near-sdk",
+ "near-sys",
  "serde",
  "serde_json",
 ]

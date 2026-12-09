@@ -698,7 +698,7 @@ fn reverted_transaction_starts_no_flows() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 112.0 Tgas of prepaid gas (112068755268248 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 113.0 Tgas of prepaid gas (113027933474383 gas), got 20.0 Tgas")]
 fn underfunded_flow_fails_before_step_zero() {
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
@@ -710,11 +710,12 @@ fn underfunded_flow_fails_before_step_zero() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 125.0 Tgas of prepaid gas (125079007059848 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 123.1 Tgas of prepaid gas (123174626789183 gas), got 20.0 Tgas")]
 fn the_budget_covers_reloading_the_state_with_headroom() {
-    // 112.0 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas a
-    // byte, as only the entry reads the state (neither resume uses `self`);
-    // and the entry reading its length and encoding it once more (3.2 Tgas).
+    // 113.0 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas
+    // a byte, as only the entry loads the state (neither resume uses
+    // `self`), and each of the three receipts reading its 11,200-byte length
+    // at 9.4 Mgas a byte.
     testing_env!(VMContextBuilder::new()
         .current_account_id("lab.near".parse().unwrap())
         .predecessor_account_id("user.near".parse().unwrap())

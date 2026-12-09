@@ -6,6 +6,10 @@
 /// The protocol's fees and host costs near-flow pays, as of protocol version
 /// 88. `cargo near-flow profile` fails when the sandbox charges others.
 pub mod fees {
+    pub const TGAS: u64 = 1_000_000_000_000;
+    /// The protocol's `max_total_prepaid_gas` (1 PGas since protocol
+    /// version 83).
+    pub const MAX_PREPAID_GAS: u64 = 1000 * TGAS;
     /// An action receipt: sending it (either way) and its execution, each.
     pub const ACTION_RECEIPT: u64 = 108_059_500_000;
     /// A function call: sending it (either way) and its execution.
@@ -35,6 +39,9 @@ pub mod fees {
     pub const WRITE_REGISTER_BYTE: u64 = 3_801_564;
     pub const READ_MEMORY_BYTE: u64 = 3_801_333;
     pub const WRITE_MEMORY_BYTE: u64 = 2_723_772;
+    /// Logging a byte, or panicking with it: its UTF-8 check and the log.
+    pub const LOG_BYTE: u64 = 13_198_791;
+    pub const UTF8_DECODING_BYTE: u64 = 291_580_479;
 
     /// Creating a function-call receipt with `bytes` of method name and
     /// arguments, on the creator's own account or another's.
@@ -70,12 +77,9 @@ pub mod fees {
 /// costlier per byte than those measured (a `Serialize` or
 /// `BorshDeserialize` written by hand, deeper nesting), or a build more than
 /// the margin slower than the probe's (other settings or serde/borsh
-/// versions than near-flow's examples, `opt-level = "z"` with LTO). Sizes the
-/// budget doesn't charge by size are profiled at what the tests use, and can
-/// under-count too: a flow's parameters, which its entry decodes; its result,
-/// which its finalizers pass on; a forwarded call's result, which
-/// `__flow_wrap` passes on. So can the contract's state outgrowing its
-/// headroom (`#[flows(state_headroom = ..)]`) while a flow is in flight.
+/// versions than near-flow's examples, `opt-level = "z"` with LTO). So can
+/// the contract's state outgrowing its headroom
+/// (`#[flows(state_headroom = ..)]`) while a flow is in flight.
 pub mod prices {
     use super::fees::*;
 
@@ -137,6 +141,25 @@ pub mod prices {
     /// A byte of the contract's `STATE`, which a receipt reads, decodes,
     /// encodes and writes back.
     pub const STATE_BYTE: u64 = STATE_READ_BYTE + BORSH_DECODE_BYTE + BORSH_ENCODE_BYTE + STATE_WRITE_BYTE;
+    /// A byte of a line near-flow's own receipts are sent (a note, a reject
+    /// message, a trace prefix): read from the input, copied, and logged.
+    pub const LINE_BYTE: u64 = WRITE_REGISTER_BYTE
+        + READ_REGISTER_BYTE
+        + WRITE_MEMORY_BYTE
+        + TEXT_BYTE
+        + READ_MEMORY_BYTE
+        + LOG_BYTE
+        + UTF8_DECODING_BYTE;
+    /// A byte of the flow's outcome: encoded and returned by the step that
+    /// ends the flow; read, copied out and in, and returned by each receipt
+    /// passing it on.
+    pub const OUTCOME_SEND_BYTE: u64 = JSON_ENCODE_BYTE + READ_MEMORY_BYTE + DATA_RECEIPT_BYTE;
+    pub const OUTCOME_PASS_BYTE: u64 = WRITE_REGISTER_BYTE
+        + READ_REGISTER_BYTE
+        + WRITE_MEMORY_BYTE
+        + 2 * BLOB_BYTE
+        + READ_MEMORY_BYTE
+        + DATA_RECEIPT_BYTE;
 }
 
 /// The largest messages near-flow sends between its own receipts, for their
@@ -148,14 +171,14 @@ pub mod messages {
     pub const MAX_LINE: usize = 512;
     /// `FinalizeArgs`: `flow`, `step`, `outermost` and a trace id.
     pub const FINALIZE_ARGS_LEN: usize = 8 + 2 + 1 + 4 + TRACE_ID_LEN;
-    /// `WrapArgs`: an exit and a trace line.
-    pub const WRAP_ARGS_LEN: usize = 2 + 4 + MAX_LINE;
+    /// `WrapArgs`: an exit, a length cap and a trace line.
+    pub const WRAP_ARGS_LEN: usize = 2 + 4 + 4 + MAX_LINE;
 }
 
 /// Static gas for receipts no `flow-gas.lock` bounds (unprofiled flows); and
 /// the default size caps.
 pub mod defaults {
-    const TGAS: u64 = 1_000_000_000_000;
+    use super::fees::TGAS;
 
     /// The entry receipt (step 0).
     pub const ENTRY: u64 = 10 * TGAS;
@@ -163,7 +186,8 @@ pub mod defaults {
     pub const RESUME: u64 = 10 * TGAS;
     /// A finalizer: reading the step's outcome and releasing locks.
     pub const FINALIZE: u64 = 8 * TGAS;
-    /// `__flow_wrap`, `__flow_reject` and `__flow_note`.
+    /// `__flow_wrap`, `__flow_reject` and `__flow_note`, but the lines they
+    /// log, which are priced by size.
     pub const WRAP: u64 = 3 * TGAS;
     pub const REJECT: u64 = 3 * TGAS;
     pub const NOTE: u64 = 3 * TGAS;
