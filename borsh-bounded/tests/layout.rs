@@ -126,6 +126,53 @@ mod discriminant_changed {
     }
 }
 
+/// Discriminants that name constants: changing a constant's value changes
+/// the encoding, though the text is the same.
+mod named_discriminants {
+    pub mod v1 {
+        use super::super::*;
+        const SELL: u8 = 2;
+        #[derive(BorshSerialize, MaxBorshSize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Side {
+            Buy = 1,
+            Sell = SELL,
+        }
+    }
+    pub mod changed {
+        use super::super::*;
+        const SELL: u8 = 3;
+        #[derive(BorshSerialize, MaxBorshSize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Side {
+            Buy = 1,
+            Sell = SELL,
+        }
+    }
+}
+
+/// A field with a written bound counts its type as written.
+mod written_bound {
+    pub mod v1 {
+        use super::super::*;
+        #[derive(BorshSerialize, MaxBorshSize)]
+        pub struct Memo {
+            #[max_borsh_size(8)]
+            pub tag: [u8; 8],
+        }
+    }
+    pub mod retyped {
+        use super::super::*;
+        #[derive(BorshSerialize, MaxBorshSize)]
+        pub struct Memo {
+            #[max_borsh_size(8)]
+            pub tag: [i8; 8],
+        }
+    }
+}
+
 #[derive(BorshSerialize, MaxBorshSize)]
 struct Holds<T> {
     item: T,
@@ -145,6 +192,11 @@ fn struct_changes_change_the_layout() {
     assert_ne!(v1, layout::<field_retyped::Order>());
     assert_ne!(v1, layout::<fields_swapped::Order>());
     assert_ne!(v1, layout::<field_renamed::Order>(), "names count, so swapped same-typed fields are seen");
+    assert_ne!(
+        layout::<written_bound::v1::Memo>(),
+        layout::<written_bound::retyped::Memo>(),
+        "a written bound still counts its field's type"
+    );
 }
 
 #[test]
@@ -154,6 +206,11 @@ fn enum_changes_change_the_layout() {
     assert_ne!(v1, layout::<variant_added::Side>());
     assert_ne!(v1, layout::<discriminants::Side>());
     assert_ne!(layout::<discriminants::Side>(), layout::<discriminant_changed::Side>());
+    assert_ne!(
+        layout::<named_discriminants::v1::Side>(),
+        layout::<named_discriminants::changed::Side>(),
+        "a discriminant counts by its value"
+    );
 }
 
 #[test]

@@ -46,11 +46,13 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             let mut layouts = Vec::new();
             for v in &e.variants {
                 let mut name = v.ident.to_string();
+                let mut fields = fields_layout(&v.fields, &krate)?;
                 if let Some((_, disc)) = &v.discriminant {
                     name.push_str(" = ");
                     name.push_str(&token_text(disc.to_token_stream()));
+                    // Its value too, for a discriminant that names a constant.
+                    fields.push(quote!((#disc) as u64));
                 }
-                let fields = fields_layout(&v.fields, &krate)?;
                 layouts.push(quote!(#krate::layout(#name, &[#(#fields),*])));
             }
             let kind = if uses_discriminant(&input.attrs)? { "enum use_discriminant" } else { "enum" };
@@ -82,8 +84,10 @@ fn fields_layout(fields: &Fields, krate: &TokenStream2) -> syn::Result<Vec<Token
         let name = field.ident.as_ref().map_or_else(|| i.to_string(), ToString::to_string);
         match field_bound(field)? {
             FieldBound::Skip => {}
+            // Its type's encoding isn't known, but a change of type is seen.
             FieldBound::Written(n) => {
-                let name = format!("{name}: max_borsh_size({})", n.base10_digits());
+                let ty = token_text(field.ty.to_token_stream());
+                let name = format!("{name}: {ty}, max_borsh_size({})", n.base10_digits());
                 out.push(quote!(#krate::layout(#name, &[])));
             }
             FieldBound::Type => {

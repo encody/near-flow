@@ -15,19 +15,20 @@ The macro can't see those types. Carried locals' types are inferred, and `Order`
 **Every `.await` mixes a hash of what it carries into the continuation's existing `schema`, and the resume checks it before decoding anything.**
 
 - **`MaxBorshSize::BORSH_LAYOUT: u64`** is a new required associated constant: a hash of the shape of the type's encoding.
-  - `#[derive(MaxBorshSize)]` computes it from each encoded field's name and `BORSH_LAYOUT`, in order. For an enum, it also covers each variant's name and explicit discriminant, and `#[borsh(use_discriminant = ..)]`. A `#[borsh(skip)]` field doesn't count. A field with a written bound (`serialize_with`) counts by its name and bound only.
-  - borsh-bounded's own impls give one per type. A `Box<T>` has `T`'s layout. The bounded collections have the unbounded collection's layout, without the capacity, which isn't part of the encoding.
-  - A hand-written impl writes it with `borsh_bounded::layout(name, parts)`, and must change it when its encoding changes. A missing constant is a compile error, so no existing impl silently gets a default.
+  - `#[derive(MaxBorshSize)]` computes it from each encoded field's name and `BORSH_LAYOUT`, in order. For an enum, it also covers each variant's name and explicit discriminant (as written, and its value), and `#[borsh(use_discriminant = ..)]`. A `#[borsh(skip)]` field doesn't count. A field with a written bound (`serialize_with`) counts by its name, its type as written and its bound: what its serializer writes isn't seen.
+  - borsh-bounded's own impls give one per type, named by a literal so that no toolchain prints it differently. A `Box<T>` has `T`'s layout. The bounded collections have the unbounded collection's layout, without the capacity, which isn't part of the encoding.
+  - A hand-written impl writes it with `borsh_bounded::layout(name, parts)` (re-exported as `near_flow::layout`), and must change it when its encoding changes. A missing constant is a compile error, so no existing impl silently gets a default.
 - **`CarriedTypes::LAYOUT`** composes the layouts of an `.await`'s carried locals, in order.
 - **The schema:** `FlowMeta::schema(step, layout)` is the step's code hash mixed with that layout. `await_exit` writes it into the continuation, and `check_layout` computes the same from the resuming code's carried types and compares, before any local is restored. A mismatch fails the step with "started by other code, or carries values of other types", as a code change does.
-- **Unbounded locals:** an `.await` that carries a `#[flow(unbounded)]` local has no carried-type list, so it passes layout 0 and its schema is the code hash alone, as before.
+- **Unbounded locals:** an `.await` that carries a `#[flow(unbounded)]` local has no carried-type list, so it passes layout 0 and its schema is the code hash alone, as before. None of what it carries is checked, its bounded locals included.
 
-The continuation's encoding doesn't change: no byte is added, and `FORMAT_VERSION` stays. Field names are hashed, so swapping two fields of the same type is refused, and so is a rename. The rename is a needless rejection, but it happens only on a deploy that skipped the drain.
+The continuation's encoding doesn't change: no byte is added, and `FORMAT_VERSION` stays. The schema of every `.await` that carries only bounded locals does change, though, so continuations written by an earlier near-flow fail after the upgrade: adopting this version, like any near-flow upgrade, needs `drain::assert_drained`. Field names are hashed, so swapping two fields of the same type is refused, and so is a rename. The rename is a needless rejection, but it happens only on a deploy that skipped the drain.
 
 ### When to bump `schema_version`, amended
 
 A contract that deploys without `assert_drained` no longer bumps `schema_version` for a derived carried type's encoding change. It still bumps it for:
-- an encoding change the layout can't see: a hand-written Borsh or `MaxBorshSize` impl whose `BORSH_LAYOUT` wasn't changed, a `serialize_with` function, or a local marked `#[flow(unbounded)]`;
+- an encoding change the layout can't see: a hand-written Borsh or `MaxBorshSize` impl whose `BORSH_LAYOUT` wasn't changed, a dependency type whose impl borsh-bounded writes (near-sdk's, after a near-sdk upgrade), or a `serialize_with` function;
+- any change to what an `.await` carries when it also carries a `#[flow(unbounded)]` local;
 - a change of meaning without a change of type;
 - a change to code a flow runs before an `.await` and relies on after it.
 
@@ -36,8 +37,8 @@ A contract that deploys without `assert_drained` no longer bumps `schema_version
 - The commonest incompatible change outside a flow is caught automatically, and only for the flows whose carried types changed.
 - `MaxBorshSize` gains a required constant. Hand-written impls outside near-flow and borsh-bounded fail to compile until they add one.
 - **Cost, measured on the example contracts against `main` (release builds; gas profiled with no margin, where two runs of the same build differ by under 1 Ggas per receipt):**
-  - Wasm: the exchange contract grew by 445 bytes (0.17%), and the probe by 577 (0.16%).
-  - Each finalizer costs 0.48 Ggas (0.1%) more, which is loading the larger code. Calls are unchanged.
+  - Wasm, as deployed (release builds without profiling): the exchange contract grew by 445 bytes (0.17%), and the probe by 577 (0.16%). The lockfiles' `code_size` is the profiling build's.
+  - Each finalizer costs 0.48 Ggas (0.1%) more, which is loading the larger code. Calls run other contracts' code, which this doesn't change; their bounds moved by at most 4.5 Ggas, as the storage effect below.
   - A receipt's own code costs one hash of about 22 bytes more at each `.await` and resume. By the receipts' gas profiles, that is 0.5 to 1.3 Ggas more Wasm instructions, besides the 0.48 Ggas of loading.
   - The exchange's profiled bounds rose by up to 28 Ggas (1.6%), but not from code. The worst sample of a few receipts walked more storage trie nodes for the same 7 reads, 11 more in the worst case (2.28 Ggas each cached, 4.56 uncached). How deep a key sits depends on the state around it, including the randomly named accounts the sandbox tests create. near-flow's keys and its reads and writes are the same on both branches. The profiler keeps the worst sample, so variation like this lands in the bounds; the 0.25 Tgas margin floor covers it.
   - The `layout_hash` keys in `flow-gas.lock` changed, since each resume's code now names the layout, so the lockfiles were profiled again.

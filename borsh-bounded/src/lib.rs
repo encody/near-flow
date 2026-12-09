@@ -108,17 +108,34 @@ pub mod __private {
 }
 
 macro_rules! fixed {
-    ($($t:ty => $n:expr),* $(,)?) => {
+    // Each layout is named by a literal, which no toolchain can print
+    // differently (as it could `stringify!`).
+    ($($t:ty as $name:literal => $n:expr),* $(,)?) => {
         $(impl MaxBorshSize for $t {
             const MAX_BORSH_SIZE: usize = $n;
-            const BORSH_LAYOUT: u64 = layout(stringify!($t), &[]);
+            const BORSH_LAYOUT: u64 = layout($name, &[]);
         })*
     };
 }
 
 fixed! {
-    () => 0, bool => 1, u8 => 1, i8 => 1, u16 => 2, i16 => 2, u32 => 4, i32 => 4, f32 => 4, char => 4,
-    u64 => 8, i64 => 8, f64 => 8, usize => 8, isize => 8, u128 => 16, i128 => 16,
+    () as "()" => 0,
+    bool as "bool" => 1,
+    u8 as "u8" => 1,
+    i8 as "i8" => 1,
+    u16 as "u16" => 2,
+    i16 as "i16" => 2,
+    u32 as "u32" => 4,
+    i32 as "i32" => 4,
+    f32 as "f32" => 4,
+    char as "char" => 4,
+    u64 as "u64" => 8,
+    i64 as "i64" => 8,
+    f64 as "f64" => 8,
+    usize as "usize" => 8,
+    isize as "isize" => 8,
+    u128 as "u128" => 16,
+    i128 as "i128" => 16,
 }
 
 impl<T: MaxBorshSize, const N: usize> MaxBorshSize for [T; N] {
@@ -177,16 +194,16 @@ mod near {
 
     fixed! {
         // Encoded as a string: its length, then at most 64 bytes.
-        near_sdk::AccountId => 4 + 64,
-        near_sdk::NearToken => 16,
-        near_sdk::Gas => 8,
-        near_sdk::json_types::U128 => 16,
-        near_sdk::json_types::I128 => 16,
-        near_sdk::json_types::U64 => 8,
-        near_sdk::json_types::I64 => 8,
+        near_sdk::AccountId as "near_sdk::AccountId" => 4 + 64,
+        near_sdk::NearToken as "near_sdk::NearToken" => 16,
+        near_sdk::Gas as "near_sdk::Gas" => 8,
+        near_sdk::json_types::U128 as "near_sdk::json_types::U128" => 16,
+        near_sdk::json_types::I128 as "near_sdk::json_types::I128" => 16,
+        near_sdk::json_types::U64 as "near_sdk::json_types::U64" => 8,
+        near_sdk::json_types::I64 as "near_sdk::json_types::I64" => 8,
         // A `Vec<u8>`: its length, a curve tag, then at most an ML-DSA-65
         // key's 1952 bytes.
-        near_sdk::PublicKey => 4 + 1 + 1952,
+        near_sdk::PublicKey as "near_sdk::PublicKey" => 4 + 1 + 1952,
     }
 }
 

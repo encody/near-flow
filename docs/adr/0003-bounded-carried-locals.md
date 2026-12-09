@@ -1,6 +1,6 @@
 # ADR 0003: Carried locals have a bounded size
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 0006](0006-carried-values-carry-their-layout.md) (`MaxBorshSize::BORSH_LAYOUT`)
 - **Date:** 2026-11-18
 - **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section C (oversized continuations); [ADR 0001](0001-near-flow.md), `Unreadable::Undecodable`, `join_at_most`'s result type and the schema hash
 
