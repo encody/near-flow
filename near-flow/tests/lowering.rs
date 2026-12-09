@@ -695,6 +695,19 @@ fn a_nested_item_keeps_its_own_self() {
     assert_eq!(run.result::<u64>(), Some(6));
 }
 
+/// Outside the tester, a native test has no receipts: each entry method
+/// call is its own, and only a flow started inside another is refused.
+#[test]
+fn outside_the_tester_each_flow_call_is_its_own_receipt() {
+    testing_env!(VMContextBuilder::new().current_account_id("lab.near".parse().unwrap()).build());
+    let mut lab = Lab::new();
+    let _ = lab.no_await();
+    let _ = lab.no_await();
+    let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(lab.nested(svc()))));
+    let message = nested.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
+    assert!(message.contains("a receipt runs one flow"), "{message}");
+}
+
 #[test]
 #[should_panic(expected = "`gas_hint!` called outside flow code")]
 fn a_step_gas_setting_outside_flow_code_panics() {

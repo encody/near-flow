@@ -1131,7 +1131,21 @@ pub(crate) fn new_receipt() {
     ENDED_STEP.with(|s| *s.borrow_mut() = None);
 }
 
+/// Whether receipts are known to end between steps: on chain, and in the
+/// tester's simulated receipts. A native build outside the tester has
+/// neither, so it takes each step as its own receipt.
+fn receipts_known() -> bool {
+    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+    if crate::tester::active() {
+        return true;
+    }
+    cfg!(target_arch = "wasm32")
+}
+
 fn leave_flow() {
+    if !receipts_known() {
+        FLOW_RAN.with(|r| r.set(false));
+    }
     CURRENT_FLOW.with(|c| c.set(None));
     if TRACE {
         CURRENT_TRACE.with(|t| t.borrow_mut().clear());

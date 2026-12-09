@@ -20,7 +20,7 @@ That is unlike `async fn` anywhere else in Rust, where nothing runs until `.awai
 
 ## Decision
 
-**At most one flow's step runs per receipt.** A flow's entry method called where a flow already ran in the receipt panics: from another flow's step, or a second entry call in one method. A compile error alone can't catch helpers or other impl blocks, so the check is at run time, in `begin_step`. The message names the flow and the two ways out:
+**At most one flow's step runs per receipt.** A flow's entry method called where a flow already ran in the receipt panics: from another flow's step, or a second entry call in one method. A compile error alone can't catch helpers or other impl blocks, so the check is at run time, in `begin_step`. On chain and in `FlowTester`'s simulated receipts, a receipt's end is known. A native test outside the tester has no receipts, so there each step counts as its own: a flow started inside another is still refused, and two entry calls in a row are not. The message names the flow and the two ways out:
 
 - **To start a flow from a flow, `.await` a call to the contract's own account** through an `#[near_flow::ext]` interface. The other flow then runs in its own receipts, with its own plan, and the caller resumes with its result. Awaiting the entry method itself (`self.refresh(oracle).await`) is a compile error: `PromiseOrValue` isn't `Awaitable`, and the error's note points here.
 - **Logic two flows share goes in a plain method**, which costs no receipt. The awaited part stays in each flow:
