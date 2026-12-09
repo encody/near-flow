@@ -148,7 +148,12 @@ struct CallConfig {
 impl Default for CallConfig {
     fn default() -> Self {
         // near-sdk's defaults for ext builders.
-        CallConfig { deposit: NearToken::from_yoctonear(0), gas_weight: 1, hint: Gas::from_gas(0), exact: None }
+        CallConfig {
+            deposit: NearToken::from_yoctonear(0),
+            gas_weight: 1,
+            hint: Gas::from_gas(0),
+            exact: None,
+        }
     }
 }
 
@@ -294,10 +299,10 @@ impl<R, F, S> Call<R, F, S> {
 
     /// Lowers the result length read for this call below the cap its flow's
     /// budget charged (the interface method's `#[max_result_len(..)]`, else
-    /// the contract's `#[flows(max_result_len = ..)]`, else 16 KiB, or the
+    /// the contract's `#[flow(max_result_len = ..)]`, else 16 KiB, or the
     /// result type's bound if smaller). Longer results are
     /// [`Unreadable::TooLong`]. Raise a cap where the budget sees it: on the
-    /// interface method, or in `#[flows]`.
+    /// interface method, or in `#[flow]`.
     pub fn max_result_len(mut self, len: usize) -> Self {
         self.pending.max_result_len = Some(len);
         self
@@ -640,7 +645,8 @@ mod tests {
         assert_eq!(built_with(|c| c.gas_hint(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20))), tgas(25));
         let hinted_after = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20));
         assert_eq!(built_with(hinted_after), tgas(5), "an override wins whatever the order");
-        let overridden_twice = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_override(Gas::from_tgas(7));
+        let overridden_twice =
+            |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_override(Gas::from_tgas(7));
         assert_eq!(built_with(overridden_twice), tgas(7), "the last override wins");
     }
 }

@@ -1,4 +1,4 @@
-//! Support code for `#[near_flow::flows]`. Not a stable API.
+//! Support code for `#[near_flow::flow]`. Not a stable API.
 
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -192,7 +192,7 @@ pub mod bound {
             assert!(
                 <Continuation<Carried<L>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE <= CAP,
                 "near-flow: what this `.await` carries can be longer than the continuation's cap \
-                 (`#[flows(max_continuation_len = ..)]`): carry smaller values, or lower the bounds in their types"
+                 (`#[flow(max_continuation_len = ..)]`): carry smaller values, or lower the bounds in their types"
             )
         };
     }
@@ -564,7 +564,7 @@ pub struct InfallibleReturn;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows]
+/// #[near_flow::flow]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> Res<u64> {
@@ -574,7 +574,7 @@ pub struct InfallibleReturn;
 /// ```
 pub struct ResultReturnMustBeSpelledOut;
 
-/// Doctests of what `#[flows]` refuses, or warns of, at compile time.
+/// Doctests of what `#[flow]` refuses, or warns of, at compile time.
 ///
 /// A budget within `warn_prepaid_gas_above` gives no warning:
 ///
@@ -586,7 +586,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1000))]
+/// #[near_flow::flow(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1000))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -605,7 +605,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1))]
+/// #[near_flow::flow(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -624,7 +624,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows]
+/// #[near_flow::flow]
 /// #[near]
 /// impl C {
 ///     #[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(600))]
@@ -663,19 +663,19 @@ pub struct StepGas {
     pub layout: u64,
 }
 
-/// What every flow of one `#[flows]` block shares.
+/// What every flow of one `#[flow]` block shares.
 pub struct ContractMeta {
     /// The contract crate's package name (`profile` feature only; empty
     /// otherwise).
     pub package: &'static str,
     /// A receipt using more than this percentage of its reservation is
-    /// reported (`#[flows(report_gas_above_percent = ..)]`).
+    /// reported (`#[flow(report_gas_above_percent = ..)]`).
     pub report_gas_above_percent: u8,
     /// The most calls an `.await` labels, and notes a continuation carries
-    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
+    /// (`#[flow(trace_labels = .., trace_notes = ..)]`).
     pub trace_labels: u8,
     pub trace_notes: u8,
-    /// `#[flows(max_args_len = ..)]`.
+    /// `#[flow(max_args_len = ..)]`.
     pub max_args_len: usize,
     /// The contract-wide receipts: their static gas, and what creating one
     /// costs its creator, that gas included (`__flow_wrap`'s with its wait
@@ -830,7 +830,7 @@ impl FlowMeta {
         if len > planned.len {
             env::panic_str(&format!(
                 "near-flow: flow `{}`: what it carries into step {step} is {len} bytes, over the {} its budget \
-                 charged (`#[flows(max_continuation_len = ..)]`)",
+                 charged (`#[flow(max_continuation_len = ..)]`)",
                 self.name, planned.len
             ));
         }
@@ -1861,7 +1861,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
     if bytes.len() as u64 > charged.len {
         env::panic_str(&format!(
             "near-flow: flow `{}`'s result is {} bytes, over the {} its budget charged (its type's \
-             bound, else `#[flows(max_result_len = ..)]`)",
+             bound, else `#[flow(max_result_len = ..)]`)",
             meta.name,
             bytes.len(),
             charged.len

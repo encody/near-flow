@@ -34,7 +34,7 @@ fn add(a: u64, r: CallResult<u64>) -> u64 {
     a + val(r)
 }
 
-#[near_flow::flows(max_result_len = 64)]
+#[near_flow::flow(max_result_len = 64)]
 #[near]
 impl Lab {
     #[init]
@@ -273,7 +273,7 @@ impl Lab {
         v + 1
     }
 
-    /// A flow compiled out: everything `#[flows]` generates for it goes too.
+    /// A flow compiled out: everything `#[flow]` generates for it goes too.
     #[cfg(any())]
     pub async fn compiled_out(&mut self, svc: AccountId) -> u64 {
         near_flow::gas_override!(Gas::from_tgas(1));
@@ -595,7 +595,7 @@ fn raw_results_skip_decoding() {
 
 #[test]
 fn contract_result_cap_applies() {
-    // `#[flows(max_result_len = 64)]` on this impl block.
+    // `#[flow(max_result_len = 64)]` on this impl block.
     let mut t = tester();
     let run = t.start(|c| c.raw_len(svc()));
     run.resolve_raw(0, near_flow::RawResult::Successful(vec![0; 65]));

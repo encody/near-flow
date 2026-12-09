@@ -212,7 +212,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 #(#methods)*
             }
 
-            /// What each method's signature bounds, for `#[flows]`'s gas plan.
+            /// What each method's signature bounds, for `#[flow]`'s gas plan.
             #[doc(hidden)]
             pub mod __flow_bounds {
                 #[allow(unused_imports)]

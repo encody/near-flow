@@ -5,7 +5,7 @@
 //! for the design.
 //!
 //! A flow is an `async fn` in an `impl` block annotated with
-//! [`#[near_flow::flows]`](macro@flows) (placed *above* `#[near]`). Every
+//! [`#[near_flow::flow]`](macro@flows) (placed *above* `#[near]`). Every
 //! `.await` on a cross-contract call is a receipt boundary: the macro splits
 //! the body into steps, serializes the locals that live across each `.await`
 //! into the callback arguments, and generates `#[private]` resume and
@@ -18,7 +18,7 @@
 //!     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 //! }
 //!
-//! #[near_flow::flows]
+//! #[near_flow::flow]
 //! #[near]
 //! impl Exchange {
 //!     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
@@ -55,7 +55,7 @@ pub use locks::{Locked, Locks};
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
 
-pub use near_flow_macros::{ext, flows};
+pub use near_flow_macros::{ext, flow};
 
 #[doc(hidden)]
 pub use borsh_bounded;
@@ -126,7 +126,7 @@ macro_rules! gas_override {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
+        ext, flow, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
         CallResult, Join, JoinAtMost, Locked, Locks, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted,
         Unreadable, ONE_YOCTO,
     };
@@ -186,7 +186,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled)]
+/// #[near_flow::flow(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: String) -> String {
@@ -212,7 +212,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled)]
+/// #[near_flow::flow(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow(unbounded)] other: String) -> String {
@@ -237,7 +237,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled)]
+/// #[near_flow::flow(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, big: BoundedVec<u8, 20000>) -> u64 {

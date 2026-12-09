@@ -28,7 +28,7 @@ fn val(r: CallResult<u64>) -> u64 {
     r.ok().and_then(|r| r.ok()).unwrap_or(0)
 }
 
-#[near_flow::flows]
+#[near_flow::flow]
 #[near]
 impl Loops {
     /// A bound may be any constant expression, `Self`'s constants included.

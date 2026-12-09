@@ -162,7 +162,7 @@ fn capture(p: Promise) -> CallInfo {
 }
 
 /// As `schedule_step` builds them on chain: with the gas reserved for them,
-/// panicking for a setting above it that `#[flows]` didn't see.
+/// panicking for a setting above it that `#[flow]` didn't see.
 fn capture_all(meta: &FlowMeta, next: &Continuation, calls: Vec<Pending>) -> Vec<CallInfo> {
     calls.into_iter().enumerate().map(|(i, p)| capture(p.build_in(meta.planned_call(next, i)))).collect()
 }

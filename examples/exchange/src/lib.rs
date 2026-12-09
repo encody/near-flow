@@ -54,7 +54,7 @@ pub struct Exchange {
     audits: Locks<AccountId>,
 }
 
-#[near_flow::flows]
+#[near_flow::flow]
 #[near]
 impl Exchange {
     #[init]

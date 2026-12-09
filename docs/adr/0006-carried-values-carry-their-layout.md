@@ -6,7 +6,7 @@
 
 ## Context
 
-ADR 0005 limits `SCHEMA_HASH` to the tokens the `#[flows]` macro sees, and leaves changes outside a flow to the developer. `drain::assert_drained()` makes that matter only for deploys that skip it. For those, the first case ADR 0005 asks the developer to catch is the commonest: a type that a flow carries across an `.await` changes its encoding. ADR 0004's `Order` example is one: it gains `fee: u128`. Relying on reviewers to remember a `schema_version` bump for it is fragile.
+ADR 0005 limits `SCHEMA_HASH` to the tokens the `#[flow]` macro sees, and leaves changes outside a flow to the developer. `drain::assert_drained()` makes that matter only for deploys that skip it. For those, the first case ADR 0005 asks the developer to catch is the commonest: a type that a flow carries across an `.await` changes its encoding. ADR 0004's `Order` example is one: it gains `fee: u128`. Relying on reviewers to remember a `schema_version` bump for it is fragile.
 
 The macro can't see those types. Carried locals' types are inferred, and `Order` is defined elsewhere. rustc can see them, though. Since ADR 0003, every bounded carried local implements `MaxBorshSize`, and each `.await` binds the list of its carried types (`CarriedWitness`/`CarriedList`) to check its continuation's size at compile time.
 

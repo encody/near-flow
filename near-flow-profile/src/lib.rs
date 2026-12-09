@@ -1,6 +1,6 @@
 //! Gas profiling for near-flow.
 //!
-//! * [`Lockfile`]: the `flow-gas.lock` format. `#[near_flow::flows]` reads it
+//! * [`Lockfile`]: the `flow-gas.lock` format. `#[near_flow::flow]` reads it
 //!   at compile time; `cargo near-flow profile` writes it.
 //! * [`record`] (feature `sandbox`): called by sandbox tests on each
 //!   transaction result, it turns the receipts of contracts built with

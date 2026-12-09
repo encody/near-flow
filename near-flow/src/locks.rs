@@ -115,7 +115,7 @@ impl<K: BorshSerialize> Locks<K> {
     /// Acquires `key` for the current flow, with no expiry. Acquiring a key
     /// the flow already holds succeeds.
     ///
-    /// Panics outside flow code (an `async fn` in `#[flows]`).
+    /// Panics outside flow code (an `async fn` in `#[flow]`).
     pub fn acquire(&mut self, key: &K) -> Result<(), Locked> {
         self.acquire_inner(key, None)
     }

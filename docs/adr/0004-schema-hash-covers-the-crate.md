@@ -6,7 +6,7 @@
 
 ## Context
 
-A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flows(..)]` arguments and near-flow's `FORMAT_VERSION`.
+A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flow(..)]` arguments and near-flow's `FORMAT_VERSION`.
 
 That still misses code the flow depends on but doesn't contain. The commonest case is a carried type defined elsewhere:
 
@@ -39,7 +39,7 @@ The hash is **best-effort**: it covers the source as Cargo's files lay it out, f
 
 ### What is hashed
 
-The `#[flows]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`):
+The `#[flow]` macro reads, from the crate being compiled (`CARGO_MANIFEST_DIR`):
 
 - every `.rs` file under `src/`, skipping hidden files and directories, and `build.rs` if present;
 - `Cargo.toml` and `flow-gas.lock`;
@@ -62,11 +62,11 @@ The hash is compiled into the Wasm, so a reproducible build (cargo-near's, verif
 
 A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked editor backup (`src/lib.rs~`) and `.DS_Store` in `src/`, and asserts the two `SCHEMA_HASH`es are equal.
 
-Each flow's `SCHEMA_HASH` is then the hash of the crate hash, the `#[flows(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
+Each flow's `SCHEMA_HASH` is then the hash of the crate hash, the `#[flow(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
 
 ### Rebuilding when a file changes
 
-A proc macro that reads files doesn't tell Cargo about them, so a change to `orders.rs` alone would not re-run `#[flows]` and the hash would go stale. The macro emits, for every file it read,
+A proc macro that reads files doesn't tell Cargo about them, so a change to `orders.rs` alone would not re-run `#[flow]` and the hash would go stale. The macro emits, for every file it read,
 
 ```rust
 const _: &[u8] = include_bytes!("/abs/path/to/src/orders.rs");
@@ -98,7 +98,7 @@ Cargo can only track files the macro already read. Adding a `.rs` file that no `
 - Any deploy with changed code rejects every flow in flight, not only flows whose code changed. This is no extra burden for the documented upgrade procedure, since drains already cover the whole contract, but an undrained deploy now fails every flow in flight, where it used to fail only changed flows.
 - A deploy whose sources are identical, rebuilt on another machine, rejects nothing, even if the Wasm differs.
 - v0.3's long waits (`flow::signal`, `#[flow(stored)]`) can outlast a drain. With this ADR, any deploy would reject them, so their versioning, already left to v0.3, must account for it.
-- Builds read the source closure once per `#[flows]` impl block. For a contract this is a few files and is cheap next to compiling them.
+- Builds read the source closure once per `#[flow]` impl block. For a contract this is a few files and is cheap next to compiling them.
 
 ## Alternatives considered
 
@@ -118,7 +118,7 @@ Cargo can only track files the macro already read. Adding a `.rs` file that no `
 
 ## Rollout
 
-1. The source-closure walk, the feature hash and the `include_bytes!` tracking in `#[flows]`.
+1. The source-closure walk, the feature hash and the `include_bytes!` tracking in `#[flow]`.
 2. `SCHEMA_HASH` combines them with ADR 0003's parts.
 3. A test that changing a file outside the flow, such as a carried type, makes a continuation from the old build fail with "started by other code".
 4. The two-checkout reproducibility test.

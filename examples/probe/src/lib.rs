@@ -31,7 +31,7 @@ pub struct Probe {
     locks: Locks<AccountId>,
 }
 
-#[near_flow::flows]
+#[near_flow::flow]
 #[near]
 impl Probe {
     #[init]
@@ -263,7 +263,7 @@ impl Probe {
 
 /// Reports every receipt above 1% of its reservation, so that sandbox tests
 /// see production's near-reservation reports.
-#[near_flow::flows(report_gas_above_percent = 1)]
+#[near_flow::flow(report_gas_above_percent = 1)]
 #[near]
 impl Probe {
     /// Two reads: step 1's report arrives in step 2's first line, step 2's in

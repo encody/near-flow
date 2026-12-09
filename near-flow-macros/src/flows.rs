@@ -1,4 +1,4 @@
-//! `#[near_flow::flows]`: code generation for one impl block.
+//! `#[near_flow::flow]`: code generation for one impl block.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned, ToTokens};
@@ -42,7 +42,7 @@ const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `ma
                              `trace_labels = <n>`, `trace_notes = <n>`, `state_headroom = <percent>` \
                              or `schema_version = <n>`";
 
-/// The `#[flows(..)]` arguments named in [`ARGS_EXPECTED`], all optional,
+/// The `#[flow(..)]` arguments named in [`ARGS_EXPECTED`], all optional,
 /// each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args = Args {
@@ -110,7 +110,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             // `gas = "manual"`, and `gas = "unprofiled"` before it was a flag.
             return Err(syn::Error::new(
                 nv.span(),
-                "near-flow: `gas = ..` is now `unprofiled`: `#[flows(unprofiled)]` (ADR 0007)",
+                "near-flow: `gas = ..` is now `unprofiled`: `#[flow(unprofiled)]` (ADR 0007)",
             ));
         } else if key == "warn_prepaid_gas_above" {
             let gas = gas_expr(&key, &nv.value)?;
@@ -135,7 +135,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     Ok(args)
 }
 
-/// `#[flows(..)]` arguments that change nothing a continuation resumes, so
+/// `#[flow(..)]` arguments that change nothing a continuation resumes, so
 /// they stay out of the schema hash (ADR 0005): thresholds for diagnostics,
 /// and how gas and sizes are planned, which a continuation carries as its
 /// reservation and its results' caps (ADR 0007).
@@ -261,13 +261,13 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     // one it can't read, stale or of another version, is as good as none.
     let lockfile = if args.unprofiled { load_lockfile().unwrap_or(None) } else { load_lockfile()? };
     // What every step's `SCHEMA_HASH` shares: near-flow's format and the
-    // `#[flows(..)]` arguments, `schema_version` included (ADR 0005).
+    // `#[flow(..)]` arguments, `schema_version` included (ADR 0005).
     let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);
     let mut item: ItemImpl = syn::parse2(item)?;
     if item.trait_.is_some() {
         return Err(syn::Error::new(
             item.span(),
-            "near-flow: `#[flows]` goes on an inherent `impl` block, above `#[near]`",
+            "near-flow: `#[flow]` goes on an inherent `impl` block, above `#[near]`",
         ));
     }
     let has_near = item
@@ -277,7 +277,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     if !has_near {
         return Err(syn::Error::new(
             item.span(),
-            "near-flow: `#[near_flow::flows]` must be placed directly above `#[near]` on the impl block",
+            "near-flow: `#[near_flow::flow]` must be placed directly above `#[near]` on the impl block",
         ));
     }
 
@@ -341,7 +341,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             const _: () = ::core::assert!(
                 ::near_flow::__private::PROFILE,
                 "near-flow: this contract has no flow-gas.lock beside its Cargo.toml. Run `cargo near-flow profile`, \
-                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flows(unprofiled)]`."
+                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flow(unprofiled)]`."
             );
         },
     };
@@ -700,7 +700,7 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     h.to_le_bytes()
 }
 
-/// What the flows of one `#[flows]` block share.
+/// What the flows of one `#[flow]` block share.
 struct Contract<'a> {
     args: Args,
     lockfile: Option<&'a near_flow_profile::Lockfile>,

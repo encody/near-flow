@@ -17,7 +17,7 @@ pub trait Svc {
 #[derive(PanicOnDefault)]
 pub struct Caps {}
 
-#[near_flow::flows(unprofiled, max_args_len = 32, max_continuation_len = 4096)]
+#[near_flow::flow(unprofiled, max_args_len = 32, max_continuation_len = 4096)]
 #[near]
 impl Caps {
     #[init]

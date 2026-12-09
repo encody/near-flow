@@ -45,7 +45,7 @@ use proc_macro::TokenStream;
 ///   resuming. Bump it when a change outside the flows makes those
 ///   continuations unsafe and the contract may be deployed without
 ///   `near_flow::drain::assert_drained()` (see `near_flow::drain`). It
-///   applies to this impl block only: a contract with several `#[flows]`
+///   applies to this impl block only: a contract with several `#[flow]`
 ///   blocks bumps each block whose flows the change affects.
 /// - `trace_labels = <n>`, `trace_notes = <n>` (`u8`s, default 8 and 4): the
 ///   most call labels and notes a continuation carries for traces; they
@@ -72,7 +72,7 @@ use proc_macro::TokenStream;
 /// (ADR 0003). `#[flow(unbounded)]` on a parameter or `let` carries it
 /// without one, at the risk of a continuation over the size cap.
 #[proc_macro_attribute]
-pub fn flows(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn flow(attr: TokenStream, item: TokenStream) -> TokenStream {
     flows::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
