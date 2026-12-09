@@ -73,11 +73,12 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `()`, anything else is `Unreadable`). The outer `Err` means the callee reverted; decide
   compensation on that layer only, typically with `let Ok(_) = call.await else { .. }`.
   A bare `call.await?;` warns (`#[must_use]`); near-flow ships no `From<Unreadable>` impls.
-- **Result length cap.** 16 KiB by default; override per contract
-  (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
-  call (`.max_result_len(N)`), and lowered to the result type's bound when it has one
-  (`MaxJsonLen`, or `MaxBorshSize` for Borsh results). Longer results are
-  `Unreadable::TooLong`, including JSON padded with whitespace.
+- **Result length cap.** 16 KiB by default; set it per contract
+  (`#[flows(max_result_len = N)]`) or per interface method (`#[max_result_len(N)]`), and it is
+  lowered to the result type's bound when it has one (`MaxJsonLen`, or `MaxBorshSize` for
+  Borsh results). The flow's budget is charged for it, so a call can only lower it
+  (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`, including JSON padded
+  with whitespace.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
   **`join_at_most::<N, _>(calls).await`** to a `BoundedVec<_, N>` of the results of the first `N` calls,
   all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
@@ -148,14 +149,14 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   charged at the protocol's exact fees, which the profiler checks the sandbox charges. A call's
   bound is what its static gas pays for: its receipt and every receipt it causes, but its own
   execution fee. The contract-wide `__flow_note`, `__flow_reject` and `__flow_wrap` are
-  profiled too; call `near_flow_profile::record_own_receipts(&worker, &contract, package)` in a
-  sandbox test to exercise the first two at their longest (note lines and reject messages are
-  cut to 512 bytes). Each step's bounds
+  profiled from any test that creates them, and the lines they log (at most 512 bytes) are
+  charged by size; their code is near-flow's, so without a measurement they get a default
+  rather than a gap. Each step's bounds
   carry a hash of its code. A wasm build fails if the lockfile has no bound for a receipt,
   finalizer or call the flow creates, or if a step changed since it was profiled: defaults
   would only be guesses. Moving a flow
   within its file doesn't count as a change. Native builds (unit tests) get a warning instead
-  and use the defaults in `near_flow::config`. `--check` writes nothing and fails if a
+  and use near-flow's defaults. `--check` writes nothing and fails if a
   measurement exceeds its bound or a gas hint, for CI. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
@@ -192,23 +193,21 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   Costs that grow with a size are charged at the size's bound, so no input the tests didn't
   use can exceed the budget: a call's arguments and result at their types' bounds
-  (`MaxJsonLen`, `MaxBorshSize`, from the interface method's signature), the continuation at
-  what it carries' bound. A type without a bound is charged at its cap:
-  `#[flows(max_args_len = ..)]` (64 KiB by default; `.max_args_len(n)` lowers it per call),
-  the result cap, `#[flows(max_continuation_len = ..)]` (16 KiB) for `#[flow(unbounded)]`
-  locals. Each byte is priced at the costliest shape per byte near-flow's sandbox tests
-  measure on its probe, plus 20% for other builds (`near_flow::config::prices`: 0.7 Tgas a KiB
-  to decode JSON); the sending receipt reserves encoding and sending, the resume decoding, and
-  a call's static gas the callee's fees for returning its result. Bounded
-  argument and result types in your interfaces keep budgets small. Sizes are checked where
-  they arise: an awaited call over what was charged for its arguments is never sent (the
-  `.await` resolves every call in it as `Err(Reverted)`, so the flow's compensation runs), a
-  detached or forwarded one panics, a longer result is `TooLong` and a longer continuation
-  fails the flow. A receipt reads the contract's `STATE` only if it runs code that uses
-  `self` (the entry always does); each that can reserves for reading, decoding, encoding and
-  writing it at its size as the scheduling step leaves it, plus `#[flows(state_headroom = ..)]`
-  (25% by default), and the entry's budget check adds the same, failing outright, with the
-  state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the release
+  (`MaxJsonLen`, `MaxBorshSize`, from the interface method's signature), the flow's
+  parameters and outcome at theirs, the continuation at what it carries' bound. A type
+  without a bound is charged at its cap: `#[flows(max_args_len = ..)]` (64 KiB by default) for
+  arguments and parameters, the result cap for results and the outcome,
+  `#[flows(max_continuation_len = ..)]` (16 KiB) for `#[flow(unbounded)]` locals. Each byte is
+  priced at the costliest shape per byte near-flow's sandbox tests measure on its probe, plus
+  20% for other builds (`near_flow::config::prices`: 0.7 Tgas a KiB to decode JSON); the
+  sending receipt reserves encoding and sending, the resume decoding, and a call's static gas
+  the callee's fees for returning its result. Bounded argument and result types in your
+  interfaces keep budgets small. Every charge is a ceiling: a longer result is `TooLong`, and
+  longer arguments (awaited, detached or forwarded), continuation or outcome fail the flow
+  where they arise, reverting that step. Each receipt reads the length of the contract's
+  `STATE`, and one that runs code using `self` (the entry always does) reserves for reading,
+  decoding, encoding and writing it at that length plus `#[flows(state_headroom = ..)]` (25%
+  by default); the entry's budget check fails outright, with the state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the release
   Wasm is larger than the profiled one, since contract loading is charged per byte.
 
   A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a

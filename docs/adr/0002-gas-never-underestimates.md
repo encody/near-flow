@@ -82,13 +82,13 @@ Each error names the region and gives two fixes: a test that reaches it, or a `g
 
 An override is the user's to set, including below the measurement. One below the lockfile's bound for the same site gives a compile warning naming both figures, so the underestimate is stated rather than hidden.
 
-The `near_flow::config` defaults remain only for `#[flows(gas = "manual")]`, where every call already needs a hint or override.
+near-flow's defaults remain only for unprofiled flows ([ADR 0007](0007-gas-settings-are-profiled.md)).
 
 *As implemented*:
 - A `.gas(..)`, `.gas_hint(..)` or `.gas_override(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen override below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `gas_hint!`/`gas_override!` statements outside a flow's code are compile errors.
 - Without a lockfile, every site is a gap, as with an empty one: a native build warns, and a wasm build that isn't profiling fails.
 - A step's layout hash covers its code but not where the flow sits in its file: the locations that bounded loops and `join_at_most` trace are kept in the flow's metadata, not in the step code. An edit elsewhere in the file doesn't make a step stale, now that stale steps fail the build.
-- The warnings for an override below its measurement and for `warn_budget_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a hint, or a loop bound named by a constant counts at its value.
+- The warnings for an override below its measurement and for `warn_prepaid_gas_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a hint, or a loop bound named by a constant counts at its value.
 - A receipt whose code panics before anything else can happen (a `panic!`-like statement at the top of its code, with no `return`, `?`, `break` or `.await` before it) needs no measurement; its finalizer still does.
 
 ### C. Size-dependent costs are bounded by caps
@@ -97,12 +97,16 @@ Every cost that grows with a byte count gets a cap that makes it bounded, and th
 
 | Size | Cap | When exceeded |
 | --- | --- | --- |
-| Result | `max_result_len` (exists; 16 KiB default) | `Unreadable::TooLong` (exists) |
-| Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails at that `.await` (below) |
-| Call arguments | `#[flows(max_args_len = ..)]`, 64 KiB default; a call's `.max_args_len(..)` can only lower it | Nothing is sent, and the `.await` resolves every call as `Err(Reverted)`: nothing happened at any callee, so the flow's compensation runs as for a reverted call. A detached or forwarded call panics |
+| A call's result | The interface method's `#[max_result_len(N)]`, else `#[flows(max_result_len = ..)]`, 16 KiB default | `Unreadable::TooLong` |
+| Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails |
+| A call's arguments | `#[flows(max_args_len = ..)]`, 64 KiB default | The flow fails, whether the call is awaited, detached or forwarded |
+| The flow's parameters | `max_args_len` | — (the entry decoded them, on the caller's gas) |
+| The flow's outcome: its result, a forwarded call's, or its error | `max_result_len`; an error is cut to one trace line | The flow fails; a forwarded result is read as a failure |
 | Contract state (`STATE`) | none: see below | — |
 
-**Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. Failing at the `.await` commits what the step did before it, so the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. Otherwise the flow fails at the `.await`, after the step's work has committed; the compile-time check gives a warning naming the unbounded locals, so the risk is visible where the flow is written. [ADR 0003](0003-bounded-carried-locals.md) proposes making that warning an error, with size-bounded types as the fix.
+*As implemented*, every charge is a ceiling. A run-time setting can only lower it (a call's `.max_result_len(..)`), so a cap is raised only where the budget sees it: on the interface method, or in `#[flows]`. A size over its charge fails the flow where it is found: the step panics, so its changes revert and the finalizer reports the failure. A result is the exception: a longer one is `TooLong`, which the flow handles like any unreadable result.
+
+**Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. So the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. A local marked `#[flow(unbounded)]` ([ADR 0003](0003-bounded-carried-locals.md)) is charged at the cap, and the flow fails at the `.await` if what it carries is longer.
 
 The cost of a size is its per-byte protocol fees and host costs, from the protocol's cost config, plus encoding and decoding. Each size is split between the receipt that sends it (encoding, sending; for a result, the callee's data-receipt fees, which the call's static gas carries) and the one that receives it (decoding), and each receipt's reservation holds its own part.
 
@@ -110,18 +114,20 @@ The cost of a size is its per-byte protocol fees and host costs, from the protoc
 
 A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byte result is 0.05 Tgas per byte, about 800 Tgas at the 16 KiB cap. Decoders like Borsh and JSON are linear in their input, so the line is an upper bound at any size up to the cap.
 
-The runtime budget check uses the bounds. The types' bounds are known only to the compiler (through inference, and through autoref for interface types that may have none), so every reservation is evaluated at run time from a table the step function computes; the compile-time 1 PGas check and `warn_budget_above` count sizes as zero, a lower bound. A resume's reservation uses its continuation's actual size, known when it is scheduled; results, unknown until the calls return, stay at their bounds.
+The runtime budget check uses the bounds. The types' bounds are known only to the compiler (through inference, and through autoref for interface types that may have none), so every reservation is evaluated at run time from a table the step function computes; the compile-time 1 PGas check and `warn_prepaid_gas_above` count sizes as zero, a lower bound. A resume's reservation uses its continuation's actual size, known when it is scheduled; results, unknown until the calls return, stay at their bounds.
 
-**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. The reservation for reloading `self` uses the length at scheduling time plus a headroom, `#[flows(state_headroom = ..)]`, 25% by default; the entry's budget does the same. The length at scheduling time is the state as the step leaves it: the entry encodes its in-memory state's length (near-sdk writes it only after the method returns), a resume that read the state writes it back before scheduling, and one that didn't plans with the length its continuation carries. Only receipts whose code uses `self` read the state. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
+**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. It is one more entry in the table of sizes: each receipt reads its length into a register (without copying it) when it plans the receipts after it, and charges loading it at that length plus a headroom, `#[flows(state_headroom = ..)]`, 25% by default, for each later receipt whose code uses `self`; every receipt is charged reading the length. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
 
-**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow check-wasm <wasm>..` fails when a release build is larger, since contract loading is charged per byte; `cargo near-flow profile --check --wasm <wasm>` does the same after a profiling run.
+**near-flow's own receipts.** `__flow_note`, `__flow_reject` and `__flow_wrap` are charged their code, profiled from any test that creates them or a default otherwise, plus the longest line each is sent, by size. Their code is near-flow's, the same in every contract, so a default isn't a gap.
+
+**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow check-wasm <wasm>..` fails when a release build is larger, since contract loading is charged per byte.
 
 **Calls built with near-sdk's builder.** Their arguments are already encoded inside a `Promise` near-flow can't read, so they are charged at the contract's argument cap but never checked against it.
 
 ### D. Overestimates are checked against the protocol limit
 
 - A flow whose budget exceeds 1 PGas still doesn't compile. With C, that check counts sizes as zero, since their bounds are known only at run time (C); sizes and `STATE` are added at run time: an entry whose runtime budget exceeds 1 PGas fails with a message naming the state size.
-- A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flows(warn_budget_above = ..)]`.
+- A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flows(warn_prepaid_gas_above = ..)]`.
 
 ### E. Production reports steps close to their reservation
 
@@ -165,7 +171,6 @@ These remain empirical: tests plus hints, with E as the safety net. The README l
 - **Data-dependent work in user code** that is not a near-flow size: reading a stored value of variable size, iterating stored data, a loop without `.await` over a carried collection. Bounds for such loops are left for later (Rollout).
 - **Branches inside functions the step calls.** The macro instruments only step code.
 - **Protocol changes** to gas limits or operation costs. Profiling again after a protocol upgrade restores the bounds; the profiler fails when the sandbox's fees differ from near-flow's.
-- **Sizes not charged by size**: a flow's parameters, which its entry decodes; its result, which its finalizers pass on; a forwarded call's result, which `__flow_wrap` passes on. They are profiled at the sizes the tests use.
 - **Codec costs** past C's calibrated ceilings, and arguments of calls built with near-sdk's builder (C).
 
 ## Consequences

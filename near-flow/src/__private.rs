@@ -1500,7 +1500,7 @@ fn send_notes(meta: &FlowMeta, flow: u64) {
         let text = notes.join("; ");
         let trace = with_ended_step(|s| s.trace.clone()).unwrap_or_default();
         let line = format!("{}{text}", flow_prefix(meta, &trace, flow));
-        own_call("__flow_note", line_bytes(&line), near_sdk::Gas::from_gas(meta.contract.note_gas), 0)
+        own_call("__flow_note", line_bytes(line), near_sdk::Gas::from_gas(meta.contract.note_gas), 0)
             .detach();
     }
 }
@@ -1553,18 +1553,18 @@ fn report_usage(meta: &FlowMeta, r: Reporting, children: u64, own_rest: u64) {
     }
 }
 
-/// What creating one function-call receipt on this contract with `args`
-/// bytes of arguments, and `deps` data dependencies, still costs the receipt
+/// What creating one call of `method` on this contract with `args` bytes of
+/// arguments, and `deps` data dependencies, still costs the receipt
 /// creating it.
-fn receipt_fees(args: u64, deps: u64) -> u64 {
-    config::fees::receipt(true, 64 + args) + config::fees::DEPENDENCY * deps
+fn receipt_fees(method: &str, args: u64, deps: u64) -> u64 {
+    config::fees::receipt(true, method.len() as u64 + args) + config::fees::DEPENDENCY * deps
 }
 
 /// At most [`MAX_TRACE_LINE`] bytes of `s`, at a character boundary: the
-/// longest note line or reject message sent, which `flow-gas.lock` bounds
-/// `__flow_note` and `__flow_reject` for.
-fn line_bytes(s: &str) -> Vec<u8> {
-    borsh_bounded::BoundedString::<MAX_TRACE_LINE>::truncating(s).into_inner().into_bytes()
+/// longest note line or error a flow sends, which the budget charges.
+fn line_bytes(mut s: String) -> Vec<u8> {
+    cut(&mut s, MAX_TRACE_LINE);
+    s.into_bytes()
 }
 
 /// What a call not yet created still costs the receipt creating it, built
@@ -1676,8 +1676,8 @@ fn schedule_step(
         let resume_len = (resume_args.len() as u64) + MAX_REPORT_NOTE;
         let deps = next.caps.len().max(1) as u64;
         let children = calls_gas
-            + receipt_fees(resume_len, deps)
-            + receipt_fees(finalize_args.len() as u64, 1)
+            + receipt_fees(meta.resume_method, resume_len, deps)
+            + receipt_fees(meta.finalize_method, finalize_args.len() as u64, 1)
             + next.reserve
             + finalize_gas;
         report_usage(meta, r, children, config::fees::RETURN);
@@ -1722,9 +1722,10 @@ fn check_args(p: &Pending, meta: &FlowMeta, charged: usize) {
 
 /// A receipt that fails with `message`, so the flow's caller sees a failure
 /// after the flow's own state has committed.
-fn reject(meta: &FlowMeta, message: &[u8]) -> Promise {
-    let message = line_bytes(&String::from_utf8_lossy(message));
-    own_call("__flow_reject", message, near_sdk::Gas::from_gas(meta.contract.reject_gas), 0)
+fn reject(meta: &FlowMeta, message: Vec<u8>) -> Promise {
+    let message =
+        String::from_utf8(message).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    own_call("__flow_reject", line_bytes(message), near_sdk::Gas::from_gas(meta.contract.reject_gas), 0)
 }
 
 /// Called by the public entry method after step 0.
@@ -1825,7 +1826,7 @@ impl Reporting {
 /// The `__flow_note` receipt a flow ending here may still create, with its
 /// static gas.
 fn note_fees(meta: &FlowMeta) -> u64 {
-    receipt_fees(MAX_TRACE_LINE as u64, 0) + meta.contract.note_gas
+    receipt_fees("__flow_note", MAX_TRACE_LINE as u64, 0) + meta.contract.note_gas
 }
 
 /// The end of a resume receipt: schedule the next call (returning its
@@ -1836,16 +1837,9 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             return schedule_step(meta, calls, next, Some(r)).as_return().detach();
         }
         StepResult::Forward(p, exit) => {
-            let trace_prefix = if TRACE {
-                with_ended_step(|s| {
-                    borsh_bounded::BoundedString::<MAX_TRACE_LINE>::truncating(&prefix(meta, &s.trace))
-                        .into_inner()
-                })
-                .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let trace_prefix = borsh_bounded::BoundedString::truncating_owned(trace_prefix);
+            let trace_prefix = if TRACE { with_ended_step(|s| prefix(meta, &s.trace)) } else { None };
+            let trace_prefix =
+                borsh_bounded::BoundedString::truncating_owned(trace_prefix.unwrap_or_default());
             let outcome = (meta.outcome)();
             let max_len = u32::try_from(outcome.len).unwrap_or(u32::MAX);
             let args = borsh::to_vec(&WrapArgs { exit, max_len, trace_prefix }).unwrap();
@@ -1853,7 +1847,8 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());
             let forward = build_forward(p);
-            let children = forward_gas + receipt_fees(args.len() as u64, 1) + wrap_gas + note_fees(meta);
+            let children =
+                forward_gas + receipt_fees("__flow_wrap", args.len() as u64, 1) + wrap_gas + note_fees(meta);
             report_usage(meta, r, children, config::fees::RETURN);
             send_notes(meta, r.flow);
             return forward
@@ -1862,7 +1857,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
                 .detach();
         }
         StepResult::Done(value, exit) => FlowOutcome::Done { value, exit },
-        StepResult::Fail(msg, exit) => FlowOutcome::Failed { error: line_bytes(&msg), exit },
+        StepResult::Fail(msg, exit) => FlowOutcome::Failed { error: line_bytes(msg), exit },
     };
     log_ended_step();
     let bytes = borsh::to_vec(&outcome).unwrap();
@@ -1931,7 +1926,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
     }
     match outcome {
         FlowOutcome::Done { value, .. } => env::value_return(&value),
-        FlowOutcome::Failed { error, .. } => reject(meta, &error).as_return().detach(),
+        FlowOutcome::Failed { error, .. } => reject(meta, error).as_return().detach(),
     }
 }
 
