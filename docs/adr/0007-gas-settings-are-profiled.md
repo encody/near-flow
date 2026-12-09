@@ -38,6 +38,8 @@ The first need is a correction at one call or step, inside a profiled flow. The 
 - **A setting that grows can need a second pass.** The budget comes only from the lockfile, so the first run after a setting grows can fail a test that runs a flow at exactly its budget. `cargo near-flow profile` keeps what failed tests observed and runs again. A failed run may stop before an item's worst path, so what it observed only raises bounds.
 - **An override below what was used** is reported by profiling, against the raw usage, instead of by a compile warning.
 - **`--check` covers settings too.** It fails on a setting above its item's bound, which would panic in production, and on an override the bound no longer equals.
+- **One rule combines settings, on calls and steps alike.** Hints add up as a floor, so each helper a step calls can declare its own part. An override wins over every hint, whatever the order. Of two overrides, the last wins. (A call's last setting used to win and a step's settings all added up; neither was what a reader of the code would guess, and they disagreed.)
+- **A setting is only accepted where it can act.** `.gas_hint(..)` and `.gas_override(..)` exist only on calls started with `ext_awaitable`; a call built with near-sdk's builder has its gas set there. `gas_hint!` and `gas_override!` panic outside flow code, and written in an unprofiled flow's body (D) they are a compile error. A helper shared with profiled flows may still contain them; in an unprofiled flow's step they do nothing.
 
 ### B. A gap is closed by a test, or by opting out
 
@@ -66,7 +68,7 @@ Levels 1 and 2 work through profiling (A). Level 1 also works in unprofiled flow
 - **Finalizers, `__flow_reject` and `__flow_note` keep fixed reservations and no weight.** They are near-flow's own small code, and they are what releases locks and reports failure.
 - **The entry checks for the defaults' path, a minimum.** `min_prepaid_gas = <Gas>` raises it: the entry rejects a transaction with less prepaid gas than that, before anything happens. It is a floor the flow may spend past, not a cap: resume steps and calls share whatever more the caller attaches. It never lowers the computed budget, and it counts toward `warn_prepaid_gas_above` (ADR 0002 D). It is only for unprofiled flows: a profiled flow needs what its lockfile measured.
 - **Nothing is profiled.** An unprofiled flow logs no profiling tags, so `cargo near-flow profile` writes no bounds for it and `--check` doesn't fail on it. A contract whose flows are all unprofiled needs no `flow-gas.lock`.
-- **`gas_hint!` and `gas_override!` have no effect** in an unprofiled flow. Nothing records them, and a resume receipt's reservation is fixed by the receipt before it, before the step's code runs.
+- **`gas_hint!` and `gas_override!` have no effect** in an unprofiled flow. Nothing records them, and a resume receipt's reservation is fixed by the receipt before it, before the step's code runs. Written in the flow's own body, they are a compile error (A).
 - **Production reports (ADR 0002 E) compare against the receipt's actual gas**, its reservation plus its share, since that is what it can run out of.
 
 `#[flows(gas = "manual")]` is removed. Using it is a compile error that names its replacement.

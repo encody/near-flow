@@ -301,6 +301,10 @@ impl Lab {
         let _ = self.locks.acquire(&"o".to_string());
     }
 
+    pub fn hint_outside_flow(&mut self) {
+        near_flow::gas_hint!(Gas::from_tgas(1));
+    }
+
     pub fn log(&self) -> Vec<String> {
         self.log.clone()
     }
@@ -668,6 +672,12 @@ fn a_receipt_runs_one_flow() {
 #[should_panic(expected = "`Locks::acquire` called outside flow code")]
 fn acquire_outside_flow_code_panics() {
     tester().contract_mut().acquire_outside_flow();
+}
+
+#[test]
+#[should_panic(expected = "`gas_hint!` called outside flow code")]
+fn a_step_gas_setting_outside_flow_code_panics() {
+    tester().contract_mut().hint_outside_flow();
 }
 
 #[test]

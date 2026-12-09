@@ -141,7 +141,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   gas covers the rest of its path; awaited, forwarded and detached calls get their measured
   gas as static gas. Calls built with near-sdk's builder (`.returns::<R>()` and friends) keep
   the static gas set there, so their measured gas is reserved as a share of the receipt's
-  unused gas, which near-flow's own receipts don't take.
+  unused gas, which near-flow's own receipts don't take. They have no gas settings: set gas
+  on near-sdk's builder.
 
   The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
   `cargo near-flow profile [--check] [--margin <percent>] [--margin-floor <Tgas>] [-- <cargo test
@@ -173,14 +174,15 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   | Setting | Applies to | Effect |
   | --- | --- | --- |
-  | `.gas_hint(g)` | a call | at least `g`: the larger of `g` and the profiled bound |
-  | `.gas_override(g)` | a call | exactly `g`, whatever was profiled |
-  | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` (hints in a step add up) |
-  | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` (overrides in a step add up) |
+  | `.gas_hint(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
+  | `.gas_override(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled |
+  | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` |
+  | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` |
 
-  On a call, the last `.gas_hint(..)` or `.gas_override(..)` wins, as for any builder
-  setting. In a step, `gas_hint!`s and `gas_override!`s add up instead: each helper the
-  step calls can declare its own part.
+  Calls and steps follow one rule: hints add up, as a floor, so each helper can declare its
+  own part; an override wins over every hint, whatever the order; of two overrides, the last
+  wins. `gas_hint!` and `gas_override!` panic outside flow code. Written in an unprofiled
+  flow, whose steps share unused gas instead of reserving it, they are a compile error.
 
   Settings are runtime values (ADR 0007): any expression (`Gas::from_tgas(self.n)`, a
   per-item hint inside a join), written anywhere in the step's code, helpers included.

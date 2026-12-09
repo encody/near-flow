@@ -574,31 +574,7 @@ pub struct InfallibleReturn;
 /// ```
 pub struct ResultReturnMustBeSpelledOut;
 
-/// Doctests of what `#[flows]` refuses, or warns of, at compile time. Gas
-/// statements are runtime values, so any expression works, in nested blocks
-/// too:
-///
-/// ```
-/// use near_sdk::{near, Gas, PanicOnDefault};
-///
-/// #[near(contract_state)]
-/// #[derive(PanicOnDefault)]
-/// pub struct C {
-///     n: u64,
-/// }
-///
-/// #[near_flow::flows(unprofiled)]
-/// #[near]
-/// impl C {
-///     pub async fn f(&mut self) -> u64 {
-///         if self.n > 1 {
-///             near_flow::gas_hint!(Gas::from_tgas(self.n));
-///         }
-///         near_flow::gas_override!(Gas::from_tgas(5));
-///         1
-///     }
-/// }
-/// ```
+/// Doctests of what `#[flows]` refuses, or warns of, at compile time.
 ///
 /// A budget within `warn_prepaid_gas_above` gives no warning:
 ///
@@ -1230,22 +1206,25 @@ fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
     log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
 
-/// `gas_hint!`: adds to the current step's floor, for profiling.
-pub fn step_gas_hint(gas: near_sdk::Gas) {
-    CURRENT_STEP.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.hint = s.hint.saturating_add(gas.as_gas());
-        }
+/// A step gas setting (`gas_hint!`, `gas_override!`) applied to the current
+/// step. Only profiling reads it, so `gas` is evaluated only then; outside
+/// flow code it panics in every build.
+fn step_setting(what: &str, gas: impl FnOnce() -> near_sdk::Gas, apply: impl FnOnce(&mut StepState, u64)) {
+    CURRENT_STEP.with(|s| match s.borrow_mut().as_mut() {
+        Some(s) if PROFILE => apply(s, gas().as_gas()),
+        Some(_) => {}
+        None => env::panic_str(&format!("near-flow: `{what}!` called outside flow code")),
     });
 }
 
-/// `gas_override!`: adds to the current step's exact gas, for profiling.
-pub fn step_gas_override(gas: near_sdk::Gas) {
-    CURRENT_STEP.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.exact = Some(s.exact.unwrap_or(0).saturating_add(gas.as_gas()));
-        }
-    });
+/// `gas_hint!`: hints add up as the step's floor.
+pub fn step_gas_hint(gas: impl FnOnce() -> near_sdk::Gas) {
+    step_setting("gas_hint", gas, |s, g| s.hint = s.hint.saturating_add(g));
+}
+
+/// `gas_override!`: the step's last override wins.
+pub fn step_gas_override(gas: impl FnOnce() -> near_sdk::Gas) {
+    step_setting("gas_override", gas, |s, g| s.exact = Some(g));
 }
 
 /// Settings as tag fields: what each asks for, and which are overrides.

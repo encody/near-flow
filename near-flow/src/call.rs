@@ -134,18 +134,21 @@ impl DecodeWith<Raw> for Vec<u8> {
     }
 }
 
-/// Deposit and unused-gas weight for a call started with `ext_awaitable`,
-/// applied as near-sdk's builder applies them when the call is built.
+/// The settings of a call started with `ext_awaitable`: deposit and
+/// unused-gas weight, applied as near-sdk's builder applies them when the
+/// call is built, and its gas hints (summed) and last gas override.
 #[derive(Clone, Copy, Debug)]
 struct CallConfig {
     deposit: NearToken,
     gas_weight: u64,
+    hint: Gas,
+    exact: Option<Gas>,
 }
 
 impl Default for CallConfig {
     fn default() -> Self {
         // near-sdk's defaults for ext builders.
-        CallConfig { deposit: NearToken::from_yoctonear(0), gas_weight: 1 }
+        CallConfig { deposit: NearToken::from_yoctonear(0), gas_weight: 1, hint: Gas::from_gas(0), exact: None }
     }
 }
 
@@ -164,9 +167,20 @@ enum Source {
 }
 
 impl Source {
-    /// A call configured after the method gets `gas` static gas; a prebuilt
-    /// promise keeps the gas near-sdk's builder gave it.
-    fn build_with_gas(self, gas: Gas) -> Promise {
+    /// The static gas a call configured after the method asks for given
+    /// `min`: at least `min` or its gas hints if larger, or exactly its gas
+    /// override. 0 for a promise near-sdk's builder built, which keeps the
+    /// gas set there.
+    fn static_gas(&self, min: Gas) -> Gas {
+        match self {
+            Source::Lazy { config, .. } => config.exact.unwrap_or(min.max(config.hint)),
+            Source::Built(_) => Gas::from_gas(0),
+        }
+    }
+
+    /// Built with its static gas given `min`.
+    fn build(self, min: Gas) -> Promise {
+        let gas = self.static_gas(min);
         match self {
             Source::Lazy { callee, method, args, config } => Promise::new(callee).function_call_weight(
                 method.to_owned(),
@@ -220,8 +234,6 @@ impl<R, F> Call<R, F, Configurable> {
             max_result_len: bounds.result_cap,
             args_bound: bounds.args,
             result_bound: bounds.result,
-            hint: None,
-            exact: None,
         })
     }
 
@@ -244,6 +256,26 @@ impl<R, F> Call<R, F, Configurable> {
         self.config().gas_weight = weight;
         self
     }
+
+    /// The least gas this call needs, for when profiling can't see its worst
+    /// case (a user-supplied callee, a large result). A floor: `cargo
+    /// near-flow profile` records the larger of the hints and the gas the
+    /// call used. Hints add up, and an override wins over them. Any
+    /// expression, set anywhere before the call is awaited, forwarded or
+    /// detached (ADR 0007). In an unprofiled flow, its static gas.
+    pub fn gas_hint(mut self, gas: Gas) -> Self {
+        self.config().hint = self.config().hint.saturating_add(gas);
+        self
+    }
+
+    /// Reserves exactly `gas` for this call, whatever it used when profiled
+    /// and any gas hint: for when the profiled bound is wrong. The last
+    /// override wins. Recorded by profiling as [`Call::gas_hint`] is; in an
+    /// unprofiled flow, its static gas.
+    pub fn gas_override(mut self, gas: Gas) -> Self {
+        self.config().exact = Some(gas);
+        self
+    }
 }
 
 impl<R, F, S> Call<R, F, S> {
@@ -257,8 +289,6 @@ impl<R, F, S> Call<R, F, S> {
             max_result_len: None,
             args_bound: None,
             result_bound: None,
-            hint: None,
-            exact: None,
         })
     }
 
@@ -273,30 +303,8 @@ impl<R, F, S> Call<R, F, S> {
         self
     }
 
-    /// The least gas this call needs, for when profiling can't see its worst
-    /// case (a user-supplied callee, a large result). A floor: `cargo
-    /// near-flow profile` records the larger of the hint and the gas the call
-    /// used. Any expression, set anywhere before the call is awaited,
-    /// forwarded or detached (ADR 0007). In an unprofiled flow, its static gas.
-    pub fn gas_hint(mut self, gas: Gas) -> Self {
-        // The last setting wins, as for any builder setting.
-        (self.pending.hint, self.pending.exact) = (Some(gas), None);
-        self
-    }
-
-    /// Reserves exactly `gas` for this call, whatever it used when profiled
-    /// and any gas hint: for when the profiled bound is wrong. A call built
-    /// with near-sdk's builder (`.returns::<R>()` and friends) keeps its
-    /// static gas; the override sets the share of unused gas reserved for it.
-    /// Recorded by profiling as [`Call::gas_hint`] is; in an unprofiled flow,
-    /// its static gas.
-    pub fn gas_override(mut self, gas: Gas) -> Self {
-        (self.pending.hint, self.pending.exact) = (None, Some(gas));
-        self
-    }
-
-    /// What its settings ask for, built outside a flow: a hint or an
-    /// override is its static gas.
+    /// What its settings ask for, built outside a flow: its hints or its
+    /// override are its static gas.
     fn into_promise(self) -> Promise {
         self.pending.build_with_min_gas(Gas::from_gas(0))
     }
@@ -379,8 +387,6 @@ pub struct Pending {
     /// `#[near_flow::ext]` started the call and they have one.
     args_bound: Option<usize>,
     result_bound: Option<usize>,
-    hint: Option<Gas>,
-    exact: Option<Gas>,
 }
 
 impl Pending {
@@ -400,26 +406,15 @@ impl Pending {
         }
     }
 
-    /// The static gas asked for given `min`: at least `min` or the call's
-    /// gas hint if larger, or exactly its gas override.
-    fn asked(&self, min: Gas) -> Gas {
-        self.exact.unwrap_or_else(|| min.max(self.hint.unwrap_or(Gas::from_gas(0))))
-    }
-
-    /// The static gas it is built with given `min`: [`Pending::build_with_min_gas`]'s,
-    /// or 0 for a promise near-sdk's builder built.
+    /// The static gas it is built with given `min` (see [`Source::static_gas`]).
     pub(crate) fn static_gas(&self, min: Gas) -> Gas {
-        match &self.source {
-            Source::Lazy { .. } => self.asked(min),
-            Source::Built(_) => Gas::from_gas(0),
-        }
+        self.source.static_gas(min)
     }
 
     /// Built with [`Pending::static_gas`] (unless near-sdk's builder already
     /// built it).
     pub(crate) fn build_with_min_gas(self, min: Gas) -> Promise {
-        let gas = self.asked(min);
-        self.source.build_with_gas(gas)
+        self.source.build(min)
     }
 
     /// Built in a flow step with the gas its flow reserved for it,
@@ -456,7 +451,8 @@ impl Pending {
     /// What the call's own settings ask for, for profiling: its static gas
     /// with no floor, and whether that is an override.
     pub(crate) fn setting(&self) -> (u64, bool) {
-        (self.static_gas(Gas::from_gas(0)).as_gas(), self.exact.is_some())
+        let overridden = matches!(&self.source, Source::Lazy { config, .. } if config.exact.is_some());
+        (self.static_gas(Gas::from_gas(0)).as_gas(), overridden)
     }
 
     pub(crate) fn prebuilt(&self) -> bool {
@@ -638,10 +634,12 @@ mod tests {
     }
 
     #[test]
-    fn the_last_gas_setting_wins() {
-        let hinted = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20));
-        assert_eq!(built_with(hinted), Gas::from_tgas(20).as_gas());
-        let overridden = |c: Call<u64>| c.gas_hint(Gas::from_tgas(20)).gas_override(Gas::from_tgas(5));
-        assert_eq!(built_with(overridden), Gas::from_tgas(5).as_gas());
+    fn hints_add_up_and_an_override_wins() {
+        let tgas = |n| Gas::from_tgas(n).as_gas();
+        assert_eq!(built_with(|c| c.gas_hint(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20))), tgas(25));
+        let hinted_after = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20));
+        assert_eq!(built_with(hinted_after), tgas(5), "an override wins whatever the order");
+        let overridden_twice = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_override(Gas::from_tgas(7));
+        assert_eq!(built_with(overridden_twice), tgas(7), "the last override wins");
     }
 }

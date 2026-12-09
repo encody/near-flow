@@ -484,6 +484,31 @@ fn is_unbounded(a: &syn::Attribute) -> syn::Result<bool> {
 /// `#[flow(unbounded)]` applies to a name: one bound more than once in the
 /// flow (shadowed, or in another branch) would opt out every binding of it,
 /// so it is refused.
+/// An unprofiled flow's steps share unused gas rather than reserving it, so
+/// `gas_hint!` and `gas_override!` written in its body would do nothing
+/// (ADR 0007). A helper it shares with a profiled flow may still use them.
+fn check_no_step_settings(tokens: TokenStream) -> syn::Result<()> {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(t) = tokens.next() {
+        match t {
+            proc_macro2::TokenTree::Group(g) => check_no_step_settings(g.stream())?,
+            proc_macro2::TokenTree::Ident(i) if i == "gas_hint" || i == "gas_override" => {
+                if matches!(tokens.peek(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!') {
+                    return Err(syn::Error::new(
+                        i.span(),
+                        format!(
+                            "near-flow: `{i}!` does nothing in an unprofiled flow, whose steps share unused gas \
+                             (ADR 0007): remove it, or profile the flow"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn check_unbounded_names(
     params: &[Param],
     block: &syn::Block,
@@ -705,6 +730,9 @@ fn expand_flow(
         }
     }
     check_forbidden(&f.block)?;
+    if unprofiled {
+        check_no_step_settings(f.block.to_token_stream())?;
+    }
     // A captured local's type may be inferred in any step, so a continuation
     // is only safe to resume on exactly the flow that created it.
     let flow_code =
@@ -1339,6 +1367,22 @@ mod tests {
         match super::expand(proc_macro2::TokenStream::new(), item) {
             Ok(_) => String::new(),
             Err(e) => e.to_string(),
+        }
+    }
+
+    /// A step gas setting written in an unprofiled flow would do nothing.
+    #[test]
+    fn step_gas_settings_need_a_profiled_flow() {
+        for setting in [quote!(gas_hint), quote!(gas_override)] {
+            let item = quote! {
+                #[near]
+                impl C {
+                    #[flow(unprofiled)]
+                    pub async fn f(&mut self) -> u64 { if self.n > 1 { near_flow::#setting!(Gas::from_tgas(1)); } 1 }
+                }
+            };
+            let err = super::expand(proc_macro2::TokenStream::new(), item).unwrap_err().to_string();
+            assert!(err.contains("does nothing in an unprofiled flow"), "{err}");
         }
     }
 
