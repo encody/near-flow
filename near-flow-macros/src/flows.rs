@@ -549,6 +549,31 @@ fn check_unbounded_names(
     crate::analysis::combine(errors)
 }
 
+/// Removes the items (`fn`, `struct`, `impl`, `use`, ..) declared in the
+/// body, for the step function to declare before its segments. An item is
+/// visible in its whole block, but each segment of a block split at an
+/// `.await` is its own code; and an item's `self` is its own, not the
+/// contract the segments rename `self` to.
+fn take_items(block: &mut syn::Block) -> Vec<syn::Item> {
+    struct Take(Vec<syn::Item>);
+    impl syn::visit_mut::VisitMut for Take {
+        fn visit_block_mut(&mut self, b: &mut syn::Block) {
+            b.stmts.retain_mut(|s| match s {
+                syn::Stmt::Item(item) => {
+                    self.0.push(std::mem::replace(item, syn::Item::Verbatim(TokenStream::new())));
+                    false
+                }
+                _ => true,
+            });
+            syn::visit_mut::visit_block_mut(self, b);
+        }
+        fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+    }
+    let mut take = Take(Vec::new());
+    syn::visit_mut::VisitMut::visit_block_mut(&mut take, block);
+    take.0
+}
+
 /// Removes `#[flow(unbounded)]` from the body's `let`s, returning the names
 /// they bind.
 fn take_unbounded_lets(block: &mut syn::Block) -> syn::Result<Vec<String>> {
@@ -755,6 +780,7 @@ fn expand_flow(
     let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
     let mut block = f.block.clone();
     unbounded.extend(take_unbounded_lets(&mut block)?);
+    let items = take_items(&mut block);
     check_unbounded_names(&params, &block, &unbounded)?;
     let opts = crate::lower::Options {
         meta: &meta_path,
@@ -1006,6 +1032,7 @@ fn expand_flow(
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Exit<#ret> {
             ::near_flow::__private::begin_step(&Self::#meta_const, &__flow_cont);
+            #(#items)*
             let _ = Self::#budget_const;
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #(let #carried = ::near_flow::__private::bound::CarriedWitness::new();)*

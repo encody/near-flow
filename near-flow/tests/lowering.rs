@@ -227,6 +227,18 @@ impl Lab {
         Ok(v + 1)
     }
 
+    /// An item nested in a flow keeps its own `self`.
+    pub async fn nested_item(&mut self, svc: AccountId) -> u64 {
+        struct Doubled(u64);
+        impl Doubled {
+            fn get(&self) -> u64 {
+                self.0 * 2
+            }
+        }
+        let got = ext_svc::ext_awaitable(svc).get("i".into()).await;
+        Doubled(self.held + got.ok().and_then(Result::ok).unwrap_or(0)).get()
+    }
+
     pub async fn no_await(&mut self) -> u64 {
         1
     }
@@ -672,6 +684,15 @@ fn a_receipt_runs_one_flow() {
 #[should_panic(expected = "`Locks::acquire` called outside flow code")]
 fn acquire_outside_flow_code_panics() {
     tester().contract_mut().acquire_outside_flow();
+}
+
+#[test]
+fn a_nested_item_keeps_its_own_self() {
+    let mut t = tester();
+    let run = t.start(|c| c.nested_item(svc()));
+    run.resolve(0, Ok(json!(3)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(6));
 }
 
 #[test]
