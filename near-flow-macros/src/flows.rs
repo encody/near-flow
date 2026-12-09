@@ -375,9 +375,16 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
             mutable: pi.mutability.is_some(),
             ty: (*pt.ty).clone(),
         });
-        let (marks, attrs): (Vec<&syn::Attribute>, Vec<&syn::Attribute>) =
-            pt.attrs.iter().partition(|a| is_unbounded(a));
-        if !marks.is_empty() {
+        let mut marked = false;
+        let mut attrs = Vec::new();
+        for a in &pt.attrs {
+            if is_unbounded(a)? {
+                marked = true;
+            } else {
+                attrs.push(a);
+            }
+        }
+        if marked {
             unbounded.push(pi.ident.to_string());
         }
         let ident = &pi.ident;
@@ -395,9 +402,21 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
     Ok(FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty })
 }
 
-/// `#[flow(unbounded)]`.
-fn is_unbounded(a: &syn::Attribute) -> bool {
-    a.path().is_ident("flow") && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "unbounded")
+/// Whether `a` is `#[flow(unbounded)]`, the only `#[flow(..)]` a parameter
+/// or `let` may carry: any other is an error here, not rustc's "cannot find
+/// attribute `flow`".
+fn is_unbounded(a: &syn::Attribute) -> syn::Result<bool> {
+    if !a.path().is_ident("flow") {
+        return Ok(false);
+    }
+    match a.parse_args::<syn::Ident>() {
+        Ok(i) if i == "unbounded" => Ok(true),
+        _ => Err(syn::Error::new(
+            a.span(),
+            "near-flow: on a parameter or `let`, `#[flow(..)]` is `#[flow(unbounded)]`; \
+             `unprofiled` and `min_prepaid_gas` go on the flow",
+        )),
+    }
 }
 
 /// `#[flow(unbounded)]` applies to a name: one bound more than once in the
@@ -442,12 +461,18 @@ fn check_unbounded_names(
 
 /// Removes `#[flow(unbounded)]` from the body's `let`s, returning the names
 /// they bind.
-fn take_unbounded_lets(block: &mut syn::Block) -> Vec<String> {
-    struct Strip(Vec<String>);
+fn take_unbounded_lets(block: &mut syn::Block) -> syn::Result<Vec<String>> {
+    struct Strip(Vec<String>, Vec<syn::Error>);
     impl syn::visit_mut::VisitMut for Strip {
         fn visit_local_mut(&mut self, local: &mut syn::Local) {
             let before = local.attrs.len();
-            local.attrs.retain(|a| !is_unbounded(a));
+            local.attrs.retain(|a| match is_unbounded(a) {
+                Ok(marked) => !marked,
+                Err(e) => {
+                    self.1.push(e);
+                    true
+                }
+            });
             if local.attrs.len() != before {
                 let mut names = Names(Vec::new());
                 syn::visit::Visit::visit_pat(&mut names, &local.pat);
@@ -463,9 +488,10 @@ fn take_unbounded_lets(block: &mut syn::Block) -> Vec<String> {
             syn::visit::visit_pat_ident(self, p);
         }
     }
-    let mut strip = Strip(Vec::new());
+    let mut strip = Strip(Vec::new(), Vec::new());
     syn::visit_mut::VisitMut::visit_block_mut(&mut strip, block);
-    strip.0
+    crate::analysis::combine(strip.1)?;
+    Ok(strip.0)
 }
 
 /// `Result<T, E>` (by last path segment) → `(T, E)`.
@@ -606,7 +632,7 @@ fn expand_flow(
     let prefix = format!("__FLOW_{upper}_");
     let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
     let mut block = f.block.clone();
-    unbounded.extend(take_unbounded_lets(&mut block));
+    unbounded.extend(take_unbounded_lets(&mut block)?);
     check_unbounded_names(&params, &block, &unbounded)?;
     let opts = crate::lower::Options {
         meta: &meta_path,
@@ -1051,6 +1077,14 @@ mod tests {
             quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; Ok(a) },
         );
         assert!(!fine.contains("bound"), "{fine}");
+    }
+
+    #[test]
+    fn a_local_takes_only_flow_unbounded() {
+        for attr in [quote!(#[flow(unbouned)]), quote!(#[flow(unprofiled)]), quote!(#[flow(unbounded, x)])] {
+            let err = expand_err(quote! { #attr let s = String::new(); let _ = X::at(&t).go().await; Ok(a) });
+            assert!(err.contains("`#[flow(..)]` is `#[flow(unbounded)]`"), "{attr}: {err}");
+        }
     }
 
     #[test]
