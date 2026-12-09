@@ -317,7 +317,8 @@ impl<R, F, S> Call<R, F, S> {
 
     /// Tail call: `return call.forward()` ends the flow and the caller
     /// receives the callee's result. The flow's locks are released before the
-    /// call runs. Only valid in `return` / tail position of a flow.
+    /// call runs. Only valid in `return` / tail position of a flow: anywhere
+    /// else in a flow it is a compile error.
     pub fn forward(self) -> Forwarded<R> {
         Forwarded { pending: self.pending, _marker: PhantomData }
     }

@@ -1370,6 +1370,37 @@ mod tests {
         }
     }
 
+    /// A `.forward()` anywhere but the flow's tail is a compile error.
+    #[test]
+    fn a_forward_must_be_returned() {
+        let expanded = |body: proc_macro2::TokenStream| {
+            let item = quote! {
+                #[near]
+                impl C {
+                    #[flow(unprofiled)]
+                    pub async fn f(&mut self, t: AccountId) -> u64 { #body }
+                }
+            };
+            super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string()
+        };
+        let stray = "must be returned";
+        for body in [
+            quote! { let f = X::at(&t).get().forward(); 1 },
+            quote! { if self.n > 1 { let _ = X::at(&t).get().forward(); } 1 },
+            quote! { let v = X::at(&t).get().await; let _ = || X::at(&t).get().forward(); 1 },
+            quote! { let v = X::at(&t).get().await; drop(X::at(&t).get().forward()); 1 },
+        ] {
+            assert!(expanded(body.clone()).contains(stray), "{body}");
+        }
+        for body in [
+            quote! { X::at(&t).get().forward() },
+            quote! { if self.n > 1 { return X::at(&t).get().forward(); } 1 },
+            quote! { let v = X::at(&t).get().await; return X::at(&t).get().forward(); },
+        ] {
+            assert!(!expanded(body.clone()).contains(stray), "{body}");
+        }
+    }
+
     /// A step gas setting written in an unprofiled flow would do nothing.
     #[test]
     fn step_gas_settings_need_a_profiled_flow() {
