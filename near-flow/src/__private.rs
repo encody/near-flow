@@ -965,15 +965,16 @@ pub fn await_calls<A: Awaitable>(
 ) -> (Vec<Pending>, CallsMeta) {
     let mut calls = Vec::new();
     a.into_pending(&mut calls);
-    let pairs = (planned.len() - 1) / 2;
-    let charged = |i: usize, k: usize| planned[1 + 2 * i.min(pairs - 1) + k].len as usize;
+    // `[arguments, result]` per call; a `join_at_most`'s calls share one.
+    let (pairs, _) = planned[1..].as_chunks::<2>();
+    let charged = |i: usize| pairs[i.min(pairs.len() - 1)].map(|s| s.len as usize);
     for (i, p) in calls.iter().enumerate() {
-        check_args(p, meta, charged(i, 0));
+        check_args(p, meta, charged(i)[0]);
     }
     let caps = calls
         .iter()
         .enumerate()
-        .map(|(i, p)| u32::try_from(p.result_cap(charged(i, 1))).unwrap_or(u32::MAX))
+        .map(|(i, p)| u32::try_from(p.result_cap(charged(i)[1])).unwrap_or(u32::MAX))
         .collect();
     let labels = if TRACE { calls.iter().map(Pending::label).collect() } else { Vec::new() };
     (calls, CallsMeta { caps, labels })
