@@ -35,13 +35,18 @@ A contract that deploys without `assert_drained` no longer bumps `schema_version
 
 - The commonest incompatible change outside a flow is caught automatically, and only for the flows whose carried types changed.
 - `MaxBorshSize` gains a required constant. Hand-written impls outside near-flow and borsh-bounded fail to compile until they add one.
-- **Cost, measured on the example contracts after re-profiling:**
-  - the exchange contract's Wasm grew by 2,431 bytes (0.9%);
-  - profiled gas per receipt rose by about 1.5%;
-  - the `layout_hash` keys in `flow-gas.lock` changed, since each resume's code now names the layout, so the lockfiles were profiled again.
+- **Cost, measured on the example contracts against `main` (release builds; gas profiled with no margin, where two runs of the same build differ by under 1 Ggas per receipt):**
+  - Wasm: the exchange contract grew by 445 bytes (0.17%), and the probe by 577 (0.16%).
+  - Each finalizer costs 0.48 Ggas (0.1%) more, which is loading the larger code. Calls are unchanged.
+  - A receipt's own code costs one hash of about 22 bytes more at each `.await` and resume. Measured, the probe's receipts rose by 0.04% to 0.14%. The exchange's rose by 0.6 to 28 Ggas (0.05% to 1.6%, 1.0% in total). That spread doesn't follow what the receipts carry, so it comes from how the compiler lays out the larger step functions, not from the check itself.
+  - The `layout_hash` keys in `flow-gas.lock` changed, since each resume's code now names the layout, so the lockfiles were profiled again.
 
 ## Alternatives considered
 
+- **Hashing borsh's `BorshSchema`.** borsh already describes a type's encoding, and it tracks its own attributes, so near-flow wouldn't have to. But it is a poor fit here:
+  - Its description is built at run time, into a `BTreeMap` of names and definitions, so the hash would have to be computed in Wasm on every resume. That costs gas, plus code size, which is also charged on every load. `BORSH_LAYOUT` is a constant the compiler computes.
+  - It sits behind borsh's `unstable__schema` feature.
+  - Every carried type, near-sdk's and third parties' included, would need a second derive besides `MaxBorshSize`, which already reads borsh's attributes for the size bound.
 - **A tag per carried local.** It gives the same detection with 4 to 8 bytes per local in every continuation, against `max_continuation_len`.
 - **A separate layout field in the continuation.** It allows a more specific error message, at 8 bytes per continuation and a `FORMAT_VERSION` bump.
 - **The tag in the resume method's name** (`__flow_<name>_resume_<hash>`). It can't hold a layout, since method names are fixed when the macro runs, before rustc knows the carried types. The finalizer's name would have to stay stable to release locks, and callers would see "method not found" instead of the reason.
