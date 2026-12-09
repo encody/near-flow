@@ -18,7 +18,19 @@ use proc_macro::TokenStream;
 ///
 /// Arguments, all optional, each at most once:
 ///
-/// - `max_result_len = <bytes>`: the longest result a call may return.
+/// - `max_result_len = <bytes>`, `max_args_len = <bytes>`,
+///   `max_continuation_len = <bytes>` (default 16, 64 and 16 KiB): the size
+///   caps (ADR 0002, C). The budget charges each size at its type's bound,
+///   or at its cap when the type has none: a call's result (also the flow's
+///   own) and arguments (also the flow's parameters), and what an `.await`
+///   carries with `#[flow(unbounded)]` locals. Each charge is a ceiling: a
+///   longer result is `Unreadable::TooLong`, and longer arguments or
+///   continuation fail the flow. A call can lower its result's cap
+///   (`.max_result_len(..)`); an interface method's `#[max_result_len(N)]`
+///   sets it for that method.
+/// - `state_headroom = <percent>` (default 25): how much the contract's
+///   state may grow while a flow is in flight, which the budget charges
+///   every receipt that loads it for.
 /// - `warn_prepaid_gas_above = <Gas>`: a flow that needs more prepaid gas
 ///   than this gets a compile warning (default `Gas::from_tgas(500)`). A
 ///   `Gas` expression the compiler evaluates, such as `Gas::from_tgas(300)`
@@ -39,14 +51,14 @@ use proc_macro::TokenStream;
 ///   most call labels and notes a continuation carries for traces; they
 ///   count towards its size bound (ADR 0003).
 ///
-/// Every argument but `unprofiled`, `warn_prepaid_gas_above` and
-/// `report_gas_above_percent` is part of each flow's schema hash, so changing one rejects in-flight
-/// continuations the same way; their order and how a number is written don't
-/// count.
+/// `schema_version`, `trace_labels` and `trace_notes` are part of each
+/// flow's schema hash, so changing one rejects in-flight continuations the
+/// same way; their order and how a number is written don't count. The
+/// others only plan gas and sizes, which a continuation carries.
 ///
 /// A flow may carry `#[flow(unprofiled)]` or `#[flow(unprofiled,
 /// min_prepaid_gas = Gas::from_tgas(200))]` (ADR 0007): it needs no `flow-gas.lock` bounds. Its receipts
-/// get `near_flow::config`'s defaults, its calls the gas their own settings
+/// get near-flow's defaults (`near_flow::config::costs::defaults`), its calls the gas their own settings
 /// ask for, and its resume steps share unused gas with the calls, as a
 /// hand-written callback does. Finalizers keep their fixed reservations, so
 /// locks are always released, but a resume step may run out of gas: its
@@ -73,7 +85,7 @@ pub fn flows(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// the same methods returning a typed `near_flow::Call<R>` instead of a
 /// `Promise`. Results decode as JSON unless the method carries
 /// `#[result_serializer(borsh)]`; `#[max_result_len(N)]` on a method sets its
-/// result length cap.
+/// result length cap, in place of the contract's.
 #[proc_macro_attribute]
 pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
     ext::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()
@@ -82,10 +94,18 @@ pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Bumped whenever a message near-flow encodes (continuations, finalizer and
 /// wrapper arguments, outcomes) changes layout or bounds; part of every
 /// `SCHEMA_HASH`, and checked by near-flow's golden test.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 #[doc(hidden)]
 #[proc_macro]
 pub fn format_version(_: TokenStream) -> TokenStream {
     quote::quote!(#FORMAT_VERSION).into()
+}
+
+/// near-flow's cost model, `near_flow_profile::costs`, as items: one source
+/// for the planner, the runtime and the profiler.
+#[doc(hidden)]
+#[proc_macro]
+pub fn costs(_: TokenStream) -> TokenStream {
+    near_flow_profile::COSTS_SOURCE.parse().expect("near-flow-profile's costs.rs parses")
 }

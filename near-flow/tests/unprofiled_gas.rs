@@ -114,10 +114,13 @@ fn calls_get_their_own_settings() {
 }
 
 /// Without a declared minimum, the entry checks for the defaults (entry 10,
-/// resume 10, finalizer 8, reject 3, `__flow_note` 3, and 1 Tgas per
-/// receipt): a minimum, not what the flow will use.
+/// resume 10, finalizer 8, reject 3 and `__flow_note` 3 Tgas), the receipts'
+/// fees (6.1 Tgas), and the sizes the budget charges: here 25.1 Tgas for the
+/// call's `String` argument at the default 64 KiB cap, and 0.4 Tgas for the
+/// rest (the flow's outcome, the state's length, the continuation). A
+/// minimum, not what the flow will use.
 #[test]
-#[should_panic(expected = "needs at least 40.0 Tgas of prepaid gas (40000000000000 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 66.1 Tgas of prepaid gas (66124668962366 gas), got 20.0 Tgas")]
 fn the_default_budget_is_a_minimum() {
     tester(20).start(|c| c.read(svc()));
 }

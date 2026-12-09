@@ -167,6 +167,100 @@ impl Probe {
     }
 }
 
+/// A unit enum, one byte in Borsh.
+#[near(serializers = [borsh, json])]
+#[derive(Clone, Copy)]
+pub enum Unit {
+    A,
+    B,
+}
+
+/// Methods that only decode their arguments, and one that encodes values,
+/// for measuring the cost per byte of shapes that are costly per byte.
+#[near]
+impl Probe {
+    pub fn decode_json_digits(&self, v: Vec<u8>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_json_strings(&self, v: Vec<String>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_json_escapes(&self, v: String) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_json_map(&self, v: std::collections::BTreeMap<String, u8>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_json_arrays(&self, v: Vec<Vec<u8>>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_json_units(&self, v: Vec<Unit>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_json_u128s(&self, v: Vec<U128>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_bytes(&self, #[serializer(borsh)] v: Vec<u8>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_options(&self, #[serializer(borsh)] v: Vec<Option<u8>>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_strings(&self, #[serializer(borsh)] v: Vec<String>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_bools(&self, #[serializer(borsh)] v: Vec<bool>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_units(&self, #[serializer(borsh)] v: Vec<Unit>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_blobs(&self, #[serializer(borsh)] v: Vec<Vec<u8>>) -> u32 {
+        v.len() as u32
+    }
+
+    pub fn decode_borsh_set(&self, #[serializer(borsh)] v: std::collections::BTreeSet<u16>) -> u32 {
+        v.len() as u32
+    }
+
+    /// Encodes `n` items of `shape` in Borsh and in JSON: each one's length
+    /// and gas.
+    pub fn encode(&self, shape: String, n: u32) -> [u64; 4] {
+        fn cost<T: near_sdk::borsh::BorshSerialize + near_sdk::serde::Serialize>(v: T) -> [u64; 4] {
+            let gas = || env::used_gas().as_gas();
+            let start = gas();
+            let borsh = near_sdk::borsh::to_vec(&v).unwrap().len() as u64;
+            let mid = gas();
+            let json = near_sdk::serde_json::to_vec(&v).unwrap().len() as u64;
+            [borsh, mid - start, json, gas() - mid]
+        }
+        let n = n as usize;
+        match shape.as_str() {
+            "digits" => cost(vec![1u8; n]),
+            "strings" => cost(vec![String::new(); n]),
+            "options" => cost(vec![Some(1u8); n]),
+            "arrays" => cost(vec![Vec::<u8>::new(); n]),
+            "units" => cost(vec![Unit::A; n]),
+            "bools" => cost(vec![true; n]),
+            "set" => cost((0..n as u16).collect::<std::collections::BTreeSet<u16>>()),
+            "u128s" => cost(vec![U128(u128::MAX); n]),
+            _ => env::panic_str("unknown shape"),
+        }
+    }
+}
+
 /// Reports every receipt above 1% of its reservation, so that sandbox tests
 /// see production's near-reservation reports.
 #[near_flow::flows(report_gas_above_percent = 1)]

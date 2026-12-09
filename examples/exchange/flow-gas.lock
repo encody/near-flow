@@ -1,56 +1,59 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 2
+version = 3
+code_size = 273822
+note = 788107607934
+reject = 636080270272
 
 [flows.audit.steps.0]
-layout = "fede9f3a8a51e330"
-receipt = 5089092507423
+layout = "ff1e9d59ccc77fd2"
+receipt = 2307284866174
 
 [flows.audit.steps.1]
 layout = "af2d270104486f54"
-receipt = 3349987272637
-finalize = 2313437636580
-calls = [2398240620247, 2379350104814]
+receipt = 1480890743730
+finalize = 686839770799
+calls = [536795842277, 517944819132]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 3028489610715
-forward = 2169299297285
+receipt = 1156382426992
+forward = 531076574103
 
 [flows.holdings_untyped.steps.0]
-layout = "90654f29f8daa581"
-receipt = 4343608096171
+layout = "65005968c9addeaf"
+receipt = 1854778648787
 
 [flows.holdings_untyped.steps.1]
 layout = "4c18eb532f199f47"
-receipt = 3042960706291
-finalize = 2320225249970
-calls = [2398240620247]
+receipt = 1168751709275
+finalize = 693602788915
+calls = [536795842277]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
-layout = "3f480077b1b8a922"
-receipt = 4376070046078
+layout = "be42e00449d4727a"
+receipt = 1876206313612
 
 [flows.withdraw.steps.1]
-layout = "e7c7b6c6a0a68907"
-receipt = 3061747495387
-finalize = 2655687525078
+layout = "4f70b26ba3e863e6"
+receipt = 1375764961337
+finalize = 720338609473
 calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
-layout = "d4ab24dbb99372ea"
-receipt = 4371006042432
+layout = "4d36f1a5667d19a6"
+receipt = 1899716159991
 
 [flows.withdraw_checked.steps.1]
-layout = "d1d51311ccac76b6"
-receipt = 4187424585469
-finalize = 2320225249970
-calls = [2398240620247]
+layout = "b8f9832dc203f873"
+receipt = 1494732971848
+finalize = 693602788915
+calls = [536795842277]
 
 [flows.withdraw_checked.steps.3]
-layout = "a5046183a0d5f726"
-receipt = 3070386602259
-finalize = 2267024316827
-calls = [2519845948236]
+layout = "2e6bef875a1ea85b"
+receipt = 1384109734721
+finalize = 640505523028
+calls = [662905271916]

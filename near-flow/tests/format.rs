@@ -6,12 +6,13 @@
 
 use std::marker::PhantomData;
 
-use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, NOTE_LEN, TRACE_ID_LEN};
+use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, MAX_LINE, TRACE_ID_LEN};
 use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapArgs};
+use near_flow::config::costs::messages::{FINALIZE_ARGS_LEN, WRAP_ARGS_LEN};
 use near_flow::drain::InFlight;
 use near_flow::{BoundedString, BoundedVec, Call, MaxBorshSize};
 
-const RECORDED_FOR: u32 = 3;
+const RECORDED_FOR: u32 = 4;
 
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let cont = Continuation {
@@ -27,7 +28,7 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         dropped_notes: 4,
     };
     let finalize = FinalizeArgs { flow: 7, step: 2, outermost: true, trace: BoundedString::truncating("t") };
-    let wrap = WrapArgs { exit: 3, trace_prefix: BoundedString::truncating("p") };
+    let wrap = WrapArgs { exit: 3, max_len: 6, trace_prefix: BoundedString::truncating("p") };
     vec![
         ("Continuation", borsh::to_vec(&cont).unwrap()),
         ("FinalizeArgs", borsh::to_vec(&finalize).unwrap()),
@@ -48,7 +49,7 @@ const RECORDED: &[(&str, &str)] = &[
         "070000000000000002000102030405060708090000000000000002000000010000000a00000000020000000b0000000c00000001000000740100000003000000612e6201000000010000006e0400",
     ),
     ("FinalizeArgs", "07000000000000000200010100000074"),
-    ("WrapArgs", "03000100000070"),
+    ("WrapArgs", "0300060000000100000070"),
     ("FlowOutcome::Done", "0001000000010400"),
     ("FlowOutcome::Failed", "0101000000020500"),
     ("drain::InFlight", "070000000000000001000000660900000000000000"),
@@ -120,7 +121,7 @@ fn the_typed_and_raw_continuations_encode_the_same() {
 #[test]
 fn a_continuation_filled_to_every_bound_is_exactly_its_bound() {
     let b = BoundedString::try_from("abc").unwrap();
-    let (trace, label, note) = ("t".repeat(TRACE_ID_LEN), "l".repeat(LABEL_LEN), "n".repeat(NOTE_LEN));
+    let (trace, label, note) = ("t".repeat(TRACE_ID_LEN), "l".repeat(LABEL_LEN), "n".repeat(MAX_LINE));
     let (typed, _) = both(&3, &b, &trace, &label, &note);
     assert_eq!(borsh::to_vec(&typed).unwrap().len(), Typed::MAX_BORSH_SIZE);
 }
@@ -137,7 +138,11 @@ fn the_largest_messages_encode_to_their_bounds() {
         trace: BoundedString::truncating(&"t".repeat(TRACE_ID_LEN)),
     };
     assert_eq!(borsh::to_vec(&finalize).unwrap().len(), FinalizeArgs::MAX_BORSH_SIZE);
-    let wrap = WrapArgs { exit: u16::MAX, trace_prefix: BoundedString::truncating(&"p".repeat(10_000)) };
+    let wrap = WrapArgs {
+        exit: u16::MAX,
+        max_len: u32::MAX,
+        trace_prefix: BoundedString::truncating(&"p".repeat(10_000)),
+    };
     assert_eq!(borsh::to_vec(&wrap).unwrap().len(), WrapArgs::MAX_BORSH_SIZE);
 }
 
@@ -150,4 +155,12 @@ fn call_results_have_their_largest_encoding_as_bound() {
         <Unreadable as MaxBorshSize>::MAX_BORSH_SIZE,
         borsh::to_vec(&Unreadable::TooLong(1)).unwrap().len()
     );
+}
+
+/// The planner charges creating finalizers and `__flow_wrap` receipts for the
+/// sizes in near-flow's cost model, which must be their bounds.
+#[test]
+fn the_cost_model_charges_the_messages_bounds() {
+    assert_eq!(FinalizeArgs::MAX_BORSH_SIZE, FINALIZE_ARGS_LEN);
+    assert_eq!(WrapArgs::MAX_BORSH_SIZE, WRAP_ARGS_LEN);
 }

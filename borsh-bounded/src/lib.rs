@@ -7,13 +7,19 @@
 //! encode exactly like `Vec`, `String`, `BTreeMap` and `BTreeSet` (in Borsh
 //! and serde) and refuse, when built or decoded, more than their capacity.
 //! `#[derive(MaxBorshSize)]` covers structs and enums made of such types.
+//!
+//! [`MaxJsonLen`] is the same bound for serde_json's compact encoding, with
+//! `#[derive(MaxJsonLen)]`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-pub use borsh_bounded_derive::MaxBorshSize;
+pub use borsh_bounded_derive::{MaxBorshSize, MaxJsonLen};
+pub use json::MaxJsonLen;
+
+mod json;
 
 // The derive names `::borsh_bounded`, here too.
 extern crate self as borsh_bounded;
@@ -32,6 +38,8 @@ pub trait MaxBorshSize {
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::json::__private::{array, delimited};
+
     pub const fn sum(terms: &[usize]) -> usize {
         let mut total = 0usize;
         let mut i = 0;

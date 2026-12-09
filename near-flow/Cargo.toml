@@ -27,6 +27,11 @@ borsh = { version = "1.5", features = ["derive", "unstable__schema"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# NEAR's host functions, which near-sdk exposes only as unstable: reading
+# `STATE`'s length into a register without copying it.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+near-sys = "0.4"
+
 [dev-dependencies]
 near-sdk = { workspace = true, features = ["unit-testing"] }
 near-flow = { path = ".", features = ["tester"] }

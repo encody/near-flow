@@ -1,5 +1,7 @@
 //! `cargo near-flow profile`: runs a workspace's sandbox tests with gas
 //! profiling on and writes each contract crate's `flow-gas.lock`.
+//! `cargo near-flow check-wasm`: fails when a release Wasm is larger than the
+//! one profiled.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,14 @@ enum NearFlow {
     /// `--features near-flow/profile` when `near_flow_profile::profiling()` is
     /// true, and pass each transaction result to `near_flow_profile::record`.
     Profile(Args),
+    /// Fails if a release Wasm is larger than the one its crate's
+    /// flow-gas.lock was profiled with (contract loading is charged per
+    /// byte), without running any test: a release gate.
+    CheckWasm {
+        /// Release Wasm files, each named after its crate (`my_contract.wasm`).
+        #[arg(required = true, value_name = "PATH")]
+        wasm: Vec<PathBuf>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -182,6 +192,11 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         };
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
         let existing = load(&path)?;
+        // A contract without flows only had its size recorded.
+        if existing.is_none() && observations.iter().all(|o| o.measured == near_flow_profile::Measured::Code)
+        {
+            continue;
+        }
         let weak = near_flow_profile::weak_settings(&observations);
         if args.check {
             let lock = existing.unwrap_or_else(Lockfile::new);
@@ -229,9 +244,40 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
     Ok(Pass { tests_ok, changed, created: created_any })
 }
 
+/// Release Wasm files larger than their crate's profiled one.
+fn wasm_violations(meta: &Metadata, wasm: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut violations = Vec::new();
+    for wasm in wasm {
+        let stem = wasm.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(package) = meta.packages.iter().find(|p| p.name.replace('-', "_") == stem) else {
+            return Err(format!("{}: no workspace member is named after it", wasm.display()));
+        };
+        let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
+        let bytes = std::fs::metadata(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?.len();
+        let lock = load(&path)?.unwrap_or_else(Lockfile::new);
+        violations.extend(lock.code_violation(bytes).map(|v| format!("{}: {v}", package.name)));
+    }
+    Ok(violations)
+}
+
+fn check_wasm(wasm: &[PathBuf]) -> Result<(), String> {
+    let violations = wasm_violations(&metadata()?, wasm)?;
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} problem(s): profile the build you deploy:\n  {}",
+        violations.len(),
+        violations.join("\n  ")
+    ))
+}
+
 fn main() -> ExitCode {
-    let Cargo::NearFlow(NearFlow::Profile(args)) = Cargo::parse();
-    match run(args) {
+    let result = match Cargo::parse() {
+        Cargo::NearFlow(NearFlow::Profile(args)) => run(args),
+        Cargo::NearFlow(NearFlow::CheckWasm { wasm }) => check_wasm(&wasm),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("cargo near-flow: {message}");

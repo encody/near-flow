@@ -9,8 +9,8 @@ use near_sdk::{env, near, AccountId, Gas, PanicOnDefault, PromiseOrValue};
 
 #[near_flow::ext(ext_ft)] // wraps near-sdk's #[ext_contract(ext_ft)]
 pub trait FungibleToken {
-    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
-    #[max_result_len(42)] // the longest JSON-encoded U128
+    // Bounded argument and result types keep the budget to their bounds.
+    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 

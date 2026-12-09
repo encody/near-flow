@@ -15,3 +15,5 @@ proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
 proc-macro-crate = "3"
+# serde's own reading of `#[serde(..)]`, for `MaxJsonLen`.
+serde_derive_internals = "0.29"

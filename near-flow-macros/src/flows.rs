@@ -2,15 +2,18 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned, ToTokens};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{FnArg, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
+use syn::{FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
+
+use near_flow_profile::costs::defaults;
 
 use crate::analysis::{check_forbidden, Rewriter};
 use crate::lower::{lower, Param};
 
 struct Args {
-    /// The contract's result length cap (`Option<usize>` tokens).
-    cap: TokenStream,
+    /// The size caps the budget charges, in bytes.
+    caps: crate::gas::SizeCaps,
     /// `unprofiled`: every flow is unprofiled, as with
     /// `#[flow(unprofiled)]`, and there need be no `flow-gas.lock`.
     unprofiled: bool,
@@ -24,22 +27,30 @@ struct Args {
     /// carries. Every build reserves room for them.
     trace_labels: u8,
     trace_notes: u8,
+    /// How much, in percent, the contract's state may grow while a flow is in
+    /// flight.
+    state_headroom: u8,
     /// Every argument but [`UNHASHED_ARGS`], as `key = value` sorted by
     /// key: they are part of `SCHEMA_HASH`, but not their order or how a
     /// number is written.
     text: String,
 }
 
-const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `unprofiled`, \
+const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `max_args_len = <bytes>`, \
+                             `max_continuation_len = <bytes>`, `unprofiled`, \
                              `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>`, \
-                             `trace_labels = <n>`, `trace_notes = <n>` or `schema_version = <n>`";
+                             `trace_labels = <n>`, `trace_notes = <n>`, `state_headroom = <percent>` \
+                             or `schema_version = <n>`";
 
-/// `#[flows(max_result_len = N, unprofiled, warn_prepaid_gas_above = T,
-/// report_gas_above_percent = P, schema_version = N)]`, all
-/// optional, each at most once.
+/// The `#[flows(..)]` arguments named in [`ARGS_EXPECTED`], all optional,
+/// each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args = Args {
-        cap: quote!(::core::option::Option::None),
+        caps: crate::gas::SizeCaps {
+            result: defaults::MAX_RESULT_LEN,
+            args: defaults::MAX_ARGS_LEN,
+            continuation: defaults::MAX_CONTINUATION_LEN,
+        },
         unprofiled: false,
         warn_prepaid_gas_above: (
             quote!(::near_flow::__private::near_sdk::Gas::from_tgas(500)),
@@ -48,6 +59,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
         report_gas_above_percent: 90,
         trace_labels: 8,
         trace_notes: 4,
+        state_headroom: 25,
         text: String::new(),
     };
     let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
@@ -72,10 +84,28 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) => n.base10_digits().to_owned(),
             other => canonical(other.to_token_stream()),
         };
-        if key == "max_result_len" {
+        if let Some(cap) = match key.as_str() {
+            "max_result_len" => Some(&mut args.caps.result),
+            "max_args_len" => Some(&mut args.caps.args),
+            "max_continuation_len" => Some(&mut args.caps.continuation),
+            _ => None,
+        } {
+            *cap = syn::parse2::<syn::LitInt>(nv.value.to_token_stream())?.base10_parse()?;
+        } else if let Some(n) = match key.as_str() {
+            "report_gas_above_percent" => Some(&mut args.report_gas_above_percent),
+            "trace_labels" => Some(&mut args.trace_labels),
+            "trace_notes" => Some(&mut args.trace_notes),
+            "state_headroom" => Some(&mut args.state_headroom),
+            _ => None,
+        } {
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            let n: usize = lit.base10_parse()?;
-            args.cap = quote!(::core::option::Option::Some(#n));
+            *n = lit.base10_parse()?;
+            if key == "report_gas_above_percent" && !(1..=100).contains(n) {
+                return Err(syn::Error::new(
+                    lit.span(),
+                    format!("near-flow: `{key}` is a percentage, 1 to 100"),
+                ));
+            }
         } else if key == "gas" {
             // `gas = "manual"`, and `gas = "unprofiled"` before it was a flag.
             return Err(syn::Error::new(
@@ -86,23 +116,6 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             let gas = gas_expr(&key, &nv.value)?;
             args.warn_prepaid_gas_above =
                 (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
-        } else if key == "report_gas_above_percent" {
-            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            args.report_gas_above_percent = lit.base10_parse()?;
-            if !(1..=100).contains(&args.report_gas_above_percent) {
-                return Err(syn::Error::new(
-                    lit.span(),
-                    "near-flow: `report_gas_above_percent` is a percentage, 1 to 100",
-                ));
-            }
-        } else if key == "trace_labels" || key == "trace_notes" {
-            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            let n: u8 = lit.base10_parse()?;
-            if key == "trace_labels" {
-                args.trace_labels = n;
-            } else {
-                args.trace_notes = n;
-            }
         } else if key == "schema_version" {
             // Only checked here: like the other arguments, it reaches
             // `SCHEMA_HASH` through `text`.
@@ -124,9 +137,17 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
 
 /// `#[flows(..)]` arguments that change nothing a continuation resumes, so
 /// they stay out of the schema hash (ADR 0005): thresholds for diagnostics,
-/// and how gas is planned, which a continuation carries as its reservation
-/// (ADR 0007).
-const UNHASHED_ARGS: [&str; 3] = ["warn_prepaid_gas_above", "report_gas_above_percent", "unprofiled"];
+/// and how gas and sizes are planned, which a continuation carries as its
+/// reservation and its results' caps (ADR 0007).
+const UNHASHED_ARGS: [&str; 7] = [
+    "warn_prepaid_gas_above",
+    "report_gas_above_percent",
+    "unprofiled",
+    "max_result_len",
+    "max_args_len",
+    "max_continuation_len",
+    "state_headroom",
+];
 
 /// A gas argument's value: an expression of type `Gas` the compiler
 /// evaluates, such as `Gas::from_tgas(200)` or a named constant. A bare
@@ -261,7 +282,23 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     }
 
     let self_ty = &*item.self_ty;
-    let mut helpers = TokenStream::new();
+    // Without a lockfile, the contract-wide receipts get the defaults.
+    let empty = near_flow_profile::Lockfile::new();
+    let shared = crate::gas::Shared::from_lock(lockfile.as_ref().map_or(&empty, |l| &l.0));
+    // Named for the block's first flow, so blocks of one contract don't clash.
+    let first = item.items.iter().find_map(|it| match it {
+        ImplItem::Fn(f) if f.sig.asyncness.is_some() => Some(f.sig.ident.unraw().to_string().to_uppercase()),
+        _ => None,
+    });
+    let contract = Contract {
+        lockfile: lockfile.as_ref().map(|l| &l.0),
+        shared,
+        schema_base,
+        meta: format_ident!("__FLOW_{}_CONTRACT", first.clone().unwrap_or_default()),
+        args,
+    };
+    // A block without flows has none to share it.
+    let mut helpers = if first.is_some() { contract_meta(&contract) } else { TokenStream::new() };
     let mut new_items = Vec::new();
     let mut errors = Vec::new();
     // Whether any flow here needs `flow-gas.lock`.
@@ -276,9 +313,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                         continue;
                     }
                 };
-                let opts = FlowOpts { unprofiled: opts.unprofiled || args.unprofiled, ..opts };
+                let opts = FlowOpts { unprofiled: opts.unprofiled || contract.args.unprofiled, ..opts };
                 profiled |= !opts.unprofiled;
-                match expand_flow(f, &args, &opts, lockfile.as_ref().map(|l| &l.0), &schema_base, self_ty) {
+                match expand_flow(f, &contract, &opts, self_ty) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -319,6 +356,31 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #helpers
         }
     })
+}
+
+/// The block's `ContractMeta`.
+fn contract_meta(contract: &Contract) -> TokenStream {
+    let Contract { args, shared, meta, .. } = contract;
+    let (report_gas_above_percent, trace_labels, trace_notes, max_args_len) =
+        (args.report_gas_above_percent, args.trace_labels, args.trace_notes, args.caps.args);
+    let crate::gas::Shared { note: note_gas, reject: reject_gas, wrap: wrap_gas } = *shared;
+    let (note_cost, reject_cost, wrap_cost) = (shared.note_cost(), shared.reject_cost(), shared.wrap_cost());
+    quote! {
+        #[allow(dead_code)]
+        const #meta: ::near_flow::__private::ContractMeta = ::near_flow::__private::ContractMeta {
+            package: if ::near_flow::__private::PROFILE { ::core::env!("CARGO_PKG_NAME") } else { "" },
+            report_gas_above_percent: #report_gas_above_percent,
+            trace_labels: #trace_labels,
+            trace_notes: #trace_notes,
+            max_args_len: #max_args_len,
+            note_gas: #note_gas,
+            note_cost: #note_cost,
+            reject_gas: #reject_gas,
+            reject_cost: #reject_cost,
+            wrap_gas: #wrap_gas,
+            wrap_cost: #wrap_cost,
+        };
+    }
 }
 
 struct FlowSig {
@@ -571,8 +633,6 @@ pub(crate) fn canonical(tokens: TokenStream) -> String {
     out
 }
 
-/// A function that warns, as deprecated code does, when `condition` (a
-/// constant the compiler evaluates) holds.
 /// `items`, each under the flow's `#[cfg(..)]` attributes: one attribute
 /// before several items would gate only the first.
 fn gated(cfgs: &TokenStream, items: TokenStream) -> TokenStream {
@@ -582,6 +642,8 @@ fn gated(cfgs: &TokenStream, items: TokenStream) -> TokenStream {
     }
 }
 
+/// A function that warns, as deprecated code does, when `condition` (a
+/// constant the compiler evaluates) holds.
 fn compile_warning(
     name: &proc_macro2::Ident,
     condition: TokenStream,
@@ -613,15 +675,26 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     h.to_le_bytes()
 }
 
+/// What the flows of one `#[flows]` block share.
+struct Contract<'a> {
+    args: Args,
+    lockfile: Option<&'a near_flow_profile::Lockfile>,
+    shared: crate::gas::Shared,
+    schema_base: String,
+    /// The `ContractMeta` const.
+    meta: Ident,
+}
+
 fn expand_flow(
     mut f: ImplItemFn,
-    args: &Args,
+    contract: &Contract,
     flow_opts: &FlowOpts,
-    lockfile: Option<&near_flow_profile::Lockfile>,
-    schema_base: &str,
     self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
-    let (cap, unprofiled) = (&args.cap, flow_opts.unprofiled);
+    let Contract { args, lockfile, shared, schema_base, meta: contract } = contract;
+    let (lockfile, shared) = (*lockfile, *shared);
+    let unprofiled = flow_opts.unprofiled;
+    let (max_args_len, result_cap) = (args.caps.args, args.caps.result);
     let FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
         if a.path().is_ident("result_serializer") {
@@ -638,12 +711,13 @@ fn expand_flow(
         format!("{} {}", canonical(f.sig.to_token_stream()), canonical(f.block.to_token_stream()));
 
     let name = f.sig.ident.clone();
-    let upper = name.to_string().to_uppercase();
+    let upper = name.unraw().to_string().to_uppercase();
     let meta_const = format_ident!("__FLOW_{}_META", upper);
     let step_fn = format_ident!("__flow_{}_step", name);
     let drive_fn = format_ident!("__flow_{}_drive", name);
     let resume_core = format_ident!("__flow_{}_resume_core", name);
     let handle_fn = format_ident!("__flow_{}_handle", name);
+    let outcome_fn = format_ident!("__flow_{}_outcome", name);
     let resume_method = format_ident!("__flow_{}_resume", name);
     let finalize_method = format_ident!("__flow_{}_finalize", name);
 
@@ -656,22 +730,37 @@ fn expand_flow(
     check_unbounded_names(&params, &block, &unbounded)?;
     let opts = crate::lower::Options {
         meta: &meta_path,
-        cap,
         prefix: &prefix,
         trace_labels: args.trace_labels,
         trace_notes: args.trace_notes,
+        max_continuation_len: args.caps.continuation,
         unbounded: &unbounded,
     };
     let lowered = lower(&params, &block, &rw, &opts)?;
     let name_str = name.to_string();
     // Without a lockfile, every site is a gap, as with an empty one. An
     // unprofiled flow has no gaps: it is planned from the defaults.
-    let lock = match lockfile {
-        _ if unprofiled => None,
-        Some(l) => Some(l.flows.get(&name_str)),
-        None => Some(None),
+    let lock = (!unprofiled).then(|| lockfile.and_then(|l| l.flows.get(&name_str)));
+    let probes = crate::ext::probes();
+    let state_headroom = args.state_headroom;
+    let param_names: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
+    let param_types: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
+    let params_bound = crate::ext::json_args_bound(&param_names, &param_types);
+    let sizes = crate::gas::FlowSizes {
+        state: quote!(::near_flow::__private::bound::state(
+            ::near_flow::__private::read_state_len(
+                <Self as ::near_flow::__private::near_sdk::state::ContractState>::state_key()
+            ),
+            #state_headroom,
+        )),
+        params: quote!({
+            #probes
+            ::near_flow::__private::bound::params(#params_bound, #max_args_len)
+        }),
+        outcome: quote!(Self::#outcome_fn()),
     };
-    let gas = crate::gas::plan(&name_str, &lowered.edges, &lowered.loops, lock);
+    let gas =
+        crate::gas::plan(&name_str, &lowered.edges, &lowered.loops, lock, shared, args.caps.clone(), sizes);
     let cap_message = format!(
         "this flow's most expensive path needs more than the {} prepaid gas limit; split it into smaller flows",
         crate::gas::tgas(crate::gas::MAX_PREPAID_GAS)
@@ -687,14 +776,18 @@ fn expand_flow(
     let cost_consts = gas.cost_consts(&names);
     let step_gas = gas.step_gas(&names);
     let budget = gas.budget(&names);
-    // An unprofiled flow's declared minimum raises its budget, never lowers it.
-    let budget = match &flow_opts.min_prepaid_gas {
-        Some(min) => {
-            let min = as_gas(&min.to_token_stream());
-            quote!(::near_flow::__private::gas_max(#budget, #min))
-        }
-        None => budget,
+    // An unprofiled flow's declared minimum raises its budget, never lowers
+    // it: in the constant the build checks, and in the entry's check.
+    let min_prepaid_gas = match &flow_opts.min_prepaid_gas {
+        Some(min) => as_gas(&min.to_token_stream()),
+        None => quote!(0u64),
     };
+    let budget = quote!(::near_flow::__private::gas_max(#budget, #min_prepaid_gas));
+    let costs_fn = format_ident!("__flow_{}_costs", name);
+    let costs_fn_item = gas.costs_fn(&names, &costs_fn);
+    let sizes = gas.sizes();
+    let costs = format_ident!("__flow_costs");
+    let runtime_budget = gas.runtime_budget(&names, &costs);
     let max_gas = crate::gas::MAX_PREPAID_GAS;
     let cap_panic = format!("near-flow: flow `{name}`: {cap_message}");
 
@@ -737,7 +830,6 @@ fn expand_flow(
             },
         )
     };
-    let notes = gaps;
     // The budget depends on loop bounds only the compiler knows (constant
     // expressions): a deprecated item the compiler picks only when its
     // condition holds.
@@ -756,11 +848,11 @@ fn expand_flow(
         &budget_note,
         f.sig.ident.span(),
     ));
-    let gas_warning = if notes.is_empty() {
+    let gas_warning = if gaps.is_empty() {
         TokenStream::new()
     } else {
-        let mut note = format!("near-flow: flow `{name}` {}.", notes.join("; it "));
-        if !unprofiled && !(gas.gaps.is_empty() && gas.stale.is_empty()) {
+        let mut note = format!("near-flow: flow `{name}` {}.", gaps.join("; it "));
+        if !(gas.gaps.is_empty() && gas.stale.is_empty()) {
             note.push_str(" Run `cargo near-flow profile`.");
         }
         compile_warning(
@@ -771,8 +863,6 @@ fn expand_flow(
         )
     };
 
-    let (report_gas_above_percent, trace_labels, trace_notes) =
-        (args.report_gas_above_percent, args.trace_labels, args.trace_notes);
     let entry_location = crate::analysis::location(f.sig.ident.span());
     let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
     let exits = rw.exits.borrow().clone();
@@ -789,6 +879,7 @@ fn expand_flow(
     let param_tys: Vec<&Type> = params.iter().map(|p| &p.ty).collect();
     let param_idents: Vec<_> = params.iter().map(|p| &p.ident).collect();
     let witnesses = &lowered.witnesses;
+    let carried = &lowered.carried;
     let join_consts = &lowered.join_consts;
     let arms = lowered.segments.iter().enumerate().map(|(n, s)| {
         let n = n as u16;
@@ -835,8 +926,7 @@ fn expand_flow(
         #cfgs
         const #meta_const: ::near_flow::__private::FlowMeta = ::near_flow::__private::FlowMeta {
             name: #name_str,
-            package: if ::near_flow::__private::PROFILE { ::core::env!("CARGO_PKG_NAME") } else { "" },
-            budget: Self::#budget_const,
+            contract: &Self::#contract,
             gas: &[#(#step_gas),*],
             resume_method: #resume_str,
             finalize_method: #finalize_str,
@@ -845,10 +935,8 @@ fn expand_flow(
             steps: &[#(#step_locations),*],
             exits: &[#((#exit_kinds, #exit_locations)),*],
             bounds: &[#(#bound_labels),*],
-            report_gas_above_percent: #report_gas_above_percent,
             unprofiled: #unprofiled,
-            trace_labels: #trace_labels,
-            trace_notes: #trace_notes,
+            outcome: Self::#outcome_fn,
         };
 
         #return_check
@@ -862,6 +950,19 @@ fn expand_flow(
         #cost_consts
 
         #cfgs
+        fn #outcome_fn() -> ::near_flow::__private::bound::Size {
+            #probes
+            ::near_flow::__private::bound::outcome(
+                (&::near_flow::__private::bound::Probe::<#ok_ty>::NEW).json_bound(),
+                (&::near_flow::__private::bound::Probe::<#ok_ty>::NEW).borsh_bound(),
+                #result_cap,
+            )
+        }
+
+        #cfgs
+        #costs_fn_item
+
+        #cfgs
         const #budget_const: u64 = {
             let budget = #budget;
             ::core::assert!(budget <= #max_gas, #cap_panic);
@@ -871,13 +972,30 @@ fn expand_flow(
         #cfgs
         #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, redundant_semicolons, clippy::all)]
         fn #step_fn(
-            &mut self,
+            __flow_this: &mut ::near_flow::__private::State<'_, Self>,
             mut __flow_params: ::core::option::Option<(#(#param_tys,)*)>,
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Exit<#ret> {
             ::near_flow::__private::begin_step(&Self::#meta_const, &__flow_cont);
+            let _ = Self::#budget_const;
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
+            #(let #carried = ::near_flow::__private::bound::CarriedWitness::new();)*
+            // The sizes table and what each receipt costs at it, for the
+            // entry's budget check and each `.await`: a receipt that ends the
+            // flow needs neither.
+            let __flow_plan = || {
+                let __flow_sizes = #sizes;
+                let #costs = Self::#costs_fn(&__flow_sizes);
+                (__flow_sizes, #costs)
+            };
+            if __flow_params.is_some() {
+                let (_, #costs) = __flow_plan();
+                ::near_flow::__private::check_budget(
+                    &Self::#meta_const,
+                    ::near_flow::__private::gas_max(#runtime_budget, #min_prepaid_gas),
+                );
+            }
             #join_consts
             let mut __flow_cont = __flow_cont;
             let mut __flow_results = __flow_results.into_iter();
@@ -895,14 +1013,14 @@ fn expand_flow(
 
         #cfgs
         fn #drive_fn(
-            &mut self,
+            __flow_this: &mut ::near_flow::__private::State<'_, Self>,
             __flow_params: ::core::option::Option<(#(#param_tys,)*)>,
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Outcome<#ok_ty> {
             let __flow_outer = ::near_flow::__private::outer_flow();
             let __flow_outcome =
-                self.#step_fn(__flow_params, __flow_cont, __flow_results).into_outcome(#convert);
+                Self::#step_fn(__flow_this, __flow_params, __flow_cont, __flow_results).into_outcome(#convert);
             // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
             ::near_flow::__private::end_step(&__flow_outcome, __flow_outer);
             __flow_outcome
@@ -910,12 +1028,12 @@ fn expand_flow(
 
         #cfgs
         fn #resume_core(
-            &mut self,
+            __flow_this: &mut ::near_flow::__private::State<'_, Self>,
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::StepResult {
             ::near_flow::__private::check_alive(&Self::#meta_const, &__flow_cont);
-            self.#drive_fn(::core::option::Option::None, __flow_cont, __flow_results).into_step_result()
+            Self::#drive_fn(__flow_this, ::core::option::Option::None, __flow_cont, __flow_results).into_step_result()
         }
 
         #cfgs
@@ -936,8 +1054,8 @@ fn expand_flow(
         #vis fn #name(&mut self, #(#entry_params),*) -> ::near_flow::__private::near_sdk::PromiseOrValue<#ok_ty> {
             #gap_check
             ::near_flow::__private::check_drain(&Self::#meta_const);
-            ::near_flow::__private::check_budget(&Self::#meta_const);
-            let __flow_outcome = self.#drive_fn(
+            let __flow_outcome = Self::#drive_fn(
+                &mut ::near_flow::__private::State::Borrowed(self),
                 ::core::option::Option::Some((#(#param_idents,)*)),
                 ::near_flow::__private::Continuation {
                     // Logged before any user code runs (with the `trace` feature).
@@ -954,14 +1072,14 @@ fn expand_flow(
         #cfgs
         #[doc = #resume_doc]
         #[private]
-        pub fn #resume_method(
-            &mut self,
-            #[serializer(borsh)] cont: ::near_flow::__private::Continuation,
-        ) {
+        pub fn #resume_method(#[serializer(borsh)] cont: ::near_flow::__private::Continuation) {
             let results = ::near_flow::__private::read_results(&cont.caps);
             ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
             let reporting = ::near_flow::__private::Reporting::of(&cont);
-            let result = self.#resume_core(cont, results);
+            // The state is read only if a segment that uses `self` runs.
+            let mut this = ::near_flow::__private::State::Lazy(::core::option::Option::None);
+            let result = Self::#resume_core(&mut this, cont, results);
+            this.save();
             ::near_flow::__private::finish_resume(&Self::#meta_const, result, reporting)
         }
     };
@@ -988,13 +1106,13 @@ mod tests {
         let f: syn::ImplItemFn = syn::parse_str(&format!("{}{f}", "\n".repeat(offset))).unwrap();
         let sig = super::analyze_sig(&f).unwrap();
         let rw = super::Rewriter::new(quote::ToTokens::to_token_stream(&sig.ok_ty));
-        let (meta, cap, unbounded) = (quote!(M), quote!(None), std::collections::HashSet::new());
+        let (meta, unbounded) = (quote!(M), std::collections::HashSet::new());
         let opts = crate::lower::Options {
             meta: &meta,
-            cap: &cap,
             prefix: "P_",
             trace_labels: 8,
             trace_notes: 4,
+            max_continuation_len: 4096,
             unbounded: &unbounded,
         };
         super::lower(&sig.params, &f.block, &rw, &opts).unwrap()
@@ -1286,14 +1404,14 @@ mod tests {
 
     #[test]
     fn rejects_flows_over_the_gas_cap() {
-        let awaits = (0..47).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let awaits = (0..46).map(|_| quote! { let _ = X::at(&t).go().await; });
         let err = expand_err(quote! { #(#awaits)* Ok(a) });
         assert!(
             err.contains("more than the 1000.0 Tgas prepaid gas limit")
-                && err.contains("it needs 1006.0 Tgas"),
+                && err.contains("it needs 1019.3 Tgas"),
             "{err}"
         );
-        let awaits = (0..46).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let awaits = (0..45).map(|_| quote! { let _ = X::at(&t).go().await; });
         assert_eq!(expand_err(quote! { #(#awaits)* Ok(a) }), "");
     }
 
@@ -1340,7 +1458,8 @@ mod tests {
     fn flows_arguments_are_in_every_step_hash() {
         let schemas = |attr| schemas(attr, quote! { let _ = X::at(&t).go().await; 1 });
         let plain = schemas(quote!(unprofiled));
-        assert_ne!(plain, schemas(quote!(unprofiled, max_result_len = 64)));
+        assert_ne!(plain, schemas(quote!(unprofiled, trace_notes = 2)));
+        assert_eq!(plain, schemas(quote!(unprofiled, max_result_len = 64)), "sizes are planning");
         let v1 = schemas(quote!(unprofiled, schema_version = 1));
         assert_ne!(plain, v1, "adding a schema version rejects continuations written before");
         assert_ne!(v1, schemas(quote!(unprofiled, schema_version = 2)), "so does bumping it");

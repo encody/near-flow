@@ -16,6 +16,8 @@ pub use serde_json;
 
 use crate::call::{Awaitable, Forwarded, Pending};
 use crate::config;
+use crate::config::costs::messages::MAX_LINE;
+use crate::config::costs::tgas;
 
 /// A suspended flow: which step to run next and the locals that live across
 /// the `.await`, one Borsh blob each.
@@ -66,13 +68,11 @@ pub mod bound {
     use borsh_bounded::{BoundedString, BoundedVec, MaxBorshSize};
 
     use crate::call::Awaitable;
+    use crate::config::{fees, prices};
 
-    /// The longest trace id: a 32-byte seed in base58.
-    pub const TRACE_ID_LEN: usize = 44;
+    pub use crate::config::costs::messages::{MAX_LINE, TRACE_ID_LEN};
     /// A label: the callee's account id, a space, its method cut to 64 bytes.
     pub const LABEL_LEN: usize = 64 + 1 + 64;
-    /// A note: at most one trace line.
-    pub const NOTE_LEN: usize = super::MAX_TRACE_LINE;
 
     /// [`super::ContinuationOf`] with every field bounded: `V` is the carried
     /// locals, `W` what the step awaits.
@@ -81,7 +81,7 @@ pub mod bound {
         Caps<W>,
         BoundedString<TRACE_ID_LEN>,
         Labels<W, LABELS>,
-        BoundedVec<BoundedString<NOTE_LEN>, NOTES>,
+        BoundedVec<BoundedString<MAX_LINE>, NOTES>,
     >;
 
     /// One result cap per call `W` makes.
@@ -119,13 +119,27 @@ pub mod bound {
 
     pub trait CarriedList {
         const COUNT: usize;
-        const MAX: usize;
+        /// The same list without the references, `(A, (B, ()))`.
+        type Owned: CarriedTypes;
         fn write_blobs<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()>;
+    }
+
+    /// [`CarriedList::Owned`]: what a continuation carries, as types.
+    pub trait CarriedTypes {
+        const MAX: usize;
+    }
+
+    impl CarriedTypes for () {
+        const MAX: usize = 0;
+    }
+
+    impl<H: MaxBorshSize, T: CarriedTypes> CarriedTypes for (H, T) {
+        const MAX: usize = 4usize.saturating_add(H::MAX_BORSH_SIZE).saturating_add(T::MAX);
     }
 
     impl CarriedList for () {
         const COUNT: usize = 0;
-        const MAX: usize = 0;
+        type Owned = ();
         fn write_blobs<Wr: borsh::io::Write>(&self, _: &mut Wr) -> borsh::io::Result<()> {
             Ok(())
         }
@@ -133,7 +147,7 @@ pub mod bound {
 
     impl<H: MaxBorshSize + BorshSerialize, T: CarriedList> CarriedList for (&H, T) {
         const COUNT: usize = 1 + T::COUNT;
-        const MAX: usize = (4usize + H::MAX_BORSH_SIZE).saturating_add(T::MAX);
+        type Owned = (H, T::Owned);
         fn write_blobs<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
             borsh::to_vec(self.0)?.serialize(w)?;
             self.1.write_blobs(w)
@@ -141,7 +155,7 @@ pub mod bound {
     }
 
     impl<L: CarriedList> MaxBorshSize for Carried<L> {
-        const MAX_BORSH_SIZE: usize = 4usize.saturating_add(L::MAX);
+        const MAX_BORSH_SIZE: usize = Vars::<L::Owned>::MAX_BORSH_SIZE;
     }
 
     impl<L: CarriedList> BorshSerialize for Carried<L> {
@@ -151,17 +165,214 @@ pub mod bound {
         }
     }
 
+    /// [`Carried`] by type: the `vars` of a continuation's bound.
+    pub struct Vars<T>(PhantomData<T>);
+
+    impl<T: CarriedTypes> MaxBorshSize for Vars<T> {
+        const MAX_BORSH_SIZE: usize = 4usize.saturating_add(T::MAX);
+    }
+
     /// Fails the build when the continuation an `.await` writes could be
     /// longer than the cap.
-    pub fn fits<W: Awaitable, L: CarriedList, const LABELS: usize, const NOTES: usize>(_: &W, _: &L) {
+    pub fn fits<W: Awaitable, L: CarriedList, const LABELS: usize, const NOTES: usize, const CAP: usize>(
+        _: &W,
+        _: &L,
+    ) {
         const {
             assert!(
-                <Continuation<Carried<L>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE
-                    <= crate::config::MAX_CONTINUATION_LEN,
+                <Continuation<Carried<L>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE <= CAP,
                 "near-flow: what this `.await` carries can be longer than the continuation's cap \
-                 (`near_flow::config::MAX_CONTINUATION_LEN`): carry smaller values, or lower the bounds in their types"
+                 (`#[flows(max_continuation_len = ..)]`): carry smaller values, or lower the bounds in their types"
             )
         };
+    }
+
+    /// The types an `.await` carries, bound where it awaits and read, by the
+    /// gas plan, anywhere in the step function.
+    pub struct CarriedWitness<T>(PhantomData<fn() -> T>);
+
+    impl<T> CarriedWitness<T> {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            CarriedWitness(PhantomData)
+        }
+
+        pub fn bind<L: CarriedList<Owned = T>>(&self, _: &L) {}
+    }
+
+    /// One size the gas plan charges: at most `len` bytes, for `send` gas in
+    /// the receipt sending it (or the callee, for a result) and `recv` in the
+    /// receipt that receives it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Size {
+        pub len: u64,
+        pub send: u64,
+        pub recv: u64,
+    }
+
+    /// A continuation of `len` bytes, `vars` of them carried locals and the
+    /// rest (trace id, labels, notes) text.
+    fn continuation_size(len: u64, vars: u64) -> Size {
+        let text = len.saturating_sub(vars);
+        Size {
+            len,
+            send: vars
+                .saturating_mul(prices::CARRIED_SEND_BYTE)
+                .saturating_add(text.saturating_mul(prices::TEXT_SEND_BYTE)),
+            recv: vars
+                .saturating_mul(prices::CARRIED_RECV_BYTE)
+                .saturating_add(text.saturating_mul(prices::TEXT_RECV_BYTE)),
+        }
+    }
+
+    /// A continuation at its type's bound. Labels travel only with the
+    /// `trace` feature.
+    pub fn continuation<W: Awaitable, T: CarriedTypes, const LABELS: usize, const NOTES: usize>(
+        _: &super::Witness<W>,
+        _: &CarriedWitness<T>,
+    ) -> Size {
+        let len = if super::TRACE {
+            <Continuation<Vars<T>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE
+        } else {
+            <Continuation<Vars<T>, W, 0, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE
+        } as u64;
+        continuation_size(len, <Vars<T> as MaxBorshSize>::MAX_BORSH_SIZE as u64)
+    }
+
+    /// A continuation carrying a `#[flow(unbounded)]` local: its cap, every
+    /// byte priced as a carried local's.
+    pub fn unbounded_continuation(cap: usize) -> Size {
+        continuation_size(cap as u64, cap as u64)
+    }
+
+    /// What `#[near_flow::ext]` derives from an interface method's signature.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CallBounds {
+        /// The encoded arguments' bound, when every argument type has one.
+        pub args: Option<usize>,
+        pub borsh_args: bool,
+        /// The result's bound, when its type has one.
+        pub result: Option<usize>,
+        pub borsh_result: bool,
+        /// The method's `#[max_result_len(..)]`.
+        pub result_cap: Option<usize>,
+    }
+
+    /// A call's arguments: at their types' bound, else at the contract's cap.
+    /// `ext` is `None` where the gas plan can't see which method is called.
+    pub fn args(ext: Option<CallBounds>, contract_cap: usize) -> Size {
+        let ext = ext.unwrap_or_default();
+        let len = ext.args.map_or(contract_cap, |b| b.min(contract_cap)) as u64;
+        let price = if ext.borsh_args { prices::BORSH_ARG_BYTE } else { prices::JSON_ARG_BYTE };
+        Size { len, send: len.saturating_mul(price), recv: 0 }
+    }
+
+    /// A call's result: at its cap (the method's, else the contract's), or
+    /// its type's bound if smaller. The callee pays to return it; the
+    /// resume, to decode it. A call can only lower it.
+    pub fn result(ext: Option<CallBounds>, contract_cap: usize) -> Size {
+        let ext = ext.unwrap_or_default();
+        let cap = ext.result_cap.unwrap_or(contract_cap);
+        let len = ext.result.map_or(cap, |b| b.min(cap)) as u64;
+        let price = if ext.borsh_result { prices::BORSH_DECODE_BYTE } else { prices::JSON_DECODE_BYTE };
+        Size { len, send: len.saturating_mul(prices::RESULT_SEND_BYTE), recv: len.saturating_mul(price) }
+    }
+
+    /// A `FlowOutcome`'s bytes besides its value: the variant, the value's
+    /// length and the exit.
+    pub const OUTCOME_HEADER: usize = 1 + 4 + 2;
+
+    /// The flow's outcome, which every finalizer above the step that ends it
+    /// passes on: the flow's result (JSON, or a forwarded call's in either
+    /// encoding) at its type's bound, else at the contract's result cap; or
+    /// its error, cut to a trace line. `send` is the step encoding and
+    /// returning it, or the forwarded callee returning it; `recv`, each
+    /// receipt passing it on.
+    pub fn outcome(json: Option<usize>, borsh: Option<usize>, cap: usize) -> Size {
+        let value = json.map_or(cap, |j| j.max(borsh.unwrap_or(0)));
+        let len = (OUTCOME_HEADER + value.max(MAX_LINE)) as u64;
+        Size {
+            len,
+            send: len.saturating_mul(prices::OUTCOME_SEND_BYTE),
+            recv: len.saturating_mul(prices::OUTCOME_PASS_BYTE),
+        }
+    }
+
+    /// A flow's parameters, which its entry decodes: at their bound
+    /// ([`json_object`]), else at the contract's argument cap.
+    pub fn params(json: Option<usize>, cap: usize) -> Size {
+        let len = json.unwrap_or(cap) as u64;
+        Size { len, send: 0, recv: len.saturating_mul(prices::JSON_DECODE_BYTE) }
+    }
+
+    /// The contract's state at `len` bytes, plus `headroom` percent for
+    /// growth while the flow is in flight (ADR 0002, C). `send` is reading
+    /// its length, which every receipt does to plan the next; `recv`,
+    /// loading it, in a receipt that uses `self`.
+    pub fn state(len: u64, headroom: u8) -> Size {
+        let grown = len.saturating_add(len.saturating_mul(u64::from(headroom)) / 100);
+        Size {
+            len: grown,
+            send: fees::STATE_READ.saturating_add(len.saturating_mul(prices::STATE_LEN_BYTE)),
+            recv: fees::STATE_READ.saturating_add(grown.saturating_mul(prices::STATE_BYTE)),
+        }
+    }
+
+    /// Picks a type's bound when it has one, by autoref: `(&Probe::<T>::NEW).json_bound()`.
+    pub struct Probe<T: ?Sized>(PhantomData<fn() -> PhantomData<T>>);
+
+    impl<T: ?Sized> Probe<T> {
+        pub const NEW: Self = Probe(PhantomData);
+    }
+
+    pub trait JsonBound {
+        fn json_bound(&self) -> Option<usize>;
+    }
+
+    impl<T: borsh_bounded::MaxJsonLen + ?Sized> JsonBound for Probe<T> {
+        fn json_bound(&self) -> Option<usize> {
+            Some(T::MAX_JSON_LEN)
+        }
+    }
+
+    pub trait NoJsonBound {
+        fn json_bound(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    impl<T: ?Sized> NoJsonBound for &Probe<T> {}
+
+    pub trait BorshBound {
+        fn borsh_bound(&self) -> Option<usize>;
+    }
+
+    impl<T: MaxBorshSize + ?Sized> BorshBound for Probe<T> {
+        fn borsh_bound(&self) -> Option<usize> {
+            Some(T::MAX_BORSH_SIZE)
+        }
+    }
+
+    pub trait NoBorshBound {
+        fn borsh_bound(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    impl<T: ?Sized> NoBorshBound for &Probe<T> {}
+
+    /// `{"a":..,"b":..}`: `fields` are each name's JSON length plus its
+    /// value's bound; `None` if a value has none.
+    pub fn json_object(fields: &[Option<usize>]) -> Option<usize> {
+        let fields: Vec<usize> = fields.iter().copied().collect::<Option<_>>()?;
+        Some(borsh_bounded::__private::delimited(&fields))
+    }
+
+    /// Borsh arguments: the fields' encodings, back to back; `None` if one
+    /// has no bound.
+    pub fn borsh_fields(fields: &[Option<usize>]) -> Option<usize> {
+        let fields: Vec<usize> = fields.iter().copied().collect::<Option<_>>()?;
+        Some(borsh_bounded::__private::sum(&fields))
     }
 }
 
@@ -183,8 +394,11 @@ pub struct FinalizeArgs {
 pub struct WrapArgs {
     /// Index of the `.forward()` in the flow's exit table.
     pub exit: u16,
+    /// The longest result passed on: the flow's outcome as its budget
+    /// charged it.
+    pub max_len: u32,
     /// Trace line prefix (`trace` feature only).
-    pub trace_prefix: borsh_bounded::BoundedString<MAX_TRACE_LINE>,
+    pub trace_prefix: borsh_bounded::BoundedString<MAX_LINE>,
 }
 
 /// Exit index meaning "a resume step panicked".
@@ -213,8 +427,13 @@ pub enum RawResult {
 /// How a generated step function exits.
 pub enum Exit<R> {
     Return(R, u16),
-    Await { calls: Vec<Pending>, next: Continuation },
+    Await {
+        calls: Vec<Pending>,
+        next: Continuation,
+    },
     Forward(Pending, u16),
+    /// The flow fails here, with its message.
+    Fail(String, u16),
 }
 
 /// A step's result with the flow's success value still typed.
@@ -267,6 +486,7 @@ impl<R> Exit<R> {
             },
             Exit::Await { calls, next } => Outcome::Await { calls, next },
             Exit::Forward(p, exit) => Outcome::Forward(p, exit),
+            Exit::Fail(msg, exit) => Outcome::Fail(msg, exit),
         }
     }
 }
@@ -437,7 +657,8 @@ impl<R> ProbeInfallible for ReturnProbe<R> {}
 
 /// Gas for the receipts of one step, in gas units. Step 0 is the entry.
 pub struct StepGas {
-    /// Static gas of the finalizer after it (plus `REJECT_GAS` when outermost).
+    /// Static gas of the finalizer after it (plus `ContractMeta::reject_cost`
+    /// when outermost).
     pub finalize: u64,
     /// Minimum static gas of each awaited call the step resumes from.
     pub calls: &'static [u64],
@@ -449,14 +670,35 @@ pub struct StepGas {
     pub layout: u64,
 }
 
-/// Static description of one flow.
-pub struct FlowMeta {
-    pub name: &'static str,
+/// What every flow of one `#[flows]` block shares.
+pub struct ContractMeta {
     /// The contract crate's package name (`profile` feature only; empty
     /// otherwise).
     pub package: &'static str,
-    /// Prepaid gas the most expensive path needs, checked before step 0.
-    pub budget: u64,
+    /// A receipt using more than this percentage of its reservation is
+    /// reported (`#[flows(report_gas_above_percent = ..)]`).
+    pub report_gas_above_percent: u8,
+    /// The most calls an `.await` labels, and notes a continuation carries
+    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
+    pub trace_labels: u8,
+    pub trace_notes: u8,
+    /// `#[flows(max_args_len = ..)]`.
+    pub max_args_len: usize,
+    /// The contract-wide receipts: their static gas, and what creating one
+    /// costs its creator, that gas included (`__flow_wrap`'s with its wait
+    /// for the forwarded call).
+    pub note_gas: u64,
+    pub note_cost: u64,
+    pub reject_gas: u64,
+    pub reject_cost: u64,
+    pub wrap_gas: u64,
+    pub wrap_cost: u64,
+}
+
+/// Static description of one flow.
+pub struct FlowMeta {
+    pub name: &'static str,
+    pub contract: &'static ContractMeta,
     /// Per step (index 0, the entry, is unused).
     pub gas: &'static [StepGas],
     pub resume_method: &'static str,
@@ -472,41 +714,43 @@ pub struct FlowMeta {
     /// Bounded loops and `join_at_most`s: what each is, and where, indexed as
     /// the step code passes them to [`trace_bound`].
     pub bounds: &'static [&'static str],
-    /// A receipt using more than this percentage of its reservation is
-    /// reported (`#[flows(report_gas_above_percent = ..)]`).
-    pub report_gas_above_percent: u8,
     /// `#[flow(unprofiled)]` (ADR 0007): planned from the defaults, calls
     /// are built with their own settings, unchecked, resume receipts share
     /// unused gas with them, and nothing is logged for profiling.
     pub unprofiled: bool,
-    /// The most calls an `.await` labels, and notes a continuation carries
-    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
-    pub trace_labels: u8,
-    pub trace_notes: u8,
+    /// The flow's outcome, as [`bound::outcome`] charges it.
+    pub outcome: fn() -> bound::Size,
 }
 
 impl FlowMeta {
-    /// The static gas planned for call `i` that `step` resumes from: `None`
-    /// when the flow is unprofiled or the call was never profiled, so its
-    /// settings apply unchecked.
-    pub(crate) fn planned_call(&self, step: u16, i: usize) -> Option<near_sdk::Gas> {
-        self.planned(self.gas.get(step as usize).and_then(|g| g.calls.get(i)).copied().unwrap_or(0))
+    /// The static gas planned for call `i` that `next` resumes from,
+    /// returning its result included: `None` when the flow is unprofiled or
+    /// the call was never profiled, so its settings apply unchecked.
+    pub(crate) fn planned_call(&self, next: &Continuation, i: usize) -> Option<near_sdk::Gas> {
+        let g = self.gas.get(next.step as usize)?;
+        self.enforces(g.calls.get(i).copied().unwrap_or(0)).then(|| planned_call_gas(g, next, i))
     }
 
     /// The static gas planned for `step`'s forwarded call, as
     /// [`FlowMeta::planned_call`].
+    /// Returning the flow's outcome is included.
     pub(crate) fn planned_forward(&self, step: u16) -> Option<near_sdk::Gas> {
-        self.planned(self.gas.get(step as usize).map_or(0, |g| g.forward))
+        let bound = self.gas.get(step as usize).map_or(0, |g| g.forward);
+        self.enforces(bound).then(|| near_sdk::Gas::from_gas(bound.saturating_add((self.outcome)().send)))
     }
 
-    /// A profiled bound is never 0: 0 is "never profiled". A profiling build
-    /// observes settings rather than enforcing the bounds it is replacing.
-    fn planned(&self, gas: u64) -> Option<near_sdk::Gas> {
-        self.checks_settings().then_some(()).filter(|_| gas > 0).map(|_| near_sdk::Gas::from_gas(gas))
+    /// Whether a call is built within its profiled `bound` rather than with
+    /// its own settings. A profiled bound is never 0: 0 is "never profiled".
+    /// A profiling build observes settings rather than enforcing the bounds
+    /// it is replacing.
+    fn enforces(&self, bound: u64) -> bool {
+        !self.unprofiled && !PROFILE && bound > 0
     }
 
-    fn checks_settings(&self) -> bool {
-        !self.unprofiled && !PROFILE
+    /// Whether this flow's receipts log profiling tags: an unprofiled flow
+    /// has no lockfile bounds to write, and `--check` would fail on them.
+    fn profiles(&self) -> bool {
+        PROFILE && !self.unprofiled
     }
 
     /// The NEP-264 weight of a resume receipt. A profiled resume step's
@@ -532,7 +776,7 @@ impl FlowMeta {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
         let mut labels = calls.labels;
-        cap_strings(&mut labels, self.trace_labels, bound::LABEL_LEN);
+        cap_strings(&mut labels, self.contract.trace_labels, bound::LABEL_LEN);
         let (notes, dropped_notes) = self.cap_notes(take_notes());
         Continuation {
             flow,
@@ -551,8 +795,38 @@ impl FlowMeta {
     /// At most `trace_notes` notes, each at most a trace line; how many were
     /// dropped.
     fn cap_notes(&self, mut notes: Vec<String>) -> (Vec<String>, u16) {
-        let dropped = cap_strings(&mut notes, self.trace_notes, bound::NOTE_LEN);
+        let dropped = cap_strings(&mut notes, self.contract.trace_notes, MAX_LINE);
         (notes, dropped.min(u16::MAX as usize) as u16)
+    }
+
+    /// The `.await` into `step`: its continuation, which must fit the
+    /// `planned` size its budget charged (a local carried without a bound
+    /// can be over it, as can one whose `MaxBorshSize` under-counts).
+    pub fn await_exit<R>(
+        &'static self,
+        step: u16,
+        vars: Vec<Vec<u8>>,
+        calls_meta: CallsMeta,
+        reserve: u64,
+        calls: Vec<Pending>,
+        planned: bound::Size,
+    ) -> Exit<R> {
+        let next = self.continuation(step, vars, calls_meta, reserve);
+        // A report of this receipt's gas may still join the notes.
+        let room = if next.notes.len() < self.contract.trace_notes as usize {
+            4 + MAX_REPORT_NOTE as usize
+        } else {
+            0
+        };
+        let len = (borsh::object_length(&next).unwrap_or(usize::MAX).saturating_add(room)) as u64;
+        if len > planned.len {
+            env::panic_str(&format!(
+                "near-flow: flow `{}`: what it carries into step {step} is {len} bytes, over the {} its budget \
+                 charged (`#[flows(max_continuation_len = ..)]`)",
+                self.name, planned.len
+            ));
+        }
+        Exit::Await { calls, next }
     }
 
     /// The exit at `index`, as `kind at file:line`.
@@ -564,11 +838,40 @@ impl FlowMeta {
     }
 }
 
+/// The contract's state, as a step function sees it: borrowed from the entry
+/// method (which near-sdk loaded it for) or the tester, or, in a resume
+/// receipt, read from storage only when a segment that uses `self` runs, and
+/// then written back when the receipt's steps end.
+pub enum State<'a, C> {
+    Borrowed(&'a mut C),
+    Lazy(Option<C>),
+}
+
+impl<C: near_sdk::state::ContractState + BorshDeserialize + Default> State<'_, C> {
+    pub fn get(&mut self) -> &mut C {
+        match self {
+            State::Borrowed(c) => c,
+            // As near-sdk loads it for a `&mut self` method.
+            State::Lazy(c) => c.get_or_insert_with(|| C::state_read().unwrap_or_default()),
+        }
+    }
+}
+
+impl<C: near_sdk::state::ContractState + BorshSerialize> State<'_, C> {
+    /// Writes a state this receipt read back, as near-sdk does after a
+    /// `&mut self` method.
+    pub fn save(self) {
+        if let State::Lazy(Some(c)) = self {
+            c.state_write();
+        }
+    }
+}
+
 /// Function pointers into one flow's generated code, for the runtime and for
 /// the tester.
 pub struct FlowHandle<C> {
     pub meta: &'static FlowMeta,
-    pub resume: fn(&mut C, Continuation, Vec<RawResult>) -> StepResult,
+    pub resume: fn(&mut State<'_, C>, Continuation, Vec<RawResult>) -> StepResult,
 }
 
 impl<C> Clone for FlowHandle<C> {
@@ -641,24 +944,32 @@ pub fn resume_awaitable<A: Awaitable>(
     A::resume(results)
 }
 
-/// The calls an `.await` schedules, and each one's result length cap: the
-/// call's own, else the contract's (`#[flows(max_result_len = ..)]`), else
-/// the default.
 /// Per-call data of an `.await` that travels in the continuation.
 pub struct CallsMeta {
     pub caps: Vec<u32>,
     pub labels: Vec<String>,
 }
 
-pub fn await_calls<A: Awaitable>(a: A, contract_cap: Option<usize>) -> (Vec<Pending>, CallsMeta) {
+/// The calls an `.await` schedules. `planned` is the sizes its budget
+/// charged: the continuation, then each call's arguments and result (one
+/// pair for all the calls of a `join_at_most`). Each is a ceiling: arguments
+/// over theirs fail the flow, and a result is read at most at its own.
+pub fn await_calls<A: Awaitable>(
+    a: A,
+    planned: &[bound::Size],
+    meta: &FlowMeta,
+) -> (Vec<Pending>, CallsMeta) {
     let mut calls = Vec::new();
     a.into_pending(&mut calls);
+    let pairs = (planned.len() - 1) / 2;
+    let charged = |i: usize, k: usize| planned[1 + 2 * i.min(pairs - 1) + k].len as usize;
+    for (i, p) in calls.iter().enumerate() {
+        check_args(p, meta, charged(i, 0));
+    }
     let caps = calls
         .iter()
-        .map(|p| {
-            let cap = p.max_result_len.or(contract_cap).unwrap_or(config::MAX_RESULT_LEN);
-            u32::try_from(cap).unwrap_or(u32::MAX)
-        })
+        .enumerate()
+        .map(|(i, p)| u32::try_from(p.result_cap(charged(i, 1))).unwrap_or(u32::MAX))
         .collect();
     let labels = if TRACE { calls.iter().map(Pending::label).collect() } else { Vec::new() };
     (calls, CallsMeta { caps, labels })
@@ -744,7 +1055,9 @@ struct StepState {
     /// profiling.
     hint: u64,
     exact: Option<u64>,
-    /// What each call detached so far asks for, for profiling.
+    /// How many calls the step detached so far.
+    detached: usize,
+    /// What each of them asks for (profiling builds only).
     detached_settings: Vec<(u64, bool)>,
     /// What creating the calls detached so far charged the receipt, as
     /// measured: a detached `Promise` is dropped, and its receipt created, at
@@ -838,6 +1151,7 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
             trace: cont.trace.clone(),
             hint: 0,
             exact: None,
+            detached: 0,
             detached_settings: Vec::new(),
             detached_gas: 0,
         })
@@ -863,14 +1177,19 @@ pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
 pub const PROFILE: bool = cfg!(feature = "profile");
 
 fn log_tag(meta: &FlowMeta, kind: &str, step: u16, fields: &str) {
-    // No lockfile bounds to write, and `--check` would fail on them.
-    if meta.unprofiled {
+    if !meta.profiles() {
         return;
     }
-    env::log_str(&format!("near-flow-profile: {} {} {kind} {step}{fields}", meta.package, meta.name));
+    env::log_str(&format!(
+        "near-flow-profile: {} {} {kind} {step}{fields}",
+        meta.contract.package, meta.name
+    ));
 }
 
 fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
+    if !meta.profiles() {
+        return;
+    }
     let layout = meta.gas.get(step as usize).map_or(0, |g| g.layout);
     log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
@@ -910,11 +1229,14 @@ fn joined<T: ToString>(items: impl Iterator<Item = T>) -> String {
 /// its detached calls, then its awaited calls (resuming into `next`) or its
 /// forwarded call.
 fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward: Option<&Pending>) {
+    if !step.meta.profiles() {
+        return;
+    }
     let mut fields = format!(
         " setting={} overridden={} detached={}{}",
         step.exact.unwrap_or(step.hint),
         u8::from(step.exact.is_some()),
-        step.detached_settings.len(),
+        step.detached,
         settings_fields("detached", &step.detached_settings)
     );
     if let Some(next) = next {
@@ -948,6 +1270,7 @@ fn build_forward(p: Pending) -> Promise {
     if PROFILE {
         with_ended_step(|s| log_schedule(s, None, &[], Some(&p)));
     }
+    with_ended_step(|s| check_args(&p, s.meta, usize::MAX));
     p.build_in(planned_forward())
 }
 
@@ -967,17 +1290,45 @@ pub const fn gas_max(a: u64, b: u64) -> u64 {
     }
 }
 
-/// Fails the transaction before step 0 runs if it can't fund the flow's most
-/// expensive path.
-pub fn check_budget(meta: &FlowMeta) {
+/// `STATE`'s length, read into a register only: not copied into memory.
+pub fn read_state_len(key: &[u8]) -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        const REGISTER: u64 = u64::MAX - 7;
+        // SAFETY: the key is a live slice; the register is near-flow's own.
+        unsafe {
+            if near_sys::storage_read(key.len() as u64, key.as_ptr() as u64, REGISTER) == 1 {
+                near_sys::register_len(REGISTER)
+            } else {
+                0
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    env::storage_read(key).map_or(0, |v| v.len() as u64)
+}
+
+/// Fails the transaction before step 0 runs if it can't fund `budget`, the
+/// flow's most expensive path with every size at its bound and the
+/// contract's state at its length now.
+pub fn check_budget(meta: &FlowMeta, budget: u64) {
     let prepaid = env::prepaid_gas();
-    if prepaid.as_gas() < meta.budget {
+    if budget > config::fees::MAX_PREPAID_GAS {
+        env::panic_str(&format!(
+            "near-flow: flow `{}` needs {}, more than the {} prepaid gas limit: move large state into \
+             near-sdk's lazy collections, or lower its size caps",
+            meta.name,
+            tgas(budget),
+            tgas(config::fees::MAX_PREPAID_GAS)
+        ));
+    }
+    if prepaid.as_gas() < budget {
         env::panic_str(&format!(
             "near-flow: flow `{}` needs at least {} of prepaid gas ({} gas), got {}",
             meta.name,
-            tgas(near_sdk::Gas::from_gas(meta.budget)),
-            meta.budget,
-            tgas(prepaid)
+            tgas(budget),
+            budget,
+            tgas(prepaid.as_gas())
         ));
     }
 }
@@ -987,13 +1338,11 @@ pub fn check_budget(meta: &FlowMeta) {
 /// features. When false, the tracing code and its strings compile away.
 pub const TRACE: bool = cfg!(feature = "trace");
 
-/// Trace lines are capped so one can never be the line that crosses a
-/// receipt's log limits.
-const MAX_TRACE_LINE: usize = 512;
-
+/// Logs a trace line, cut to [`MAX_LINE`] so it can never be the line that
+/// crosses a receipt's log limits.
 fn log_trace(mut line: String) {
-    if line.len() > MAX_TRACE_LINE {
-        cut(&mut line, MAX_TRACE_LINE - 3);
+    if line.len() > MAX_LINE {
+        cut(&mut line, MAX_LINE - 3);
         line.push_str("...");
     }
     env::log_str(&line);
@@ -1013,11 +1362,6 @@ fn cap_strings(items: &mut Vec<String>, count: u8, len: usize) -> usize {
     dropped
 }
 
-fn tgas(gas: near_sdk::Gas) -> String {
-    let tenths = gas.as_gas() / 100_000_000_000;
-    format!("{}.{} Tgas", tenths / 10, tenths % 10)
-}
-
 fn prefix(meta: &FlowMeta, trace: &str) -> String {
     format!("near-flow: {} {}: ", meta.name, trace)
 }
@@ -1034,7 +1378,12 @@ pub fn trace_start(meta: &FlowMeta) -> String {
     }
     let seed = env::random_seed();
     let id = near_sdk::bs58::encode(&seed).into_string();
-    log_trace(format!("{}started at {}, {}", prefix(meta, &id), meta.entry, tgas(env::prepaid_gas())));
+    log_trace(format!(
+        "{}started at {}, {}",
+        prefix(meta, &id),
+        meta.entry,
+        tgas(env::prepaid_gas().as_gas())
+    ));
     id
 }
 
@@ -1090,7 +1439,7 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         cont.step,
         at,
         calls.join("; "),
-        tgas(env::prepaid_gas())
+        tgas(env::prepaid_gas().as_gas())
     ));
 }
 
@@ -1140,10 +1489,9 @@ fn send_notes(meta: &FlowMeta, flow: u64) {
         // The step has ended, so its trace id is the ended step's.
         let text = notes.join("; ");
         let trace = with_ended_step(|s| s.trace.clone()).unwrap_or_default();
-        let mut line = format!("{}{text}", flow_prefix(meta, &trace, flow));
-        // One trace line, as `__flow_note` logs it, which bounds its arguments.
-        cut(&mut line, MAX_TRACE_LINE);
-        own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
+        let line = format!("{}{text}", flow_prefix(meta, &trace, flow));
+        own_call("__flow_note", line_bytes(line), near_sdk::Gas::from_gas(meta.contract.note_gas), 0)
+            .detach();
     }
 }
 
@@ -1160,39 +1508,28 @@ pub(crate) fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u
 /// The report line for a receipt (`what`) whose own code used more than
 /// `report_gas_above_percent` percent of `room`, the gas its reservation left it.
 fn usage_report(meta: &FlowMeta, what: impl FnOnce() -> String, used: u64, room: u64) -> Option<String> {
-    let percent = over_threshold(used, room, meta.report_gas_above_percent)?;
-    Some(format!(
-        "{} used {percent}% of the {} reserved for its own code",
-        what(),
-        tgas(near_sdk::Gas::from_gas(room))
-    ))
+    let percent = over_threshold(used, room, meta.contract.report_gas_above_percent)?;
+    Some(format!("{} used {percent}% of the {} reserved for its own code", what(), tgas(room)))
 }
 
 /// Reports a resume receipt whose own code came close to the room its
 /// reservation left it: `reserve`, less `children`, the static gas and fees
 /// of the receipts it is yet to create, and less what the calls it detached
-/// cost, which is measured. `children` leaves out those receipts' method name
-/// and argument bytes, and a promise near-sdk's builder built counts no
-/// static gas, so the room can come a little high: the report errs toward
-/// silence. The code's share is the profiled bound, so this says how close
-/// the code came to it. `own_rest` bounds the receipt's own
-/// work after this point (returning, near-sdk's `STATE` write). Until ADR
-/// 0002 A's regions measure it, the Wasm after this point (encoding the
-/// continuation and `self`, building the promises) isn't counted, so a
+/// cost, which is measured. `children` counts a promise near-sdk's builder
+/// built with no static gas and no arguments, so the room can come a little
+/// high: the report errs toward silence. The code's share is the profiled
+/// bound, so this says how close the code came to it. `own_rest` bounds the
+/// receipt's own work after this point (returning). The state it read is
+/// already written back. Until ADR 0002 A's regions measure it, the Wasm
+/// after this point (encoding the continuation, building the promises)
+/// isn't counted, so a
 /// report can come a little low. Not in tests, which have no real gas.
 fn report_usage(meta: &FlowMeta, r: Reporting, children: u64, own_rest: u64) {
     if tester_active() {
         return;
     }
-    let state = env::storage_read(b"STATE").map_or(0, |v| v.len() as u64);
-    // The state may grow in this step: ADR 0002's 25% headroom.
-    let state_write = config::fees::STATE_WRITE + config::fees::STATE_BYTE * 2 * (state + state / 4);
     let detached = with_ended_step(|s| s.detached_gas).unwrap_or(0);
-    let used = env::used_gas()
-        .as_gas()
-        .saturating_sub(detached)
-        .saturating_add(own_rest)
-        .saturating_add(state_write);
+    let used = env::used_gas().as_gas().saturating_sub(detached).saturating_add(own_rest);
     // An unprofiled resume receipt has its share of unused gas on top of its
     // reservation: what it was given is what it can run out of.
     let reserve = if meta.unprofiled { env::prepaid_gas().as_gas() } else { r.reserve };
@@ -1202,26 +1539,38 @@ fn report_usage(meta: &FlowMeta, r: Reporting, children: u64, own_rest: u64) {
     }
 }
 
-/// What creating one function-call receipt with `args` bytes of arguments,
-/// and `deps` data dependencies, still costs the receipt creating it.
-fn receipt_fees(args: u64, deps: u64) -> u64 {
-    config::fees::RECEIPT + config::fees::ARG_BYTE * args + config::fees::DATA_RECEIPT * deps
+/// What creating one call of `method` on this contract with `args` bytes of
+/// arguments, and `deps` data dependencies, still costs the receipt
+/// creating it.
+fn receipt_fees(method: &str, args: u64, deps: u64) -> u64 {
+    config::fees::receipt(true, method.len() as u64 + args) + config::fees::DEPENDENCY * deps
+}
+
+/// At most [`MAX_LINE`] bytes of `s`, at a character boundary: the
+/// longest note line or error a flow sends, which the budget charges.
+fn line_bytes(mut s: String) -> Vec<u8> {
+    cut(&mut s, MAX_LINE);
+    s.into_bytes()
 }
 
 /// What a call not yet created still costs the receipt creating it, built
 /// with at least `planned` static gas: that gas and the receipt's fees.
 fn call_cost(p: &Pending, planned: near_sdk::Gas) -> u64 {
-    p.static_gas(planned).as_gas() + receipt_fees(0, 0)
+    let bytes = config::fees::METHOD_BYTES + p.args_len().unwrap_or(0) as u64;
+    p.static_gas(planned).as_gas() + config::fees::receipt(false, bytes)
 }
 
 /// What returning `len` bytes still costs a receipt.
 fn return_cost(len: usize) -> u64 {
-    config::fees::RETURN + config::fees::DATA_BYTE * len as u64
+    config::fees::RETURN + config::fees::DATA_RECEIPT_BYTE * len as u64
 }
 
 /// Body of the contract-wide `__flow_note`: logs its argument, the receipt's
 /// only line.
 pub fn note_now() {
+    if PROFILE {
+        env::log_str("near-flow-profile: - - note 0");
+    }
     let line = env::input().unwrap_or_default();
     log_trace(String::from_utf8_lossy(&line).into_owned());
 }
@@ -1264,6 +1613,14 @@ fn own_call(method: &str, args: Vec<u8>, gas: near_sdk::Gas, weight: u64) -> Pro
     )
 }
 
+/// The static gas the `i`th call awaited into `next` is built with: its
+/// planned gas, and returning its result at its cap. The tester builds calls
+/// with this too.
+fn planned_call_gas(gas: &StepGas, next: &Continuation, i: usize) -> near_sdk::Gas {
+    let result = u64::from(next.caps.get(i).copied().unwrap_or(0)) * config::prices::RESULT_SEND_BYTE;
+    near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0).saturating_add(result))
+}
+
 /// `calls` (joined), then resume with `next`, then a finalizer for it.
 /// Returns the finalizer, which the caller returns with `promise_return`.
 fn schedule_step(
@@ -1285,9 +1642,10 @@ fn schedule_step(
         trace: borsh_bounded::BoundedString::truncating(&next.trace),
     };
     let finalize_args = borsh::to_vec(&finalize_args).unwrap();
-    // The outermost finalizer may create `__flow_reject`.
-    let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
-    let finalize_gas = gas.finalize + if outermost { reject } else { 0 };
+    // Each finalizer passes the flow's outcome on; the outermost may create
+    // `__flow_reject`.
+    let finalize_gas =
+        gas.finalize + (meta.outcome)().recv + if outermost { meta.contract.reject_cost } else { 0 };
     let encode = |next: &Continuation| {
         borsh::to_vec(next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"))
     };
@@ -1299,13 +1657,13 @@ fn schedule_step(
         let calls_gas: u64 = calls
             .iter()
             .enumerate()
-            .map(|(i, p)| call_cost(p, meta.planned_call(next.step, i).unwrap_or_default()))
+            .map(|(i, p)| call_cost(p, meta.planned_call(&next, i).unwrap_or_default()))
             .sum();
         let resume_len = (resume_args.len() as u64) + MAX_REPORT_NOTE;
         let deps = next.caps.len().max(1) as u64;
         let children = calls_gas
-            + receipt_fees(resume_len, deps)
-            + receipt_fees(finalize_args.len() as u64, 1)
+            + receipt_fees(meta.resume_method, resume_len, deps)
+            + receipt_fees(meta.finalize_method, finalize_args.len() as u64, 1)
             + next.reserve
             + finalize_gas;
         report_usage(meta, r, children, config::fees::RETURN);
@@ -1319,7 +1677,7 @@ fn schedule_step(
             resume_args = encode(&next);
         }
     }
-    let mut calls = calls.into_iter().enumerate().map(|(i, p)| p.build_in(meta.planned_call(next.step, i)));
+    let mut calls = calls.into_iter().enumerate().map(|(i, p)| p.build_in(meta.planned_call(&next, i)));
     // An empty `join_at_most` resumes at once.
     let joined = calls.next().map(|first| calls.fold(first, Promise::and));
     let resume = own_call(
@@ -1335,10 +1693,25 @@ fn schedule_step(
     }
 }
 
+/// Fails the flow when `p`'s arguments are over what its budget charged:
+/// `charged`, under the call's own limit.
+fn check_args(p: &Pending, meta: &FlowMeta, charged: usize) {
+    let limit = p.args_limit(meta.contract.max_args_len).min(charged);
+    if let Some(len) = p.args_len().filter(|&len| len > limit) {
+        env::panic_str(&format!(
+            "near-flow: flow `{}`: the call to {} has {len} bytes of arguments, over the {limit} its budget charged",
+            meta.name,
+            p.label()
+        ));
+    }
+}
+
 /// A receipt that fails with `message`, so the flow's caller sees a failure
 /// after the flow's own state has committed.
-fn reject(message: &[u8]) -> Promise {
-    own_call("__flow_reject", message.to_vec(), config::REJECT_GAS, 0)
+fn reject(meta: &FlowMeta, message: Vec<u8>) -> Promise {
+    let message =
+        String::from_utf8(message).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    own_call("__flow_reject", line_bytes(message), near_sdk::Gas::from_gas(meta.contract.reject_gas), 0)
 }
 
 /// Called by the public entry method after step 0.
@@ -1377,7 +1750,7 @@ pub fn entry<C: 'static, T: serde::Serialize>(
 pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
     (0..env::promise_results_count())
         .map(|i| {
-            let cap = caps.get(i as usize).map(|&c| c as usize).unwrap_or(config::MAX_RESULT_LEN);
+            let cap = caps.get(i as usize).map(|&c| c as usize).unwrap_or(0);
             match env::promise_result_checked(i, cap) {
                 Ok(bytes) => RawResult::Successful(bytes),
                 Err(PromiseError::TooLong(len)) => RawResult::TooLong(len),
@@ -1436,42 +1809,49 @@ impl Reporting {
     }
 }
 
-/// The `__flow_note` receipt a flow ending here may still create, with its
-/// static gas.
-fn note_fees() -> u64 {
-    receipt_fees(MAX_REPORT_NOTE * 2, 0) + config::NOTE_GAS.as_gas()
-}
-
 /// The end of a resume receipt: schedule the next call (returning its
 /// finalizer), or report how the flow ended.
 pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
+    let charged = (meta.outcome)();
     let outcome = match result {
         StepResult::Await { calls, next } => {
             return schedule_step(meta, calls, next, Some(r)).as_return().detach();
         }
         StepResult::Forward(p, exit) => {
-            let trace_prefix = if TRACE {
-                with_ended_step(|s| prefix(meta, &s.trace)).unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let trace_prefix = borsh_bounded::BoundedString::truncating_owned(trace_prefix);
-            let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
+            let trace_prefix = if TRACE { with_ended_step(|s| prefix(meta, &s.trace)) } else { None };
+            let trace_prefix =
+                borsh_bounded::BoundedString::truncating_owned(trace_prefix.unwrap_or_default());
+            // The forwarded result is the outcome's value.
+            let value_len = charged.len.saturating_sub(bound::OUTCOME_HEADER as u64);
+            let max_len = u32::try_from(value_len).unwrap_or(u32::MAX);
+            let args = borsh::to_vec(&WrapArgs { exit, max_len, trace_prefix }).unwrap();
+            let wrap_gas = meta.contract.wrap_gas + charged.recv;
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());
             let forward = build_forward(p);
-            let children =
-                forward_gas + receipt_fees(args.len() as u64, 1) + config::WRAP_GAS.as_gas() + note_fees();
+            let children = forward_gas + meta.contract.wrap_cost + charged.recv + meta.contract.note_cost;
             report_usage(meta, r, children, config::fees::RETURN);
             send_notes(meta, r.flow);
-            return forward.then(own_call("__flow_wrap", args, config::WRAP_GAS, 0)).as_return().detach();
+            return forward
+                .then(own_call("__flow_wrap", args, near_sdk::Gas::from_gas(wrap_gas), 0))
+                .as_return()
+                .detach();
         }
         StepResult::Done(value, exit) => FlowOutcome::Done { value, exit },
-        StepResult::Fail(msg, exit) => FlowOutcome::Failed { error: msg.into_bytes(), exit },
+        StepResult::Fail(msg, exit) => FlowOutcome::Failed { error: line_bytes(msg), exit },
     };
     log_ended_step();
     let bytes = borsh::to_vec(&outcome).unwrap();
-    report_usage(meta, r, note_fees(), return_cost(bytes.len()));
+    if bytes.len() as u64 > charged.len {
+        env::panic_str(&format!(
+            "near-flow: flow `{}`'s result is {} bytes, over the {} its budget charged (its type's \
+             bound, else `#[flows(max_result_len = ..)]`)",
+            meta.name,
+            bytes.len(),
+            charged.len
+        ));
+    }
+    report_usage(meta, r, meta.contract.note_cost, return_cost(bytes.len()));
     send_notes(meta, r.flow);
     env::value_return(&bytes)
 }
@@ -1527,7 +1907,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
     }
     match outcome {
         FlowOutcome::Done { value, .. } => env::value_return(&value),
-        FlowOutcome::Failed { error, .. } => reject(&error).as_return().detach(),
+        FlowOutcome::Failed { error, .. } => reject(meta, error).as_return().detach(),
     }
 }
 
@@ -1537,8 +1917,11 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
 fn report_finalizer(meta: &FlowMeta, args: &FinalizeArgs, len: usize) {
     let used = env::used_gas().as_gas() + return_cost(len);
     // The outermost finalizer's reservation also holds `__flow_reject`'s.
-    let reject = if args.outermost { receipt_fees(len as u64, 0) + config::REJECT_GAS.as_gas() } else { 0 };
-    let room = env::prepaid_gas().as_gas().saturating_sub(reject);
+    let room = env::prepaid_gas().as_gas().saturating_sub(if args.outermost {
+        meta.contract.reject_cost
+    } else {
+        0
+    });
     if let Some(line) = usage_report(meta, || format!("finalizer of step {}", args.step), used, room) {
         log_trace(format!("{}{line}", flow_prefix(meta, &args.trace, args.flow)));
     }
@@ -1551,10 +1934,14 @@ pub fn wrap() {
         env::log_str("near-flow-profile: - - wrap 0");
     }
     let args = env::input().and_then(|b| WrapArgs::try_from_slice(&b).ok());
-    let (exit, trace_prefix) =
-        args.map(|a| (a.exit, a.trace_prefix.into_inner())).unwrap_or((0, String::new()));
-    let outcome = match env::promise_result_checked(0, usize::MAX) {
+    let (exit, max_len, trace_prefix) =
+        args.map(|a| (a.exit, a.max_len, a.trace_prefix.into_inner())).unwrap_or((0, 0, String::new()));
+    let outcome = match env::promise_result_checked(0, max_len as usize) {
         Ok(value) => FlowOutcome::Done { value, exit },
+        Err(PromiseError::TooLong(len)) => FlowOutcome::Failed {
+            error: format!("near-flow: the forwarded call's result is {len} bytes, over the {max_len} its flow's budget charged").into_bytes(),
+            exit,
+        },
         Err(_) => FlowOutcome::Failed { error: b"near-flow: the forwarded call reverted".to_vec(), exit },
     };
     if TRACE {
@@ -1566,6 +1953,9 @@ pub fn wrap() {
 
 /// Body of the contract-wide `__flow_reject`.
 pub fn reject_now() -> ! {
+    if PROFILE {
+        env::log_str("near-flow-profile: - - reject 0");
+    }
     let input = env::input().unwrap_or_default();
     let message = String::from_utf8_lossy(&input);
     if TRACE {
@@ -1577,28 +1967,27 @@ pub fn reject_now() -> ! {
 /// Schedules a detached call (recorded by the tester). In flow code it gets
 /// at least the gas profiled for its position in the step.
 pub(crate) fn detach(p: Pending) {
-    let setting = p.setting();
     // The plan is per call written in the step, the floor per call made, in
     // the order profiling saw them; the two differ when branches or loops
     // detach. So any detached call may ask for up to the step's largest plan.
     let planned = CURRENT_STEP.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
-        let index = s.detached_settings.len();
-        s.detached_settings.push(setting);
-        if !s.meta.checks_settings() {
-            return None;
+        check_args(&p, s.meta, usize::MAX);
+        let index = s.detached;
+        s.detached += 1;
+        if PROFILE {
+            s.detached_settings.push(p.setting());
         }
         let plans = s.meta.gas.get(s.step as usize).map_or(&[][..], |g| g.detached);
         let floor = plans.get(index).copied().unwrap_or(0);
         let cap = plans.iter().copied().max().unwrap_or(0);
-        Some((near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
+        s.meta.enforces(cap).then(|| (near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
     });
     let p = match planned {
-        // Never profiled (0), or an unprofiled flow: the call's own settings
-        // apply.
-        Some((floor, cap)) if cap > near_sdk::Gas::from_gas(0) => p.build_within(floor, cap),
-        _ => p.build_in(None),
+        Some((floor, cap)) => p.build_within(floor, cap),
+        // Never profiled, or an unprofiled flow: the call's own settings apply.
+        None => p.build_in(None),
     };
     #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
     if crate::tester::active() {

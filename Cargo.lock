@@ -270,6 +270,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
+ "serde_derive_internals",
  "syn 2.0.119",
 ]
 
@@ -1963,6 +1964,7 @@ dependencies = [
  "near-flow",
  "near-flow-macros",
  "near-sdk",
+ "near-sys",
  "serde",
  "serde_json",
 ]
@@ -2004,6 +2006,8 @@ dependencies = [
 name = "near-flow-profile"
 version = "0.1.0"
 dependencies = [
+ "near-jsonrpc-primitives",
+ "near-primitives",
  "near-workspaces",
  "serde",
  "serde_json",
@@ -2015,6 +2019,7 @@ name = "near-flow-sandbox-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "borsh",
  "near-flow-profile",
  "near-workspaces",
  "serde_json",
@@ -2407,6 +2412,7 @@ dependencies = [
  "libc",
  "near-abi-client",
  "near-account-id",
+ "near-chain-configs",
  "near-crypto",
  "near-gas",
  "near-jsonrpc-client",

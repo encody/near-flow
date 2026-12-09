@@ -26,6 +26,7 @@ use crate::analysis::{
     cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, LoopTarget, Rewriter,
 };
 use crate::gas::Count;
+use crate::hints::CallSite;
 
 pub struct Param {
     pub ident: Ident,
@@ -36,13 +37,12 @@ pub struct Param {
 /// Per-contract settings the lowering needs.
 pub struct Options<'a> {
     pub meta: &'a TokenStream,
-    /// The contract's default result length cap (`Option<usize>` tokens).
-    pub cap: &'a TokenStream,
     /// Prefix of the flow's generated gas constants.
     pub prefix: &'a str,
     /// `trace_labels` and `trace_notes`, for the continuation's bound.
     pub trace_labels: u8,
     pub trace_notes: u8,
+    pub max_continuation_len: usize,
     /// Locals and parameters marked `#[flow(unbounded)]`.
     pub unbounded: &'a HashSet<String>,
 }
@@ -85,17 +85,24 @@ pub struct Edges {
     pub awaits: Vec<u16>,
     /// Join segments this segment jumps to (in the same receipt).
     pub joins: Vec<u16>,
-    /// How many `.forward()`s this segment may end with.
-    pub forwards: usize,
-    /// How many calls are awaited to resume into this segment.
-    pub calls: usize,
-    /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`.
+    /// Each `.forward()` this segment may end with.
+    pub forwards: Vec<CallSite>,
+    /// The calls awaited to resume into this segment.
+    pub calls: Vec<CallSite>,
+    /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`, and
+    /// the call it joins.
     pub join_at_most: Option<Count>,
+    pub join_call: CallSite,
     /// The segment panics before it can do anything else, so its receipt
     /// reverts whatever it spent.
     pub panics: bool,
-    /// How many `.detach()` calls the segment has.
-    pub detached: usize,
+    /// The size of the continuation it resumes with, as the step function
+    /// computes it.
+    pub continuation: Option<TokenStream>,
+    /// Whether its code uses `self`, and so the contract's state.
+    pub uses_self: bool,
+    /// The segment's `.detach()` calls.
+    pub detached: Vec<CallSite>,
     /// The segment's code and the `.await` it resumes from, for its layout
     /// hash.
     pub code: String,
@@ -137,6 +144,8 @@ pub struct Lowered {
     pub edges: Vec<Edges>,
     /// Witness idents for captured locals and for awaited operands.
     pub witnesses: Vec<Ident>,
+    /// Per `.await`: a witness of the types it carries.
+    pub carried: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
     /// What each bounded loop and `join_at_most` is, with its location, for
@@ -154,7 +163,10 @@ struct Lowerer<'a> {
     /// Per segment: awaited successors and join labels jumped to.
     edges: Vec<(Vec<u16>, Vec<usize>)>,
     operands: Vec<Option<Expr>>,
-    detaches: Vec<usize>,
+    continuations: Vec<Option<TokenStream>>,
+    /// Witnesses of what each `.await` with only bounded locals carries.
+    carried: Vec<Ident>,
+    detaches: Vec<Vec<CallSite>>,
     /// Per segment: whether it panics before it can do anything else.
     panics: Vec<bool>,
     /// See [`Lowered::bounds`].
@@ -174,6 +186,9 @@ fn witness(id: usize) -> Ident {
 }
 fn await_witness(id: usize) -> Ident {
     format_ident!("__flow_aw{}", id)
+}
+fn carried_witness(id: usize) -> Ident {
+    format_ident!("__flow_cw{}", id)
 }
 fn placeholder(id: usize) -> Ident {
     format_ident!("__flow_awaited_{}", id)
@@ -235,8 +250,9 @@ impl<'a> Lowerer<'a> {
         self.segments.push(None);
         self.edges.push(Default::default());
         self.operands.push(None);
-        self.detaches.push(0);
+        self.detaches.push(Vec::new());
         self.panics.push(false);
+        self.continuations.push(None);
         u16::try_from(self.segments.len() - 1).expect("near-flow: too many steps")
     }
 
@@ -299,17 +315,29 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The compile-time check that what an `.await` carries fits the
-    /// continuation's cap; none when a local is unbounded.
-    fn fits(&self, inputs: &[usize], at: Span) -> TokenStream {
+    /// continuation's cap, binding its types for the gas plan; and the
+    /// continuation's size, which the plan charges. Without a check when a
+    /// local is unbounded: the size is then the cap.
+    fn fits(&mut self, inputs: &[usize], at: Span, aw: usize) -> (TokenStream, TokenStream) {
         if inputs.iter().any(|&id| self.vars[id].unbounded) {
-            return TokenStream::new();
+            let cap = self.opts.max_continuation_len;
+            return (TokenStream::new(), quote!(::near_flow::__private::bound::unbounded_continuation(#cap)));
         }
         let list = inputs.iter().rev().fold(quote!(()), |rest, &id| {
             let name = &self.vars[id].ident;
             quote!((&#name, #rest))
         });
-        let (labels, notes) = (self.opts.trace_labels as usize, self.opts.trace_notes as usize);
-        quote_spanned!(at=> ::near_flow::__private::bound::fits::<_, _, #labels, #notes>(&__flow_call, &#list);)
+        let (labels, notes, cap) =
+            (self.opts.trace_labels as usize, self.opts.trace_notes as usize, self.opts.max_continuation_len);
+        let (w, c) = (await_witness(aw), carried_witness(aw));
+        self.carried.push(c.clone());
+        (
+            quote_spanned! {at=>
+                ::near_flow::__private::bound::fits::<_, _, #labels, #notes, #cap>(&__flow_call, &#list);
+                #c.bind(&#list);
+            },
+            quote!(::near_flow::__private::bound::continuation::<_, _, #labels, #notes>(&#w, &#c)),
+        )
     }
 
     /// Stashes `inputs` (after binding `value` to `bind`) and jumps to join
@@ -418,7 +446,8 @@ impl<'a> Lowerer<'a> {
 
     fn plain_stmt(&mut self, stmt: Stmt, scope: &mut Scope) -> TokenStream {
         let cur = self.current as usize;
-        self.detaches[cur] += crate::hints::detach_sites(|f| syn::visit::Visit::visit_stmt(f, &stmt));
+        let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
+        self.detaches[cur].extend(detached);
         let stmt = self.rw.rewrite_stmt(stmt);
         let mut out = stmt.to_token_stream();
         if let Stmt::Local(local) = &stmt {
@@ -467,8 +496,8 @@ impl<'a> Lowerer<'a> {
     /// Applies continuation `k` to `value` (the block's tail, or `()`).
     fn apply(&mut self, value: Option<Expr>, scope: &Scope, k: &Cont) -> TokenStream {
         if let Some(v) = &value {
-            self.detaches[self.current as usize] +=
-                crate::hints::detach_sites(|f| syn::visit::Visit::visit_expr(f, v));
+            let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_expr(f, v));
+            self.detaches[self.current as usize].extend(detached);
         }
         match k {
             Cont::Tail => match value {
@@ -577,29 +606,30 @@ impl<'a> Lowerer<'a> {
             }
         };
         let operand = self.rw.rewrite_expr(operand);
-        let step_cost = format_ident!("{}STEP{}", self.opts.prefix, next);
+        let names = crate::gas::Names { prefix: self.opts.prefix };
+        let step_cost = names.receipt_at(next);
         let loop_terms = self.loop_stack.iter().map(|&l| {
-            let cost = format_ident!("{}LOOP{}", self.opts.prefix, l);
+            let cost = names.iteration_at(l);
             let iter = iter_var(l);
             let count = self.loops[l].count.tokens();
-            quote!(+ Self::#cost * (#count - #iter))
+            quote!(+ __flow_costs[Self::#cost] * (#count - #iter))
         });
-        let reserve = quote!(Self::#step_cost #(#loop_terms)*);
+        let reserve = quote!(__flow_costs[Self::#step_cost] #(#loop_terms)*);
+        let (sizes_at, sizes_end) = (names.sizes_at(next), names.sizes_end(next));
         let w = await_witness(aw);
         let stash = self.stash_carried(&captured);
-        let fits = self.fits(&captured, operand_span);
+        let (fits, continuation) = self.fits(&captured, operand_span, aw);
+        self.continuations[next as usize] = Some(continuation);
         let meta = self.opts.meta;
-        let cap = self.opts.cap;
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #calls_check
             #fits
             #w.bind(&__flow_call);
-            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
-            return ::near_flow::__private::Exit::Await {
-                calls: __flow_calls,
-                next: #meta.continuation(#next, #stash, __flow_meta, #reserve),
-            };
+            let (__flow_sizes, __flow_costs) = __flow_plan();
+            let __flow_planned = &__flow_sizes[Self::#sizes_at..Self::#sizes_end];
+            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, __flow_planned, &#meta);
+            return #meta.await_exit(#next, #stash, __flow_meta, #reserve, __flow_calls, __flow_planned[0]);
         };
 
         let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, &__flow_schema););
@@ -1145,6 +1175,8 @@ fn run_pass<'a>(
         detaches: Vec::new(),
         panics: Vec::new(),
         bounds: Vec::new(),
+        continuations: Vec::new(),
+        carried: Vec::new(),
         loops: Vec::new(),
         loop_stack: Vec::new(),
         current: 0,
@@ -1187,11 +1219,21 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
     rw.jumps.borrow_mut().clear();
     let (l, segments) = run_pass(params, body, rw, opts, Some(pass1.captured));
     crate::analysis::combine(l.errors.clone())?;
+    let (segments, uses_self): (Vec<Segment>, Vec<bool>) = segments
+        .into_iter()
+        .map(|seg| {
+            let (body, uses) = replace_self(seg.body);
+            let body =
+                if uses { quote!(let __flow_self: &mut Self = __flow_this.get(); #body) } else { body };
+            (Segment { body, location: seg.location }, uses)
+        })
+        .unzip();
 
     let mut witnesses: Vec<Ident> =
         l.known_captured.as_ref().unwrap().iter().map(|&id| witness(id)).collect();
     witnesses.sort();
     witnesses.extend((0..l.awaits).map(await_witness));
+    let carried = l.carried.clone();
 
     let join_consts = l
         .join_labels
@@ -1224,14 +1266,22 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
                     .chain(jumped)
                     .map(|&label| l.join_labels[label].expect("join label"))
                     .collect(),
-                forwards: forwards.get(&(n as u16)).copied().unwrap_or_default(),
+                forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
                 calls: match (operand, &join_at_most) {
-                    (Some(o), None) => crate::hints::awaited_calls(o).len(),
-                    _ => 0,
+                    (Some(o), None) => {
+                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_site).collect()
+                    }
+                    _ => Vec::new(),
+                },
+                join_call: match (operand, &join_at_most) {
+                    (Some(o), Some(_)) => crate::hints::join_call(o),
+                    _ => CallSite::default(),
                 },
                 join_at_most,
                 panics: l.panics[n],
-                detached: l.detaches[n],
+                continuation: l.continuations[n].clone(),
+                uses_self: uses_self[n],
+                detached: l.detaches[n].clone(),
                 code: format!(
                     "{} / {}",
                     segments[n].body,
@@ -1250,5 +1300,37 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
             body: (b.head..=b.body_end).collect(),
         })
         .collect();
-    Ok(Lowered { loops, segments, edges, witnesses, join_consts, bounds: l.bounds })
+    Ok(Lowered { loops, segments, edges, witnesses, carried, join_consts, bounds: l.bounds })
+}
+
+/// The step function has no `self`: each `self` in a segment becomes
+/// `__flow_self`, which the segment binds to the state when it uses it.
+/// `self::` paths are left alone.
+fn replace_self(tokens: TokenStream) -> (TokenStream, bool) {
+    use proc_macro2::{Group, TokenTree};
+    let mut out = Vec::new();
+    let mut used = false;
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        out.push(match tt {
+            TokenTree::Ident(i) if i == "self" => {
+                let path = matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+                if path {
+                    TokenTree::Ident(i)
+                } else {
+                    used = true;
+                    TokenTree::Ident(Ident::new("__flow_self", i.span()))
+                }
+            }
+            TokenTree::Group(g) => {
+                let (inner, u) = replace_self(g.stream());
+                used |= u;
+                let mut ng = Group::new(g.delimiter(), inner);
+                ng.set_span(g.span());
+                TokenTree::Group(ng)
+            }
+            other => other,
+        });
+    }
+    (out.into_iter().collect(), used)
 }

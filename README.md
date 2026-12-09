@@ -6,7 +6,7 @@
 ```rust
 #[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
 trait FungibleToken {
-    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
@@ -73,9 +73,14 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `()`, anything else is `Unreadable`). The outer `Err` means the callee reverted; decide
   compensation on that layer only, typically with `let Ok(_) = call.await else { .. }`.
   A bare `call.await?;` warns (`#[must_use]`); near-flow ships no `From<Unreadable>` impls.
-- **Result length cap.** 16 KiB by default; override per contract
-  (`#[flows(max_result_len = N)]`), per interface method (`#[max_result_len(N)]`) or per
-  call (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`.
+- **Result length cap.** 16 KiB by default; set it per contract
+  (`#[flows(max_result_len = N)]`) or per interface method (`#[max_result_len(N)]`), and it is
+  lowered to the result type's bound when it has one (`MaxJsonLen`, or `MaxBorshSize` for
+  Borsh results). The flow's budget is charged for it, so a call can only lower it
+  (`.max_result_len(N)`). The planner reads a method's cap and bounds from the call as written
+  in the `.await` (`ext_ft::ext_awaitable(token).ft_balance_of(..)`); a call built elsewhere,
+  in a helper or a `let`, is charged and read at the contract's cap. Longer results are `Unreadable::TooLong`, including JSON padded
+  with whitespace.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
   **`join_at_most::<N, _>(calls).await`** to a `BoundedVec<_, N>` of the results of the first `N` calls,
   all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
@@ -141,17 +146,25 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
   `cargo near-flow profile [--check] [--margin <percent>] [--margin-floor <Tgas>] [-- <cargo test
   arguments>]`. It runs `cargo test` with profiling on and records, per receipt and call, the
-  worst gas observed plus a margin: 20% by default, but at least 1 Tgas. Each step's bounds
+  worst gas observed plus a margin: 20% by default, but at least 0.25 Tgas. Each receipt is
+  measured from the node's gas profile as its own code; creating the receipts it creates is
+  charged at the protocol's exact fees, which the profiler checks the sandbox charges. A call's
+  bound is what its static gas pays for: its receipt and every receipt it causes, but its own
+  execution fee. The contract-wide `__flow_note`, `__flow_reject` and `__flow_wrap` are
+  profiled from any test that creates them, and the lines they log (at most 512 bytes) are
+  charged by size; their code is near-flow's, so without a measurement they get a default
+  rather than a gap. Each step's bounds
   carry a hash of its code. A wasm build fails if the lockfile has no bound for a receipt,
   finalizer or call the flow creates, or if a step changed since it was profiled: defaults
   would only be guesses. Moving a flow
   within its file doesn't count as a change. Native builds (unit tests) get a warning instead
-  and use the defaults in `near_flow::config`. `--check` writes nothing and fails if a
+  and use near-flow's defaults. `--check` writes nothing and fails if a
   measurement exceeds its bound or a gas hint, for CI. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
   `near_flow_profile::profiling()` is true, and pass every transaction result to
-  `near_flow_profile::record` (see `examples/sandbox-tests`). The `profile` feature implies
+  `near_flow_profile::record(&worker, &result).await`, which reads the receipts' gas profiles
+  from the sandbox's RPC (see `examples/sandbox-tests`). The `profile` feature implies
   `trace`, so the bounds hold for traced deployments. A wasm build of a contract with no
   lockfile fails until it is profiled or opts out (below).
 
@@ -179,6 +192,27 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   scheduled, reverting the step, rather than taking gas the rest of the flow needs. An
   override below the gas used gives a profiling warning. A setting doesn't stand in for a
   measurement: a call or step no test reaches is still a gap.
+
+  Costs that grow with a size are charged at the size's bound, so no input the tests didn't
+  use can exceed the budget: a call's arguments and result at their types' bounds
+  (`MaxJsonLen`, `MaxBorshSize`, from the interface method's signature), the flow's
+  parameters and outcome at theirs, the continuation at what it carries' bound. A type
+  without a bound is charged at its cap: `#[flows(max_args_len = ..)]` (64 KiB by default) for
+  arguments and parameters, the result cap for results and the outcome,
+  `#[flows(max_continuation_len = ..)]` (16 KiB) for `#[flow(unbounded)]` locals. Each byte is
+  priced at the costliest shape per byte near-flow's sandbox tests measure on its probe, plus
+  20% for other builds (`near_flow::config::prices`: 0.7 Tgas a KiB to decode JSON); the
+  sending receipt reserves encoding and sending, the resume decoding, and a call's static gas
+  the callee's fees for returning its result. Bounded argument and result types in your
+  interfaces keep budgets small. Every charge is a ceiling: a longer result is `TooLong`, and
+  longer arguments (awaited, detached or forwarded), continuation or outcome fail the flow
+  where they arise, reverting that step. Each receipt reads the length of the contract's
+  `STATE`, and one that runs code using `self` (the entry always does) reserves for reading,
+  decoding, encoding and writing it at that length plus `#[flows(state_headroom = ..)]` (25%
+  by default). The length is the stored state's when the receipt plans: growth after that,
+  the flow's own included, must fit the headroom. The entry's budget check fails outright, with
+  the state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the
+  release Wasm is larger than the profiled one, since contract loading is charged per byte.
 
   A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
   contract calling the flow needs room for its own receipts (`#[flows(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
@@ -267,15 +301,22 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   locals and literals, whose value is the same either side). `foo(a(), call.await)` is
   rejected. Postfix operations on the result and the `let ... else` / `match` around it
   run at the start of the next step.
-- `self` is reloaded from storage after every `.await`.
+- After an `.await`, `self` is read from storage again, by the steps that use it only.
 - Flows return JSON. The failure message for `Err(e)` uses `Display` if `E` implements it
   and `Debug` otherwise.
-- Gas profiling measures what the tests exercise, gas settings included; use gas hints
-  where tests can't see the worst case, and `#[flow(unprofiled)]` for flows they can't reach.
-  Not covered by the budget: decoding a result at its full length cap, a gas setting larger
-  than any profiled test made it (it reverts its step), an unprofiled flow beyond the
-  defaults or its declared `min_prepaid_gas`, and weights other than the default 1 on calls a receipt
-  makes beside one built with near-sdk's builder. Receipt fees assume arguments under about 50 KB. After
+- Gas profiling measures each receipt as a whole: ADR 0002's regions inside a receipt, and the
+  self-check comparing a composed bound with each observation, aren't implemented yet.
+- Gas profiling measures what the tests exercise, gas settings included; use gas hints where
+  tests can't see the worst case, and `#[flow(unprofiled)]` for flows they can't reach. Not
+  covered by the budget: a size costlier per byte than the shapes near-flow measures (a
+  hand-written `Serialize` or `BorshDeserialize`, a contract built with other settings than its
+  examples, `opt-level = "z"` with LTO), the contract's state growing by more than a quarter
+  while a flow is in flight, the arguments of calls built with near-sdk's builder, sizes
+  measured only at what the tests use (a flow's parameters, decoded by its entry; its result,
+  which the finalizers pass on; a forwarded call's result, which `__flow_wrap` passes on), a
+  gas setting larger than any profiled test made it (it reverts its step), an unprofiled flow
+  beyond the defaults or its declared `min_prepaid_gas`, and weights other than the default 1
+  on calls a receipt makes beside one built with near-sdk's builder. After
   `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
   that cargo rebuilds it whenever the lockfile changes.
 - These ADR items are not implemented yet: `#[flow(stored)]`, `flow::signal`, and NEP-297
