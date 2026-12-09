@@ -153,11 +153,11 @@ fn crate_path(attrs: &[Attribute]) -> syn::Result<TokenStream2> {
 
 /// Derives `MaxJsonLen` for types whose `Serialize` is serde's derive.
 ///
-/// It follows the `#[serde(..)]` attributes that change the encoding:
-/// `rename`, `rename_all`, `skip`/`skip_serializing`, `transparent`, `tag`,
-/// `content` and `untagged`. `skip_serializing_if` fields count as present.
-/// Others (`flatten`, `serialize_with`, `into`, ..) need the bound written
-/// out: `#[max_json_len(N)]` on the field or the type.
+/// It reads `#[serde(..)]` as serde's derive does (`rename`, `rename_all`,
+/// `skip`, `transparent`, `tag`, `content`, `untagged`, ..);
+/// `skip_serializing_if` fields count as present. Those it can't see through
+/// (`flatten`, `serialize_with`, `getter`, `into`, `remote`) need the bound
+/// written out: `#[max_json_len(N)]` on the field, variant or type.
 /// `#[max_json_len(crate = "path")]` names the crate when it is re-exported.
 #[proc_macro_derive(MaxJsonLen, attributes(max_json_len))]
 pub fn derive_json(input: TokenStream) -> TokenStream {

@@ -9,11 +9,13 @@ rust-version.workspace = true
 
 [features]
 # `record`, for sandbox tests built on near-workspaces.
-sandbox = ["dep:near-workspaces", "dep:reqwest"]
+sandbox = ["dep:near-workspaces", "dep:near-primitives", "dep:near-jsonrpc-primitives"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-near-workspaces = { version = "0.24", default-features = false, optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
+near-workspaces = { version = "0.24", default-features = false, features = ["experimental"], optional = true }
+# near-workspaces' RPC types.
+near-primitives = { version = "0.38", optional = true }
+near-jsonrpc-primitives = { version = "0.38", optional = true }

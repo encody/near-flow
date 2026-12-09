@@ -54,10 +54,6 @@ struct Args {
     /// Percentage added to the worst observation.
     #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_MARGIN_PERCENT)]
     margin: u64,
-    /// With `--check`: release Wasm files to compare with the profiled ones'
-    /// sizes, each named after its crate (`my_contract.wasm`).
-    #[arg(long = "wasm", value_name = "PATH")]
-    wasm: Vec<PathBuf>,
     /// The least margin added to any bound, in Tgas.
     #[arg(long, value_name = "TGAS", default_value_t = DEFAULT_MARGIN_FLOOR as f64 / TGAS)]
     margin_floor: f64,
@@ -185,7 +181,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         by_package.entry(&o.package).or_default().push(o.clone());
     }
 
-    let mut violations = wasm_violations(meta, &args.wasm)?;
+    let mut violations = Vec::new();
     let mut changed = false;
     let mut created_any = Vec::new();
     for (package, observations) in by_package {

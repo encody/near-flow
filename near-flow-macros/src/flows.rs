@@ -286,7 +286,22 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     }
 
     let self_ty = &*item.self_ty;
-    let mut helpers = TokenStream::new();
+    // Without a lockfile, the contract-wide receipts get the defaults.
+    let empty = near_flow_profile::Lockfile::new();
+    let shared = crate::gas::Shared::from_lock(lockfile.as_ref().map_or(&empty, |l| &l.0));
+    // Named for the block's first flow, so blocks of one contract don't clash.
+    let first = item.items.iter().find_map(|it| match it {
+        ImplItem::Fn(f) if f.sig.asyncness.is_some() => Some(f.sig.ident.to_string().to_uppercase()),
+        _ => None,
+    });
+    let contract = Contract {
+        lockfile: lockfile.as_ref().map(|l| &l.0),
+        shared,
+        schema_base,
+        meta: format_ident!("__FLOW_{}_CONTRACT", first.unwrap_or_default()),
+        args,
+    };
+    let mut helpers = contract_meta(&contract);
     let mut new_items = Vec::new();
     let mut errors = Vec::new();
     // Whether any flow here needs `flow-gas.lock`.
@@ -301,9 +316,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                         continue;
                     }
                 };
-                let opts = FlowOpts { unprofiled: opts.unprofiled || args.unprofiled, ..opts };
+                let opts = FlowOpts { unprofiled: opts.unprofiled || contract.args.unprofiled, ..opts };
                 profiled |= !opts.unprofiled;
-                match expand_flow(f, &args, &opts, lockfile.as_ref().map(|l| &l.0), &schema_base, self_ty) {
+                match expand_flow(f, &contract, &opts, self_ty) {
                     Ok((public, helper)) => {
                         new_items.extend(public);
                         helpers.extend(helper);
@@ -344,6 +359,29 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #helpers
         }
     })
+}
+
+/// The block's `ContractMeta`.
+fn contract_meta(contract: &Contract) -> TokenStream {
+    let Contract { args, shared, meta, .. } = contract;
+    let (report_gas_above_percent, trace_labels, trace_notes, max_args_len) =
+        (args.report_gas_above_percent, args.trace_labels, args.trace_notes, args.caps.args);
+    let (note_gas, reject_gas, reject_reserve, wrap_gas) =
+        (shared.note, shared.reject, shared.reject_cost(), shared.wrap);
+    quote! {
+        #[allow(dead_code)]
+        const #meta: ::near_flow::__private::ContractMeta = ::near_flow::__private::ContractMeta {
+            package: if ::near_flow::__private::PROFILE { ::core::env!("CARGO_PKG_NAME") } else { "" },
+            report_gas_above_percent: #report_gas_above_percent,
+            trace_labels: #trace_labels,
+            trace_notes: #trace_notes,
+            max_args_len: #max_args_len,
+            note_gas: #note_gas,
+            reject_gas: #reject_gas,
+            reject_reserve: #reject_reserve,
+            wrap_gas: #wrap_gas,
+        };
+    }
 }
 
 struct FlowSig {
@@ -638,14 +676,24 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     h.to_le_bytes()
 }
 
+/// What the flows of one `#[flows]` block share.
+struct Contract<'a> {
+    args: Args,
+    lockfile: Option<&'a near_flow_profile::Lockfile>,
+    shared: crate::gas::Shared,
+    schema_base: String,
+    /// The `ContractMeta` const.
+    meta: Ident,
+}
+
 fn expand_flow(
     mut f: ImplItemFn,
-    args: &Args,
+    contract: &Contract,
     flow_opts: &FlowOpts,
-    lockfile: Option<&near_flow_profile::Lockfile>,
-    schema_base: &str,
     self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
+    let Contract { args, lockfile, shared, schema_base, meta: contract } = contract;
+    let (lockfile, shared) = (*lockfile, *shared);
     let unprofiled = flow_opts.unprofiled;
     let (max_args_len, result_cap) = (args.caps.args, args.caps.result);
     let FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
@@ -692,10 +740,7 @@ fn expand_flow(
     let lowered = lower(&params, &block, &rw, &opts)?;
     let name_str = name.to_string();
     // Without a lockfile, every site is a gap, as with an empty one. An
-    // unprofiled flow has no gaps: it is planned from the defaults, and from
-    // the contract-wide receipts' bounds when the lockfile has them.
-    let empty = near_flow_profile::Lockfile::new();
-    let shared = crate::gas::Shared::from_lock(lockfile.unwrap_or(&empty));
+    // unprofiled flow has no gaps: it is planned from the defaults.
     let lock = (!unprofiled).then(|| lockfile.and_then(|l| l.flows.get(&name_str)));
     let probes = crate::ext::probes();
     let state_headroom = args.state_headroom;
@@ -755,8 +800,6 @@ fn expand_flow(
         let steps: Vec<String> = gas.stale.iter().map(u16::to_string).collect();
         gaps.push(format!("changed since it was profiled at step(s) {}", steps.join(", ")));
     }
-    let shared_gas = (shared.note, shared.reject, shared.reject_cost(), shared.wrap);
-    let (note_gas, reject_gas, reject_reserve, wrap_gas) = shared_gas;
     // Defaults would be guesses: a wasm build fails unless it is the profiling
     // build. The entry method evaluates the constant.
     let gaps_const = format_ident!("__FLOW_{}_GAPS", upper);
@@ -821,8 +864,6 @@ fn expand_flow(
         )
     };
 
-    let (report_gas_above_percent, trace_labels, trace_notes) =
-        (args.report_gas_above_percent, args.trace_labels, args.trace_notes);
     let entry_location = crate::analysis::location(f.sig.ident.span());
     let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
     let exits = rw.exits.borrow().clone();
@@ -886,7 +927,7 @@ fn expand_flow(
         #cfgs
         const #meta_const: ::near_flow::__private::FlowMeta = ::near_flow::__private::FlowMeta {
             name: #name_str,
-            package: if ::near_flow::__private::PROFILE { ::core::env!("CARGO_PKG_NAME") } else { "" },
+            contract: &Self::#contract,
             gas: &[#(#step_gas),*],
             resume_method: #resume_str,
             finalize_method: #finalize_str,
@@ -895,17 +936,9 @@ fn expand_flow(
             steps: &[#(#step_locations),*],
             exits: &[#((#exit_kinds, #exit_locations)),*],
             bounds: &[#(#bound_labels),*],
-            report_gas_above_percent: #report_gas_above_percent,
             unprofiled: #unprofiled,
             min_prepaid_gas: #min_prepaid_gas,
-            trace_labels: #trace_labels,
-            trace_notes: #trace_notes,
-            max_args_len: #max_args_len,
             outcome: Self::#outcome_fn,
-            note_gas: #note_gas,
-            reject_gas: #reject_gas,
-            reject_reserve: #reject_reserve,
-            wrap_gas: #wrap_gas,
         };
 
         #return_check

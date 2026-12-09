@@ -270,6 +270,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
+ "serde_derive_internals",
  "syn 2.0.119",
 ]
 
@@ -2005,8 +2006,9 @@ dependencies = [
 name = "near-flow-profile"
 version = "0.1.0"
 dependencies = [
+ "near-jsonrpc-primitives",
+ "near-primitives",
  "near-workspaces",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "toml",
@@ -2410,6 +2412,7 @@ dependencies = [
  "libc",
  "near-abi-client",
  "near-account-id",
+ "near-chain-configs",
  "near-crypto",
  "near-gas",
  "near-jsonrpc-client",

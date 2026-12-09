@@ -659,7 +659,7 @@ impl<R> ProbeInfallible for ReturnProbe<R> {}
 
 /// Gas for the receipts of one step, in gas units. Step 0 is the entry.
 pub struct StepGas {
-    /// Static gas of the finalizer after it (plus `FlowMeta::reject_reserve`
+    /// Static gas of the finalizer after it (plus `ContractMeta::reject_reserve`
     /// when outermost).
     pub finalize: u64,
     /// Minimum static gas of each awaited call the step resumes from.
@@ -672,12 +672,33 @@ pub struct StepGas {
     pub layout: u64,
 }
 
-/// Static description of one flow.
-pub struct FlowMeta {
-    pub name: &'static str,
+/// What every flow of one `#[flows]` block shares.
+pub struct ContractMeta {
     /// The contract crate's package name (`profile` feature only; empty
     /// otherwise).
     pub package: &'static str,
+    /// A receipt using more than this percentage of its reservation is
+    /// reported (`#[flows(report_gas_above_percent = ..)]`).
+    pub report_gas_above_percent: u8,
+    /// The most calls an `.await` labels, and notes a continuation carries
+    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
+    pub trace_labels: u8,
+    pub trace_notes: u8,
+    /// `#[flows(max_args_len = ..)]`.
+    pub max_args_len: usize,
+    /// Static gas of the contract-wide receipts; and what the outermost
+    /// finalizer adds for `__flow_reject`: its static gas and the fees to
+    /// create it.
+    pub note_gas: u64,
+    pub reject_gas: u64,
+    pub reject_reserve: u64,
+    pub wrap_gas: u64,
+}
+
+/// Static description of one flow.
+pub struct FlowMeta {
+    pub name: &'static str,
+    pub contract: &'static ContractMeta,
     /// Per step (index 0, the entry, is unused).
     pub gas: &'static [StepGas],
     pub resume_method: &'static str,
@@ -693,9 +714,6 @@ pub struct FlowMeta {
     /// Bounded loops and `join_at_most`s: what each is, and where, indexed as
     /// the step code passes them to [`trace_bound`].
     pub bounds: &'static [&'static str],
-    /// A receipt using more than this percentage of its reservation is
-    /// reported (`#[flows(report_gas_above_percent = ..)]`).
-    pub report_gas_above_percent: u8,
     /// `#[flow(unprofiled)]` (ADR 0007): planned from the defaults, calls
     /// are built with their own settings, unchecked, resume receipts share
     /// unused gas with them, and nothing is logged for profiling.
@@ -703,21 +721,8 @@ pub struct FlowMeta {
     /// `#[flow(unprofiled, min_prepaid_gas = ..)]`: the least prepaid gas
     /// the entry accepts, whatever the plan needs (0 when not declared).
     pub min_prepaid_gas: u64,
-    /// The most calls an `.await` labels, and notes a continuation carries
-    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
-    pub trace_labels: u8,
-    pub trace_notes: u8,
-    /// `#[flows(max_args_len = ..)]`.
-    pub max_args_len: usize,
     /// The flow's outcome, as [`bound::outcome`] charges it.
     pub outcome: fn() -> bound::Size,
-    /// Static gas of the contract-wide receipts, as `flow-gas.lock` bounds
-    /// them; and what the outermost finalizer adds for `__flow_reject`:
-    /// its static gas and the fees to create it.
-    pub note_gas: u64,
-    pub reject_gas: u64,
-    pub reject_reserve: u64,
-    pub wrap_gas: u64,
 }
 
 impl FlowMeta {
@@ -774,7 +779,7 @@ impl FlowMeta {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
         let mut labels = calls.labels;
-        cap_strings(&mut labels, self.trace_labels, bound::LABEL_LEN);
+        cap_strings(&mut labels, self.contract.trace_labels, bound::LABEL_LEN);
         let (notes, dropped_notes) = self.cap_notes(take_notes());
         Continuation {
             flow,
@@ -793,7 +798,7 @@ impl FlowMeta {
     /// At most `trace_notes` notes, each at most a trace line; how many were
     /// dropped.
     fn cap_notes(&self, mut notes: Vec<String>) -> (Vec<String>, u16) {
-        let dropped = cap_strings(&mut notes, self.trace_notes, bound::NOTE_LEN);
+        let dropped = cap_strings(&mut notes, self.contract.trace_notes, bound::NOTE_LEN);
         (notes, dropped.min(u16::MAX as usize) as u16)
     }
 
@@ -812,8 +817,11 @@ impl FlowMeta {
         let vars_len = vars.iter().fold(4u64, |n, v| n.saturating_add(4 + v.len() as u64));
         let mut next = self.continuation(step, vars, calls_meta, reserve);
         // A report of this receipt's gas may still join the notes.
-        let room =
-            if next.notes.len() < self.trace_notes as usize { 4 + MAX_REPORT_NOTE as usize } else { 0 };
+        let room = if next.notes.len() < self.contract.trace_notes as usize {
+            4 + MAX_REPORT_NOTE as usize
+        } else {
+            0
+        };
         let len = (borsh::object_length(&next).unwrap_or(usize::MAX).saturating_add(room)) as u64;
         if len > planned.len {
             env::panic_str(&format!(
@@ -1179,7 +1187,10 @@ fn log_tag(meta: &FlowMeta, kind: &str, step: u16, fields: &str) {
     if !meta.profiles() {
         return;
     }
-    env::log_str(&format!("near-flow-profile: {} {} {kind} {step}{fields}", meta.package, meta.name));
+    env::log_str(&format!(
+        "near-flow-profile: {} {} {kind} {step}{fields}",
+        meta.contract.package, meta.name
+    ));
 }
 
 fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
@@ -1489,7 +1500,8 @@ fn send_notes(meta: &FlowMeta, flow: u64) {
         let text = notes.join("; ");
         let trace = with_ended_step(|s| s.trace.clone()).unwrap_or_default();
         let line = format!("{}{text}", flow_prefix(meta, &trace, flow));
-        own_call("__flow_note", line_bytes(&line), near_sdk::Gas::from_gas(meta.note_gas), 0).detach();
+        own_call("__flow_note", line_bytes(&line), near_sdk::Gas::from_gas(meta.contract.note_gas), 0)
+            .detach();
     }
 }
 
@@ -1506,7 +1518,7 @@ pub(crate) fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u
 /// The report line for a receipt (`what`) whose own code used more than
 /// `report_gas_above_percent` percent of `room`, the gas its reservation left it.
 fn usage_report(meta: &FlowMeta, what: impl FnOnce() -> String, used: u64, room: u64) -> Option<String> {
-    let percent = over_threshold(used, room, meta.report_gas_above_percent)?;
+    let percent = over_threshold(used, room, meta.contract.report_gas_above_percent)?;
     Some(format!(
         "{} used {percent}% of the {} reserved for its own code",
         what(),
@@ -1646,7 +1658,8 @@ fn schedule_step(
     let finalize_args = borsh::to_vec(&finalize_args).unwrap();
     // Each finalizer passes the flow's outcome on; the outermost may create
     // `__flow_reject`.
-    let finalize_gas = gas.finalize + (meta.outcome)().recv + if outermost { meta.reject_reserve } else { 0 };
+    let finalize_gas =
+        gas.finalize + (meta.outcome)().recv + if outermost { meta.contract.reject_reserve } else { 0 };
     let encode = |next: &Continuation| {
         borsh::to_vec(next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"))
     };
@@ -1697,7 +1710,7 @@ fn schedule_step(
 /// Fails the flow when `p`'s arguments are over what its budget charged:
 /// `charged`, under the call's own limit.
 fn check_args(p: &Pending, meta: &FlowMeta, charged: usize) {
-    let limit = p.args_limit(meta.max_args_len).min(charged);
+    let limit = p.args_limit(meta.contract.max_args_len).min(charged);
     if let Some(len) = p.args_len.filter(|&len| len > limit) {
         env::panic_str(&format!(
             "near-flow: flow `{}`: the call to {} has {len} bytes of arguments, over the {limit} its budget charged",
@@ -1711,7 +1724,7 @@ fn check_args(p: &Pending, meta: &FlowMeta, charged: usize) {
 /// after the flow's own state has committed.
 fn reject(meta: &FlowMeta, message: &[u8]) -> Promise {
     let message = line_bytes(&String::from_utf8_lossy(message));
-    own_call("__flow_reject", message, near_sdk::Gas::from_gas(meta.reject_gas), 0)
+    own_call("__flow_reject", message, near_sdk::Gas::from_gas(meta.contract.reject_gas), 0)
 }
 
 /// Called by the public entry method after step 0.
@@ -1812,7 +1825,7 @@ impl Reporting {
 /// The `__flow_note` receipt a flow ending here may still create, with its
 /// static gas.
 fn note_fees(meta: &FlowMeta) -> u64 {
-    receipt_fees(MAX_TRACE_LINE as u64, 0) + meta.note_gas
+    receipt_fees(MAX_TRACE_LINE as u64, 0) + meta.contract.note_gas
 }
 
 /// The end of a resume receipt: schedule the next call (returning its
@@ -1836,7 +1849,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             let outcome = (meta.outcome)();
             let max_len = u32::try_from(outcome.len).unwrap_or(u32::MAX);
             let args = borsh::to_vec(&WrapArgs { exit, max_len, trace_prefix }).unwrap();
-            let wrap_gas = meta.wrap_gas + outcome.recv;
+            let wrap_gas = meta.contract.wrap_gas + outcome.recv;
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());
             let forward = build_forward(p);
@@ -1928,8 +1941,11 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
 fn report_finalizer(meta: &FlowMeta, args: &FinalizeArgs, len: usize) {
     let used = env::used_gas().as_gas() + return_cost(len);
     // The outermost finalizer's reservation also holds `__flow_reject`'s.
-    let room =
-        env::prepaid_gas().as_gas().saturating_sub(if args.outermost { meta.reject_reserve } else { 0 });
+    let room = env::prepaid_gas().as_gas().saturating_sub(if args.outermost {
+        meta.contract.reject_reserve
+    } else {
+        0
+    });
     if let Some(line) = usage_report(meta, || format!("finalizer of step {}", args.step), used, room) {
         log_trace(format!("{}{line}", flow_prefix(meta, &args.trace, args.flow)));
     }

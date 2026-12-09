@@ -682,206 +682,98 @@ pub use costs::messages::MAX_LINE;
 
 #[cfg(feature = "sandbox")]
 mod rpc {
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Serialize)]
-    struct Request<'a, P> {
-        jsonrpc: &'a str,
-        id: &'a str,
-        method: &'a str,
-        params: P,
-    }
-
-    #[derive(Serialize)]
-    struct TxStatus<'a> {
-        tx_hash: String,
-        sender_account_id: &'a str,
-        wait_until: &'a str,
-    }
-
-    #[derive(Serialize)]
-    struct Finality<'a> {
-        finality: &'a str,
-    }
-
-    #[derive(Deserialize)]
-    struct Response<T> {
-        result: Option<T>,
-        error: Option<serde_json::Value>,
-    }
-
-    #[derive(Deserialize)]
-    struct TxResult {
-        receipts_outcome: Vec<OutcomeWithId>,
-        receipts: Vec<ReceiptView>,
-    }
-
-    #[derive(Deserialize)]
-    struct OutcomeWithId {
-        id: String,
-        outcome: Outcome,
-    }
-
-    #[derive(Deserialize)]
-    struct Outcome {
-        logs: Vec<String>,
-        receipt_ids: Vec<String>,
-        gas_burnt: u64,
-        metadata: Metadata,
-    }
-
-    #[derive(Deserialize)]
-    struct Metadata {
-        #[serde(default)]
-        gas_profile: Option<Vec<Cost>>,
-    }
-
-    #[derive(Deserialize)]
-    struct Cost {
-        cost_category: String,
-        cost: String,
-        gas_used: String,
-    }
-
-    #[derive(Deserialize)]
-    struct ReceiptView {
-        receipt_id: String,
-        predecessor_id: String,
-    }
-
-    #[derive(Deserialize)]
-    struct ProtocolConfig {
-        protocol_version: u32,
-        runtime_config: RuntimeConfig,
-    }
-
-    #[derive(Deserialize)]
-    struct RuntimeConfig {
-        transaction_costs: TransactionCosts,
-        wasm_config: WasmConfig,
-    }
-
-    #[derive(Deserialize)]
-    struct WasmConfig {
-        ext_costs: std::collections::HashMap<String, u64>,
-    }
-
-    #[derive(Deserialize)]
-    struct TransactionCosts {
-        action_receipt_creation_config: Fee,
-        data_receipt_creation_config: DataFees,
-        action_creation_config: ActionFees,
-    }
-
-    #[derive(Deserialize)]
-    struct DataFees {
-        base_cost: Fee,
-        cost_per_byte: Fee,
-    }
-
-    #[derive(Deserialize)]
-    struct ActionFees {
-        function_call_cost: Fee,
-        function_call_cost_per_byte: Fee,
-    }
-
-    #[derive(Deserialize, Debug, PartialEq, Eq)]
-    struct Fee {
-        send_sir: u64,
-        send_not_sir: u64,
-        execution: u64,
-    }
-
-    async fn call<P: Serialize, T: serde::de::DeserializeOwned>(addr: &str, method: &str, params: P) -> T {
-        let request = Request { jsonrpc: "2.0", id: "near-flow-profile", method, params };
-        let response: Response<T> = reqwest::Client::new()
-            .post(addr)
-            .json(&request)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .unwrap_or_else(|e| panic!("near-flow-profile: {method}: {e}"))
-            .json()
-            .await
-            .unwrap_or_else(|e| panic!("near-flow-profile: {method}: {e}"));
-        match response {
-            Response { result: Some(r), .. } => r,
-            Response { error, .. } => panic!("near-flow-profile: {method}: {error:?}"),
-        }
-    }
+    use near_jsonrpc_primitives::types::transactions::TransactionInfo;
+    use near_primitives::types::{BlockReference, Finality};
+    use near_primitives::views::{FinalExecutionOutcomeViewEnum, TxExecutionStatus};
+    use near_workspaces::network::Sandbox;
+    use near_workspaces::Worker;
 
     /// Fails unless the node charges [`super::fees`] for the receipts
-    /// near-flow creates.
-    pub async fn check_fees(addr: &str) {
+    /// near-flow creates and the host functions it prices.
+    pub async fn check_fees(worker: &Worker<Sandbox>) {
         use super::fees::*;
-        let config: ProtocolConfig =
-            call(addr, "EXPERIMENTAL_protocol_config", Finality { finality: "final" }).await;
-        let costs = config.runtime_config.transaction_costs;
-        let fee = |send: u64, execution: u64| Fee { send_sir: send, send_not_sir: send, execution };
-        let expected = [
-            (costs.action_receipt_creation_config, fee(ACTION_RECEIPT, ACTION_RECEIPT)),
-            (costs.data_receipt_creation_config.base_cost, fee(DATA_RECEIPT, DATA_RECEIPT)),
-            (
-                costs.data_receipt_creation_config.cost_per_byte,
-                Fee {
-                    send_sir: DATA_RECEIPT_BYTE_EXEC,
-                    send_not_sir: DATA_RECEIPT_BYTE_SEND,
-                    execution: DATA_RECEIPT_BYTE_EXEC,
-                },
-            ),
-            (costs.action_creation_config.function_call_cost, fee(FUNCTION_CALL_SEND, FUNCTION_CALL_EXEC)),
-            (
-                costs.action_creation_config.function_call_cost_per_byte,
-                Fee {
-                    send_sir: FUNCTION_CALL_BYTE_SEND_SIR,
-                    send_not_sir: FUNCTION_CALL_BYTE_SEND,
-                    execution: FUNCTION_CALL_BYTE_EXEC,
-                },
-            ),
-        ];
-        for (charged, known) in expected {
-            assert_eq!(
-                charged, known,
-                "near-flow-profile: the sandbox (protocol version {}) charges other receipt fees than near-flow \
-                 knows (protocol version 88): update `near_flow_profile::fees`",
+        let config = worker
+            .protocol_config(BlockReference::Finality(Finality::Final))
+            .await
+            .unwrap_or_else(|e| panic!("near-flow-profile: reading the protocol config: {e}"));
+        let mismatch = |what: &str| {
+            format!(
+                "near-flow-profile: the sandbox (protocol version {}) charges another {what} than near-flow knows \
+                 (protocol version 88): update `near_flow_profile::fees`",
                 config.protocol_version
-            );
+            )
+        };
+        let costs = &config.runtime_config.transaction_costs;
+        macro_rules! fee {
+            ($f:expr) => {
+                [$f.send_sir, $f.send_not_sir, $f.execution].map(|g| g.as_gas())
+            };
+        }
+        for (what, charged, known) in [
+            ("action receipt fee", fee!(costs.action_receipt_creation_config), [ACTION_RECEIPT; 3]),
+            ("data receipt fee", fee!(costs.data_receipt_creation_config.base_cost), [DATA_RECEIPT; 3]),
+            (
+                "data receipt byte fee",
+                fee!(costs.data_receipt_creation_config.cost_per_byte),
+                [DATA_RECEIPT_BYTE_EXEC, DATA_RECEIPT_BYTE_SEND, DATA_RECEIPT_BYTE_EXEC],
+            ),
+            (
+                "function call fee",
+                fee!(costs.action_creation_config.function_call_cost),
+                [FUNCTION_CALL_SEND, FUNCTION_CALL_SEND, FUNCTION_CALL_EXEC],
+            ),
+            (
+                "function call byte fee",
+                fee!(costs.action_creation_config.function_call_cost_per_byte),
+                [FUNCTION_CALL_BYTE_SEND_SIR, FUNCTION_CALL_BYTE_SEND, FUNCTION_CALL_BYTE_EXEC],
+            ),
+        ] {
+            assert_eq!(charged, known, "{}", mismatch(what));
         }
         let ext = &config.runtime_config.wasm_config.ext_costs;
-        for (name, known) in [
-            ("storage_read_base", STORAGE_READ_BASE),
-            ("storage_read_key_byte", STORAGE_READ_KEY_BYTE),
-            ("storage_read_value_byte", STORAGE_READ_VALUE_BYTE),
-            ("storage_write_value_byte", STORAGE_WRITE_VALUE_BYTE),
-            ("storage_write_evicted_byte", STORAGE_WRITE_EVICTED_BYTE),
-            ("read_register_byte", READ_REGISTER_BYTE),
-            ("write_register_byte", WRITE_REGISTER_BYTE),
-            ("read_memory_byte", READ_MEMORY_BYTE),
-            ("write_memory_byte", WRITE_MEMORY_BYTE),
-            ("log_byte", LOG_BYTE),
-            ("utf8_decoding_byte", UTF8_DECODING_BYTE),
+        for (what, charged, known) in [
+            ("`storage_read_base`", ext.storage_read_base, STORAGE_READ_BASE),
+            ("`storage_read_key_byte`", ext.storage_read_key_byte, STORAGE_READ_KEY_BYTE),
+            ("`storage_read_value_byte`", ext.storage_read_value_byte, STORAGE_READ_VALUE_BYTE),
+            ("`storage_write_value_byte`", ext.storage_write_value_byte, STORAGE_WRITE_VALUE_BYTE),
+            ("`storage_write_evicted_byte`", ext.storage_write_evicted_byte, STORAGE_WRITE_EVICTED_BYTE),
+            ("`read_register_byte`", ext.read_register_byte, READ_REGISTER_BYTE),
+            ("`write_register_byte`", ext.write_register_byte, WRITE_REGISTER_BYTE),
+            ("`read_memory_byte`", ext.read_memory_byte, READ_MEMORY_BYTE),
+            ("`write_memory_byte`", ext.write_memory_byte, WRITE_MEMORY_BYTE),
+            ("`log_byte`", ext.log_byte, LOG_BYTE),
+            ("`utf8_decoding_byte`", ext.utf8_decoding_byte, UTF8_DECODING_BYTE),
         ] {
-            assert_eq!(
-                ext.get(name).copied(),
-                Some(known),
-                "near-flow-profile: the sandbox (protocol version {}) charges another `{name}` than near-flow \
-                 knows (protocol version 88): update `near_flow_profile::fees`",
-                config.protocol_version
-            );
+            assert_eq!(charged.as_gas(), known, "{}", mismatch(what));
         }
     }
 
     /// One transaction's receipts, with their gas profiles.
-    pub async fn receipts(addr: &str, tx_hash: String, signer: &str) -> Vec<super::Receipt> {
-        let params = TxStatus { tx_hash, sender_account_id: signer, wait_until: "FINAL" };
-        let tx: TxResult = call(addr, "EXPERIMENTAL_tx_status", params).await;
-        let refunds: std::collections::HashSet<String> =
-            tx.receipts.into_iter().filter(|r| r.predecessor_id == "system").map(|r| r.receipt_id).collect();
-        tx.receipts_outcome
+    pub async fn receipts(
+        worker: &Worker<Sandbox>,
+        outcome: &near_workspaces::result::ExecutionOutcome,
+    ) -> Vec<super::Receipt> {
+        let tx = TransactionInfo::TransactionId {
+            tx_hash: near_primitives::hash::CryptoHash(outcome.transaction_hash.0),
+            sender_account_id: outcome.executor_id.clone(),
+        };
+        let response = worker
+            .tx_status(tx, TxExecutionStatus::Final)
+            .await
+            .unwrap_or_else(|e| panic!("near-flow-profile: reading the transaction's receipts: {e}"));
+        let Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(tx)) =
+            response.final_execution_outcome
+        else {
+            panic!("near-flow-profile: the node returned no receipts for the transaction");
+        };
+        let refunds: std::collections::HashSet<_> =
+            tx.receipts.iter().filter(|r| r.predecessor_id == "system").map(|r| r.receipt_id).collect();
+        tx.final_outcome
+            .receipts_outcome
             .into_iter()
             .map(|o| {
                 let costs = o.outcome.metadata.gas_profile.unwrap_or_default();
-                let gas = |c: &Cost| c.gas_used.parse::<u64>().unwrap_or(0);
+                let gas = |c: &near_primitives::views::CostGasUsed| c.gas_used.as_gas();
                 // Every action cost a receipt pays is for receipts it creates,
                 // but the data it returns to the receipts waiting for it.
                 let creating = costs
@@ -891,10 +783,10 @@ mod rpc {
                     .sum();
                 super::Receipt {
                     refund: refunds.contains(&o.id),
-                    id: o.id,
+                    id: o.id.to_string(),
                     logs: o.outcome.logs,
-                    children: o.outcome.receipt_ids,
-                    gas_burnt: o.outcome.gas_burnt,
+                    children: o.outcome.receipt_ids.iter().map(ToString::to_string).collect(),
+                    gas_burnt: o.outcome.gas_burnt.as_gas(),
                     spent: costs.iter().map(gas).sum(),
                     creating,
                 }
@@ -915,11 +807,10 @@ pub async fn record(
     let Some(path) = std::env::var_os(OUT_ENV) else { return };
     let addr = worker.rpc_addr();
     if !CHECKED.lock().unwrap().contains(&addr) {
-        rpc::check_fees(&addr).await;
-        CHECKED.lock().unwrap().push(addr.clone());
+        rpc::check_fees(worker).await;
+        CHECKED.lock().unwrap().push(addr);
     }
-    let tx = result.outcome();
-    let receipts = rpc::receipts(&addr, tx.transaction_hash.to_string(), tx.executor_id.as_str()).await;
+    let receipts = rpc::receipts(worker, result.outcome()).await;
     append(std::path::Path::new(&path), &observe(&receipts))
         .expect("near-flow-profile: writing observations");
 }
