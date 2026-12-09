@@ -91,7 +91,8 @@ fn describe_results(results: &[RawResult]) -> String {
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static RECORDING: RefCell<Vec<Started>> = const { RefCell::new(Vec::new()) };
+    // The flow the simulated receipt started: a receipt runs at most one.
+    static RECORDING: RefCell<Option<Started>> = const { RefCell::new(None) };
     static DETACHED: RefCell<Vec<CallInfo>> = const { RefCell::new(Vec::new()) };
     static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -113,7 +114,9 @@ pub(crate) fn active() -> bool {
 
 struct Activate(bool);
 impl Activate {
+    /// Starts a simulated receipt.
     fn new() -> Self {
+        crate::__private::new_receipt();
         Activate(ACTIVE.with(|a| a.replace(true)))
     }
 }
@@ -195,7 +198,7 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
         _ => String::new(),
     };
     RECORDING.with(|r| {
-        r.borrow_mut().push(Started { handle: Box::new(handle), flow: handle.meta.name, state, line })
+        *r.borrow_mut() = Some(Started { handle: Box::new(handle), flow: handle.meta.name, state, line })
     });
     if failed {
         // `Err` in step 0 reverts the transaction.
@@ -297,9 +300,9 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
         }
     }
 
-    fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Vec<FlowRun<C>>) {
+    fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Option<FlowRun<C>>) {
         let _active = Activate::new();
-        let prev = RECORDING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        RECORDING.with(|r| r.borrow_mut().take());
         let out = {
             let mut inner = self.inner.borrow_mut();
             let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
@@ -311,11 +314,10 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                     // failed. Any other panic propagates.
                     let failed_start = RECORDING.with(|r| {
                         r.borrow()
-                            .last()
+                            .as_ref()
                             .is_some_and(|s| matches!(s.state, RunState::Finished(RunOutcome::Failed(_))))
                     });
                     if !failed_start {
-                        RECORDING.with(|r| *r.borrow_mut() = prev);
                         std::panic::resume_unwind(p);
                     }
                     inner.contract =
@@ -324,46 +326,32 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 }
             }
         };
-        let mut started = RECORDING.with(|r| std::mem::replace(&mut *r.borrow_mut(), prev));
-        if out.is_none() {
-            // The failing flow's start is the last; the others' receipts never existed.
-            let failed = started.pop();
-            for s in started.drain(..) {
-                if let RunState::Pending { next, .. } = s.state {
-                    crate::drain::end_flow(next.flow);
-                }
-            }
-            started.extend(failed);
-        }
-        let mut runs = Vec::new();
-        let mut inner = self.inner.borrow_mut();
-        for s in started {
+        let started = RECORDING.with(|r| r.borrow_mut().take());
+        let run = started.map(|s| {
             let handle = *s
                 .handle
                 .downcast::<FlowHandle<C>>()
                 .expect("near-flow: a flow of another contract type was started inside the tester");
+            let mut inner = self.inner.borrow_mut();
             inner.runs.push(Run { flow: s.flow, handle, state: s.state });
             let id = inner.runs.len() - 1;
             inner.trace.push(format!("{} #{id}: {}", s.flow, s.line));
-            runs.push(FlowRun { inner: Rc::clone(&self.inner), id: inner.runs.len() - 1 });
-        }
-        (out, runs)
+            FlowRun { inner: Rc::clone(&self.inner), id }
+        });
+        (out, run)
     }
 
-    /// Runs `f` (a transaction that starts exactly one flow, typically by
-    /// calling its entry method) and returns a handle to that flow.
+    /// Runs `f` (a transaction that starts a flow, typically by calling its
+    /// entry method) and returns a handle to that flow.
     pub fn start<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> FlowRun<C> {
-        let (_, mut runs) = self.record(f);
-        match runs.len() {
-            1 => runs.pop().unwrap(),
-            n => panic!("near-flow: `start` expected the closure to start one flow, it started {n}"),
-        }
+        self.record(f).1.expect("near-flow: `start` expected the closure to start a flow")
     }
 
-    /// Runs `f` as another transaction between steps. Flows it starts are
-    /// tracked and returned. The value is `None` if the transaction reverted
-    /// because a flow returned `Err` in step 0.
-    pub fn interleave<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Vec<FlowRun<C>>) {
+    /// Runs `f` as another transaction between steps. The flow it starts, if
+    /// any (a receipt runs at most one), is tracked and returned. The value is
+    /// `None` if the transaction reverted because the flow returned `Err` in
+    /// step 0.
+    pub fn interleave<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Option<FlowRun<C>>) {
         self.record(f)
     }
 
@@ -504,7 +492,6 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
     } else {
         let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
         let _active = Activate::new();
-        let outer = crate::__private::outer_flow();
         let res = catch_unwind(AssertUnwindSafe(|| {
             (handle.resume)(
                 &mut crate::__private::State::Borrowed(&mut inner.contract),
@@ -527,7 +514,6 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
                 if allocated != next.flow {
                     crate::drain::end_flow(allocated);
                 }
-                crate::__private::restore_flow(outer);
                 Some(panic_message(&*p))
             }
         }

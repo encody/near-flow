@@ -1076,6 +1076,8 @@ thread_local! {
     // The step that ended last: what its receipt schedules once the
     // generated method has its outcome.
     static ENDED_STEP: std::cell::RefCell<Option<StepState>> = const { std::cell::RefCell::new(None) };
+    // Whether a flow's step has run in this receipt: at most one may.
+    static FLOW_RAN: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone)]
@@ -1146,32 +1148,34 @@ pub(crate) fn current_flow_or_allocate() -> u64 {
     next
 }
 
-/// The flow state around a step: a flow's entry method may be called from
-/// another flow's step, whose state must survive it.
-pub struct OuterFlow {
-    flow: Option<u64>,
-    trace: String,
-    step: Option<StepState>,
+/// Forgets the flow state of the receipt before: the tester runs simulated
+/// receipts one after another on one thread.
+#[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+pub(crate) fn new_receipt() {
+    leave_flow();
+    FLOW_RAN.with(|r| r.set(false));
+    CURRENT_STEP.with(|s| *s.borrow_mut() = None);
+    ENDED_STEP.with(|s| *s.borrow_mut() = None);
 }
 
-pub fn outer_flow() -> OuterFlow {
-    OuterFlow {
-        flow: CURRENT_FLOW.with(Cell::get),
-        trace: current_trace(),
-        step: CURRENT_STEP.with(|s| s.borrow().clone()),
-    }
-}
-
-pub(crate) fn restore_flow(outer: OuterFlow) {
-    CURRENT_FLOW.with(|c| c.set(outer.flow));
-    CURRENT_STEP.with(|s| *s.borrow_mut() = outer.step);
+fn leave_flow() {
+    CURRENT_FLOW.with(|c| c.set(None));
     if TRACE {
-        CURRENT_TRACE.with(|t| *t.borrow_mut() = outer.trace);
+        CURRENT_TRACE.with(|t| t.borrow_mut().clear());
     }
 }
 
-/// Called at the start of every step with its continuation.
+/// Called at the start of every step with its continuation. A receipt runs
+/// at most one flow: each receipt then holds one flow's calls, and its own
+/// gas plan (ADR 0008).
 pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
+    if FLOW_RAN.with(|r| r.replace(true)) {
+        env::panic_str(&format!(
+            "near-flow: flow `{}` was started where another flow runs; a receipt runs one flow. Start it with \
+             an awaited call to this contract, or move what the flows share into a plain method",
+            meta.name
+        ));
+    }
     CURRENT_FLOW.with(|c| c.set(Some(cont.flow)));
     if TRACE {
         CURRENT_TRACE.with(|t| t.borrow_mut().clone_from(&cont.trace));
@@ -1192,13 +1196,13 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
 
 /// Called after every step: when the flow ends (`Ok`, `Err`, forward), its
 /// locks are released.
-pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
+pub fn end_step<T>(outcome: &Outcome<T>) {
     if outcome.ends_flow() {
         crate::drain::end_flow(current_flow());
     }
     let ended = CURRENT_STEP.with(|s| s.borrow_mut().take());
     ENDED_STEP.with(|s| *s.borrow_mut() = ended);
-    restore_flow(outer);
+    leave_flow();
 }
 
 // ---------------------------------------------------------------------------

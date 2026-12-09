@@ -127,8 +127,7 @@ fn concurrent_withdrawals_see_each_others_debits() {
     let first = t.start(|c| c.withdraw(token(), U128(60)));
     // A second transaction runs between the first flow's steps.
     let (_, second) = t.interleave(|c| c.withdraw(token(), U128(60)));
-    assert_eq!(second.len(), 1);
-    assert!(second[0].is_failed(), "the first withdrawal's debit is visible");
+    assert!(second.unwrap().is_failed(), "the first withdrawal's debit is visible");
 
     first.revert(0);
     t.settle();
@@ -199,7 +198,7 @@ fn audit_joins_two_calls_under_a_lock() {
 
     // The lock is held across the `.await`.
     let (_, busy) = t.interleave(|c| c.audit(token(), other_token()));
-    assert_eq!(busy[0].error().unwrap(), "Busy");
+    assert_eq!(busy.unwrap().error().unwrap(), "Busy");
 
     run.resolve(1, Ok(json!("7")));
     run.resolve(0, Ok(json!("5")));

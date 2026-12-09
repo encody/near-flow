@@ -231,7 +231,8 @@ impl Lab {
         1
     }
 
-    /// Calls another flow's entry method while holding a lock.
+    /// Calls another flow's entry method, which a receipt running a flow
+    /// refuses.
     pub async fn nested(&mut self, svc: AccountId) -> Result<(), String> {
         self.locks.acquire(&"n".to_string()).map_err(|e| e.to_string())?;
         let _ = self.no_await();
@@ -496,7 +497,7 @@ fn locks_are_released_on_every_exit() {
         let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), end));
         assert!(t.contract().is_locked("k".into()));
         let (_, busy) = t.interleave(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
-        assert_eq!(busy[0].error().unwrap(), "locked since 0");
+        assert_eq!(busy.unwrap().error().unwrap(), "locked since 0");
         run.succeed(0);
         t.settle();
         assert_eq!(run.is_done(), end == 0, "end {end}");
@@ -658,14 +659,9 @@ fn branch_that_returns_early_joins_with_one_that_awaits() {
 }
 
 #[test]
-fn nested_flow_entry_keeps_the_outer_flows_locks() {
-    let mut t = tester();
-    let (_, runs) = t.interleave(|c| c.nested(svc()));
-    let run = runs.into_iter().find(|r| r.is_pending()).unwrap();
-    run.succeed(0);
-    t.settle();
-    assert!(run.is_done());
-    assert!(!t.contract().is_locked("n".into()));
+#[should_panic(expected = "flow `no_await` was started where another flow runs; a receipt runs one flow")]
+fn a_receipt_runs_one_flow() {
+    tester().start(|c| c.nested(svc()));
 }
 
 #[test]
@@ -682,19 +678,6 @@ fn panicking_step_releases_locks_it_took() {
     t.settle();
     assert!(run.error().unwrap().contains("after acquiring"));
     assert!(!t.contract().is_locked("p".into()));
-}
-
-#[test]
-fn reverted_transaction_starts_no_flows() {
-    let mut t = tester();
-    let (out, runs) = t.interleave(|c| {
-        let _ = c.locked(svc(), "r".try_into().unwrap(), 0);
-        let _ = c.fail_early(1);
-    });
-    assert!(out.is_none());
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].error().unwrap(), "early");
-    assert!(!t.contract().is_locked("r".into()));
 }
 
 #[test]

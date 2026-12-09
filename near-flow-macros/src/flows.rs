@@ -1018,11 +1018,10 @@ fn expand_flow(
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Outcome<#ok_ty> {
-            let __flow_outer = ::near_flow::__private::outer_flow();
             let __flow_outcome =
                 Self::#step_fn(__flow_this, __flow_params, __flow_cont, __flow_results).into_outcome(#convert);
             // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
-            ::near_flow::__private::end_step(&__flow_outcome, __flow_outer);
+            ::near_flow::__private::end_step(&__flow_outcome);
             __flow_outcome
         }
 

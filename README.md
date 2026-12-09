@@ -306,6 +306,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `.await`.
 - Liveness is syntactic: a local is carried across an `.await` if its name is used
   afterwards.
+- A receipt runs at most one flow: a flow's entry method called from code that already runs a
+  flow (another flow's step, or a second call in one method) panics. To start a flow from a
+  flow, `.await` a call to the contract's own account through an `#[near_flow::ext]`
+  interface; put logic two flows share in a plain method, which costs no receipt (ADR 0008).
 - In a statement with an `.await`, only the call builder may be evaluated before it (plus
   locals and literals, whose value is the same either side). `foo(a(), call.await)` is
   rejected. Postfix operations on the result and the `let ... else` / `match` around it
