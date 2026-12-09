@@ -480,6 +480,11 @@ impl Pending {
 }
 
 /// Something a flow can `.await`: a [`Call`] or a [`Join`] of awaitables.
+#[diagnostic::on_unimplemented(
+    message = "a flow can only `.await` a `near_flow::Call` or a join of them, not `{Self}`",
+    note = "to start another flow, `.await` a call to this contract through an `#[near_flow::ext]` interface: a \
+            receipt runs one flow (ADR 0008)"
+)]
 pub trait Awaitable {
     /// What the flow resumes with.
     type Output;

@@ -1,6 +1,6 @@
 # ADR 0001: near-flow — async/await cross-contract calls for NEAR
 
-- **Status:** Proposed
+- **Status:** Proposed; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (a receipt runs one flow)
 - **Date:** 2026-11-17
 
 ## Status and context

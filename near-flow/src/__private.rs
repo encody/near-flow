@@ -1792,10 +1792,9 @@ pub fn check_alive(meta: &FlowMeta, cont: &Continuation) {
     }
 }
 
-/// Refuses to start a flow while the contract drains flows, unless called
-/// from a flow already in flight.
+/// Refuses to start a flow while the contract drains flows.
 pub fn check_drain(meta: &FlowMeta) {
-    if crate::drain::is_draining() && !in_flow() {
+    if crate::drain::is_draining() {
         env::panic_str(&format!(
             "near-flow: not starting flow `{}`: the contract is draining flows for an upgrade; retry shortly",
             meta.name
