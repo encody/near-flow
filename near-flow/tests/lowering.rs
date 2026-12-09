@@ -900,3 +900,13 @@ fn only_a_pending_run_can_continue_on_other_code() {
     t.settle();
     run.continue_on_other_code();
 }
+
+#[test]
+fn what_an_await_carries_sets_its_layout() {
+    use near_flow::__private::bound::CarriedTypes;
+    let a = <(u64, (u128, ())) as CarriedTypes>::LAYOUT;
+    let b = <(u128, (u64, ())) as CarriedTypes>::LAYOUT;
+    assert_ne!(a, b, "the order of carried locals counts");
+    assert_ne!(a, <(u64, ()) as CarriedTypes>::LAYOUT, "so does their number");
+    assert_ne!(a, 0, "0 means no layout (an unbounded local)");
+}

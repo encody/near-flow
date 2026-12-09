@@ -61,9 +61,10 @@ pub use near_flow_macros::{ext, flows};
 pub use borsh_bounded;
 /// Types with a maximum Borsh size, which locals carried across an `.await`
 /// need (ADR 0003), and a maximum JSON length, which keeps the budget for a
-/// call's arguments and result to their bound.
+/// call's arguments and result to their bound. [`layout`] builds a
+/// hand-written `MaxBorshSize` impl's `BORSH_LAYOUT` (ADR 0006).
 pub use borsh_bounded::{
-    BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong,
+    layout, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong,
 };
 
 /// The version of the encoding near-flow uses for continuations and its other

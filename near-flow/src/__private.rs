@@ -89,6 +89,7 @@ pub mod bound {
 
     impl<W: Awaitable> MaxBorshSize for Caps<W> {
         const MAX_BORSH_SIZE: usize = 4 + 4 * W::MAX_CALLS;
+        const BORSH_LAYOUT: u64 = borsh_bounded::layout("Caps", &[]);
     }
 
     impl<W> BorshSerialize for Caps<W> {
@@ -105,6 +106,7 @@ pub mod bound {
             let n = if W::MAX_CALLS < LABELS { W::MAX_CALLS } else { LABELS };
             4 + n * (4 + LABEL_LEN)
         };
+        const BORSH_LAYOUT: u64 = borsh_bounded::layout("Labels", &[]);
     }
 
     impl<W, const LABELS: usize> BorshSerialize for Labels<W, LABELS> {
@@ -127,14 +129,20 @@ pub mod bound {
     /// [`CarriedList::Owned`]: what a continuation carries, as types.
     pub trait CarriedTypes {
         const MAX: usize;
+        /// The carried types' layouts, in order: mixed into the
+        /// continuation's schema, so a resume whose carried types changed
+        /// refuses it before decoding them.
+        const LAYOUT: u64;
     }
 
     impl CarriedTypes for () {
         const MAX: usize = 0;
+        const LAYOUT: u64 = borsh_bounded::layout("carried", &[]);
     }
 
     impl<H: MaxBorshSize, T: CarriedTypes> CarriedTypes for (H, T) {
         const MAX: usize = 4usize.saturating_add(H::MAX_BORSH_SIZE).saturating_add(T::MAX);
+        const LAYOUT: u64 = borsh_bounded::layout("", &[H::BORSH_LAYOUT, T::LAYOUT]);
     }
 
     impl CarriedList for () {
@@ -156,6 +164,7 @@ pub mod bound {
 
     impl<L: CarriedList> MaxBorshSize for Carried<L> {
         const MAX_BORSH_SIZE: usize = Vars::<L::Owned>::MAX_BORSH_SIZE;
+        const BORSH_LAYOUT: u64 = <L::Owned as CarriedTypes>::LAYOUT;
     }
 
     impl<L: CarriedList> BorshSerialize for Carried<L> {
@@ -170,6 +179,7 @@ pub mod bound {
 
     impl<T: CarriedTypes> MaxBorshSize for Vars<T> {
         const MAX_BORSH_SIZE: usize = 4usize.saturating_add(T::MAX);
+        const BORSH_LAYOUT: u64 = T::LAYOUT;
     }
 
     /// Fails the build when the continuation an `.await` writes could be
@@ -198,6 +208,13 @@ pub mod bound {
         }
 
         pub fn bind<L: CarriedList<Owned = T>>(&self, _: &L) {}
+    }
+
+    impl<T: CarriedTypes> CarriedWitness<T> {
+        /// The layout of what this `.await` carries ([`CarriedTypes::LAYOUT`]).
+        pub fn layout(&self) -> u64 {
+            T::LAYOUT
+        }
     }
 
     /// One size the gas plan charges: at most `len` bytes, for `send` gas in
@@ -764,11 +781,24 @@ impl FlowMeta {
         }
     }
 
+    /// The schema a continuation into `step` carries: the step's code hash,
+    /// mixed with the layout of what it carries. `layout` is 0 when a local
+    /// is carried without a bound, and so without a layout.
+    pub fn schema(&self, step: u16, layout: u64) -> [u8; 8] {
+        let code =
+            *self.schemas.get(step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
+        if layout == 0 {
+            return code;
+        }
+        borsh_bounded::layout("schema", &[u64::from_le_bytes(code), layout]).to_le_bytes()
+    }
+
     /// The continuation for `step`, whose resume receipt gets `reserve` gas.
     /// The flow gets an id now if it has none, and is recorded as in flight.
     pub fn continuation(
         &'static self,
         step: u16,
+        layout: u64,
         vars: Vec<Vec<u8>>,
         calls: CallsMeta,
         reserve: u64,
@@ -782,7 +812,7 @@ impl FlowMeta {
             flow,
             step,
             reserve,
-            schema: self.schemas.get(step as usize).copied().unwrap_or_default(),
+            schema: self.schema(step, layout),
             vars,
             caps: calls.caps,
             trace: current_trace(),
@@ -802,16 +832,18 @@ impl FlowMeta {
     /// The `.await` into `step`: its continuation, which must fit the
     /// `planned` size its budget charged (a local carried without a bound
     /// can be over it, as can one whose `MaxBorshSize` under-counts).
+    #[allow(clippy::too_many_arguments)]
     pub fn await_exit<R>(
         &'static self,
         step: u16,
+        layout: u64,
         vars: Vec<Vec<u8>>,
         calls_meta: CallsMeta,
         reserve: u64,
         calls: Vec<Pending>,
         planned: bound::Size,
     ) -> Exit<R> {
-        let next = self.continuation(step, vars, calls_meta, reserve);
+        let next = self.continuation(step, layout, vars, calls_meta, reserve);
         // A report of this receipt's gas may still join the notes.
         let room = if next.notes.len() < self.contract.trace_notes as usize {
             4 + MAX_REPORT_NOTE as usize
@@ -1760,13 +1792,14 @@ pub fn read_results(caps: &[u32]) -> Vec<RawResult> {
         .collect()
 }
 
-/// Checks that a continuation was created by this code before resuming step
-/// `step`. A mismatch panics, so the finalizer sees a failed step.
-pub fn check_layout(meta: &FlowMeta, step: u16, schema: &[u8; 8]) {
-    if meta.schemas.get(step as usize) != Some(schema) {
+/// Checks that a continuation was created by this code, carrying values of
+/// the types this code expects (`layout`), before resuming step `step`. A
+/// mismatch panics, so the finalizer sees a failed step.
+pub fn check_layout(meta: &FlowMeta, step: u16, layout: u64, schema: &[u8; 8]) {
+    if meta.schema(step, layout) != *schema {
         env::panic_str(&format!(
-            "near-flow: flow `{}` cannot resume step {step}: it was started by other code (contract upgraded \
-             without draining?)",
+            "near-flow: flow `{}` cannot resume step {step}: it was started by other code, or carries values of \
+             other types (contract upgraded without draining?)",
             meta.name
         ));
     }

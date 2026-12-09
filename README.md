@@ -260,11 +260,18 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   A deploy that skips this has only the schema hash to protect flows in flight. It covers each
   flow's own code and step, the `#[flows(..)]` arguments and near-flow's encoding; a change to
   them makes the flow's continuations fail (locks released, the caller sees a failure) instead
-  of running different code. Changes outside the flow aren't detected. So a contract that
-  deploys without `assert_drained` must bump `#[near_flow::flows(schema_version = N)]` whenever
-  a change outside its flows (ADR 0005):
-  - changes the encoding of a type a flow carries across an `.await` (fields, variants, a
-    hand-written Borsh impl, a dependency's type);
+  of running different code. Each `.await` also mixes in the layout of what it carries
+  (`MaxBorshSize::BORSH_LAYOUT`: field and variant names and types, in order), so a carried
+  type whose derived encoding changed is refused too, before it is decoded (ADR 0006).
+  Anything else outside the flow isn't detected. So a contract that deploys without
+  `assert_drained` must bump `#[near_flow::flows(schema_version = N)]` whenever a change outside its
+  flows (ADR 0005):
+  - changes the encoding of a carried type that the layout doesn't see: a hand-written Borsh
+    or `MaxBorshSize` impl, a dependency's type whose impl borsh-bounded writes (near-sdk's
+    `AccountId`, `PublicKey` and the like, after a near-sdk upgrade), or a field's
+    `serialize_with`;
+  - changes any local carried across an `.await` that also carries a `#[flow(unbounded)]`
+    local: such an `.await` checks none of what it carries;
   - changes what a carried value means without changing its type;
   - changes code that a flow runs before an `.await` and relies on after it.
 
@@ -291,7 +298,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `BoundedString<N>`, `BoundedBTreeMap<K, V, N>` or `BoundedBTreeSet<T, N>`, which encode
   exactly like the unbounded types and refuse more than `N` when decoded, so they work as
   method arguments too, or `#[derive(MaxBorshSize)]` (from the `borsh-bounded` crate) on your
-  own types. `#[flow(unbounded)]` on a parameter or `let` carries that local without a bound,
+  own types. A hand-written `MaxBorshSize` impl also gives `BORSH_LAYOUT`, built with
+  `near_flow::layout(..)`, and changes it when its encoding changes. `#[flow(unbounded)]` on
+  a parameter or `let` carries that local without a bound,
   at the risk of a continuation over the cap. `#[flows(trace_labels = 8, trace_notes = 4)]`
   set how many calls an `.await` labels and notes it carries. Borrows cannot cross an
   `.await`.
