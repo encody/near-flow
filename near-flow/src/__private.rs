@@ -552,7 +552,7 @@ impl FlowMeta {
     /// dropped.
     fn cap_notes(&self, mut notes: Vec<String>) -> (Vec<String>, u16) {
         let dropped = cap_strings(&mut notes, self.trace_notes, bound::NOTE_LEN);
-        (notes, dropped as u16)
+        (notes, dropped.min(u16::MAX as usize) as u16)
     }
 
     /// The exit at `index`, as `kind at file:line`.
@@ -1038,7 +1038,6 @@ pub fn trace_start(meta: &FlowMeta) -> String {
     id
 }
 
-/// A resume receipt's trace line, written before the step's code runs.
 /// A continuation's notes, and how many were dropped, joined with `; `.
 fn notes_text(cont: &Continuation) -> String {
     let mut notes = cont.notes.join("; ");
@@ -1051,6 +1050,7 @@ fn notes_text(cont: &Continuation) -> String {
     notes
 }
 
+/// A resume receipt's trace line, written before the step's code runs.
 pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult]) {
     if PROFILE {
         log_step_tag(meta, "resume", cont.step);

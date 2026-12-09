@@ -467,6 +467,14 @@ fn check_unbounded_names(
 fn take_unbounded_lets(block: &mut syn::Block) -> syn::Result<Vec<String>> {
     struct Strip(Vec<String>, Vec<syn::Error>);
     impl syn::visit_mut::VisitMut for Strip {
+        // A closure's or nested item's locals are never carried: a mark
+        // there would opt out the flow's own local of that name.
+        fn visit_expr_closure_mut(&mut self, c: &mut syn::ExprClosure) {
+            syn::visit::Visit::visit_expr(&mut Nested(&mut self.1), &c.body);
+        }
+        fn visit_item_mut(&mut self, i: &mut syn::Item) {
+            syn::visit::Visit::visit_item(&mut Nested(&mut self.1), i);
+        }
         fn visit_local_mut(&mut self, local: &mut syn::Local) {
             let before = local.attrs.len();
             local.attrs.retain(|a| match is_unbounded(a) {
@@ -488,6 +496,22 @@ fn take_unbounded_lets(block: &mut syn::Block) -> syn::Result<Vec<String>> {
     syn::visit_mut::VisitMut::visit_block_mut(&mut strip, block);
     crate::analysis::combine(strip.1)?;
     Ok(strip.0)
+}
+
+/// Refuses `#[flow(..)]` on a `let` in a closure or nested item.
+struct Nested<'a>(&'a mut Vec<syn::Error>);
+
+impl<'ast> syn::visit::Visit<'ast> for Nested<'_> {
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        for a in local.attrs.iter().filter(|a| a.path().is_ident("flow")) {
+            self.0.push(syn::Error::new(
+                a.span(),
+                "near-flow: `#[flow(unbounded)]` marks the flow's own locals; a closure's or nested \
+                 item's are never carried",
+            ));
+        }
+        syn::visit::visit_local(self, local);
+    }
 }
 
 /// `Result<T, E>` (by last path segment) → `(T, E)`.
@@ -1080,6 +1104,13 @@ mod tests {
             Ok(a + n as u64)
         });
         assert!(!closure.contains("bound"), "a closure's `s` isn't the flow's: {closure}");
+        let marked_in_closure = expand_err(quote! {
+            let s = String::new();
+            let _ = X::at(&t).go().await;
+            let f = || { #[flow(unbounded)] let s = 1u8; s };
+            Ok(a + s.len() as u64 + f() as u64)
+        });
+        assert!(marked_in_closure.contains("marks the flow's own locals"), "{marked_in_closure}");
     }
 
     #[test]
