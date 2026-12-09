@@ -831,6 +831,7 @@ impl FlowMeta {
     /// The `.await` into `step`: its continuation, which must fit the
     /// `planned` size its budget charged (a local carried without a bound
     /// can be over it, as can one whose `MaxBorshSize` under-counts).
+    #[allow(clippy::too_many_arguments)]
     pub fn await_exit<R>(
         &'static self,
         step: u16,
