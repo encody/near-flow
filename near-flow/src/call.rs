@@ -20,6 +20,7 @@ use crate::RawResult;
     BorshSchema,
     serde::Serialize,
     serde::Deserialize,
+    borsh_bounded::MaxBorshSize,
 )]
 pub struct Reverted;
 
@@ -46,6 +47,7 @@ impl std::error::Error for Reverted {}
     BorshSchema,
     serde::Serialize,
     serde::Deserialize,
+    borsh_bounded::MaxBorshSize,
 )]
 pub enum Unreadable {
     /// The bytes did not decode as the expected type. Only their length is
@@ -70,15 +72,6 @@ impl std::fmt::Display for Unreadable {
 }
 
 impl std::error::Error for Unreadable {}
-
-impl borsh_bounded::MaxBorshSize for Reverted {
-    const MAX_BORSH_SIZE: usize = 0;
-}
-
-impl borsh_bounded::MaxBorshSize for Unreadable {
-    // A tag and one `usize` (8 bytes in Borsh) in either variant.
-    const MAX_BORSH_SIZE: usize = 1 + 8;
-}
 
 /// What an awaited `Call<T>` resolves to, for every `T` including `()`. The
 /// outer `Err` means the callee reverted; the inner `Err` means it committed

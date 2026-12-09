@@ -218,14 +218,20 @@ macro_rules! bounded {
             }
         }
 
-        /// Decodes the inner collection whole, then refuses it over `N`: an
-        /// oversized input costs its decoding before it is rejected.
+        /// Refuses an input over `N` from its length prefix (a byte count
+        /// for a string, an item count for a collection), before decoding
+        /// the rest.
         impl<$($p,)* const N: usize> BorshDeserialize for $name<$($p,)* N>
         where
             $inner: BorshDeserialize,
         {
             fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-                Self::try_from(<$inner>::deserialize_reader(reader)?).map_err(invalid)
+                use borsh::io::Read;
+                let mut prefix = [0u8; 4];
+                reader.read_exact(&mut prefix)?;
+                check(u32::from_le_bytes(prefix) as usize, N).map_err(invalid)?;
+                let inner = <$inner>::deserialize_reader(&mut (&prefix[..]).chain(reader))?;
+                Self::try_from(inner).map_err(invalid)
             }
         }
 
@@ -329,11 +335,13 @@ impl<const N: usize> BoundedString<N> {
 
     /// `s` cut to at most `N` bytes, at a character boundary.
     pub fn truncating(s: &str) -> Self {
-        let mut end = s.len().min(N);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        BoundedString(s[..end].to_owned())
+        BoundedString(s[..s.floor_char_boundary(N)].to_owned())
+    }
+
+    /// [`BoundedString::truncating`], cutting `s` in place.
+    pub fn truncating_owned(mut s: String) -> Self {
+        s.truncate(s.floor_char_boundary(N));
+        BoundedString(s)
     }
 }
 
@@ -341,7 +349,10 @@ impl<const N: usize> TryFrom<&str> for BoundedString<N> {
     type Error = TooLong;
 
     fn try_from(s: &str) -> Result<Self, TooLong> {
-        Self::try_from(s.to_owned())
+        if s.len() > N {
+            return Err(TooLong { len: s.len(), max: N });
+        }
+        Ok(BoundedString(s.to_owned()))
     }
 }
 
@@ -475,6 +486,17 @@ mod tests {
         assert!(BoundedBTreeSet::<u8, 2>::try_from_slice(&set).is_err());
         assert!(serde_json::from_str::<BoundedVec<u8, 2>>("[1,2,3]").is_err());
         assert!(serde_json::from_str::<BoundedVec<u8, 3>>("[1,2,3]").is_ok());
+    }
+
+    /// The length prefix alone refuses an oversized input: a claimed length
+    /// is never decoded.
+    #[test]
+    fn an_oversized_prefix_is_refused_before_the_rest() {
+        let claims_a_billion = 1_000_000_000u32.to_le_bytes();
+        let err = BoundedVec::<u64, 4>::try_from_slice(&claims_a_billion).unwrap_err();
+        assert!(err.to_string().contains("1000000000"), "{err}");
+        let exact = borsh::to_vec(&"abc".to_owned()).unwrap();
+        assert_eq!(&*BoundedString::<3>::try_from_slice(&exact).unwrap(), "abc");
     }
 
     #[test]

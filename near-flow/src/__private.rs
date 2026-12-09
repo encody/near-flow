@@ -532,10 +532,7 @@ impl FlowMeta {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
         let mut labels = calls.labels;
-        labels.truncate(self.trace_labels as usize);
-        for l in &mut labels {
-            *l = borsh_bounded::BoundedString::<{ bound::LABEL_LEN }>::truncating(l).into_inner();
-        }
+        cap_strings(&mut labels, self.trace_labels, bound::LABEL_LEN);
         let (notes, dropped_notes) = self.cap_notes(take_notes());
         Continuation {
             flow,
@@ -554,11 +551,7 @@ impl FlowMeta {
     /// At most `trace_notes` notes, each at most a trace line; how many were
     /// dropped.
     fn cap_notes(&self, mut notes: Vec<String>) -> (Vec<String>, u16) {
-        let dropped = notes.len().saturating_sub(self.trace_notes as usize);
-        notes.truncate(self.trace_notes as usize);
-        for n in &mut notes {
-            *n = borsh_bounded::BoundedString::<{ bound::NOTE_LEN }>::truncating(n).into_inner();
-        }
+        let dropped = cap_strings(&mut notes, self.trace_notes, bound::NOTE_LEN);
         (notes, dropped as u16)
     }
 
@@ -613,21 +606,17 @@ impl<T: BorshDeserialize> Witness<T> {
 
 /// Serializes a captured local and forgets it: it continues to exist only in
 /// the continuation (and is dropped when the next step restores and ends it).
+/// Also a local marked `#[flow(unbounded)]`.
 pub fn stash<T: BorshSerialize>(value: T) -> Vec<u8> {
-    stash_unbounded(value)
-}
-
-/// [`stash`] for a local carried across an `.await`, which needs a bound.
-pub fn stash_carried<T: BorshSerialize + borsh_bounded::MaxBorshSize>(value: T) -> Vec<u8> {
-    stash_unbounded(value)
-}
-
-/// A local marked `#[flow(unbounded)]`.
-pub fn stash_unbounded<T: BorshSerialize>(value: T) -> Vec<u8> {
     let bytes = borsh::to_vec(&value)
         .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize captured local"));
     std::mem::forget(value);
     bytes
+}
+
+/// [`stash`] for a local carried across an `.await`, which needs a bound.
+pub fn stash_carried<T: BorshSerialize + borsh_bounded::MaxBorshSize>(value: T) -> Vec<u8> {
+    stash(value)
 }
 
 /// The gas plan reserves for `N` calls at this `.await`.
@@ -1004,14 +993,24 @@ const MAX_TRACE_LINE: usize = 512;
 
 fn log_trace(mut line: String) {
     if line.len() > MAX_TRACE_LINE {
-        let mut end = MAX_TRACE_LINE - 3;
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        line.truncate(end);
+        cut(&mut line, MAX_TRACE_LINE - 3);
         line.push_str("...");
     }
     env::log_str(&line);
+}
+
+/// `s` cut to at most `len` bytes, at a character boundary.
+fn cut(s: &mut String, len: usize) {
+    s.truncate(s.floor_char_boundary(len));
+}
+
+/// Keeps the first `count` of `items`, each cut to `len` bytes; how many were
+/// dropped.
+fn cap_strings(items: &mut Vec<String>, count: u8, len: usize) -> usize {
+    let dropped = items.len().saturating_sub(count as usize);
+    items.truncate(count as usize);
+    items.iter_mut().for_each(|s| cut(s, len));
+    dropped
 }
 
 fn tgas(gas: near_sdk::Gas) -> String {
@@ -1040,11 +1039,14 @@ pub fn trace_start(meta: &FlowMeta) -> String {
 }
 
 /// A resume receipt's trace line, written before the step's code runs.
-/// A continuation's notes, each followed by `; `, and how many were dropped.
+/// A continuation's notes, and how many were dropped, joined with `; `.
 fn notes_text(cont: &Continuation) -> String {
-    let mut notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
+    let mut notes = cont.notes.join("; ");
     if cont.dropped_notes > 0 {
-        notes.push_str(&format!("{} more notes dropped; ", cont.dropped_notes));
+        if !notes.is_empty() {
+            notes.push_str("; ");
+        }
+        notes.push_str(&format!("{} more notes dropped", cont.dropped_notes));
     }
     notes
 }
@@ -1055,14 +1057,14 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
     }
     if !TRACE {
         if !cont.notes.is_empty() || cont.dropped_notes > 0 {
-            log_trace(notes_line(meta, "", cont.flow, notes_text(cont).trim_end_matches("; ")));
+            log_trace(format!("{}{}", flow_prefix(meta, "", cont.flow), notes_text(cont)));
         }
         return;
     }
     let at = meta.steps.get(cont.step as usize).copied().unwrap_or("");
     // Only the first calls are labelled; the rest are counted.
     let shown = cont.labels.len().min(results.len());
-    let mut calls: Vec<String> = results[..shown]
+    let mut calls: Vec<String> = results
         .iter()
         .zip(&cont.labels)
         .map(|(r, label)| {
@@ -1078,7 +1080,10 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         calls.push(format!("+{} more", results.len() - shown));
     }
     // Notes before the call list, so that the line's length cap cuts labels first.
-    let notes = notes_text(cont);
+    let mut notes = notes_text(cont);
+    if !notes.is_empty() {
+        notes.push_str("; ");
+    }
     log_trace(format!(
         "{}step {} at {}, {notes}{}, {}",
         prefix(meta, &cont.trace),
@@ -1128,21 +1133,16 @@ fn flow_prefix(meta: &FlowMeta, trace: &str, flow: u64) -> String {
     }
 }
 
-/// One line carrying a flow's notes, `text`.
-fn notes_line(meta: &FlowMeta, trace: &str, flow: u64, text: &str) -> String {
-    format!("{}{text}", flow_prefix(meta, trace, flow))
-}
-
 /// Schedules `__flow_note` for notes still pending as the flow ends.
 fn send_notes(meta: &FlowMeta, flow: u64) {
     let notes = take_notes();
     if !notes.is_empty() {
         // The step has ended, so its trace id is the ended step's.
         let text = notes.join("; ");
-        let line = with_ended_step(|s| notes_line(meta, &s.trace, flow, &text))
-            .unwrap_or_else(|| notes_line(meta, "", flow, &text));
+        let trace = with_ended_step(|s| s.trace.clone()).unwrap_or_default();
+        let mut line = format!("{}{text}", flow_prefix(meta, &trace, flow));
         // One trace line, as `__flow_note` logs it, which bounds its arguments.
-        let line = borsh_bounded::BoundedString::<MAX_TRACE_LINE>::truncating(&line).into_inner();
+        cut(&mut line, MAX_TRACE_LINE);
         own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
     }
 }
@@ -1455,7 +1455,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             } else {
                 String::new()
             };
-            let trace_prefix = borsh_bounded::BoundedString::truncating(&trace_prefix);
+            let trace_prefix = borsh_bounded::BoundedString::truncating_owned(trace_prefix);
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());

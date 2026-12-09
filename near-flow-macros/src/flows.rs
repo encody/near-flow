@@ -439,6 +439,9 @@ fn check_unbounded_names(
             }
             syn::visit::visit_pat_ident(self, p);
         }
+        // Not the flow's locals: they are never carried.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
     }
     let mut count = Count(unbounded, Default::default());
     for p in params.iter().filter(|p| unbounded.contains(&p.ident.to_string())) {
@@ -474,18 +477,11 @@ fn take_unbounded_lets(block: &mut syn::Block) -> syn::Result<Vec<String>> {
                 }
             });
             if local.attrs.len() != before {
-                let mut names = Names(Vec::new());
-                syn::visit::Visit::visit_pat(&mut names, &local.pat);
-                self.0.extend(names.0);
+                // The names the lowering declares for this `let`.
+                let bound = crate::analysis::pattern_bindings(&local.pat);
+                self.0.extend(bound.into_iter().map(|b| b.ident.to_string()));
             }
             syn::visit_mut::visit_local_mut(self, local);
-        }
-    }
-    struct Names(Vec<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Names {
-        fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
-            self.0.push(p.ident.to_string());
-            syn::visit::visit_pat_ident(self, p);
         }
     }
     let mut strip = Strip(Vec::new(), Vec::new());
@@ -1077,6 +1073,13 @@ mod tests {
             quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; Ok(a) },
         );
         assert!(!fine.contains("bound"), "{fine}");
+        let closure = expand_err(quote! {
+            #[flow(unbounded)] let s = String::new();
+            let _ = X::at(&t).go().await;
+            let n = [1u8].iter().map(|s| *s).count();
+            Ok(a + n as u64)
+        });
+        assert!(!closure.contains("bound"), "a closure's `s` isn't the flow's: {closure}");
     }
 
     #[test]

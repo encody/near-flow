@@ -162,18 +162,11 @@ struct Lowerer<'a> {
     loops: Vec<LoopBuild>,
     /// The loops enclosing the code being lowered, innermost last.
     loop_stack: Vec<usize>,
-    /// Prefix of the flow's generated gas constants.
-    prefix: &'a str,
     current: u16,
     awaits: usize,
     errors: Vec<syn::Error>,
     rw: &'a Rewriter,
-    meta: &'a TokenStream,
-    /// The contract's default result length cap (`Option<usize>` tokens).
-    cap: &'a TokenStream,
-    trace_labels: u8,
-    trace_notes: u8,
-    unbounded: &'a HashSet<String>,
+    opts: &'a Options<'a>,
 }
 
 fn witness(id: usize) -> Ident {
@@ -205,7 +198,7 @@ impl<'a> Lowerer<'a> {
 
     fn declare(&mut self, b: &Binding, scope: &mut Scope) -> usize {
         let id = self.vars.len();
-        let unbounded = self.unbounded.contains(&b.ident.to_string());
+        let unbounded = self.opts.unbounded.contains(&b.ident.to_string());
         self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, join: false, unbounded });
         scope.vars.push(id);
         id
@@ -297,7 +290,7 @@ impl<'a> Lowerer<'a> {
             let v = &self.vars[id];
             let name = &v.ident;
             if v.unbounded {
-                quote!(::near_flow::__private::stash_unbounded(#name))
+                quote!(::near_flow::__private::stash(#name))
             } else {
                 quote_spanned!(name.span()=> ::near_flow::__private::stash_carried(#name))
             }
@@ -315,7 +308,7 @@ impl<'a> Lowerer<'a> {
             let name = &self.vars[id].ident;
             quote!((&#name, #rest))
         });
-        let (labels, notes) = (self.trace_labels as usize, self.trace_notes as usize);
+        let (labels, notes) = (self.opts.trace_labels as usize, self.opts.trace_notes as usize);
         quote_spanned!(at=> ::near_flow::__private::bound::fits::<_, _, #labels, #notes>(&__flow_call, &#list);)
     }
 
@@ -562,7 +555,7 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         }
-        let meta = self.meta;
+        let meta = self.opts.meta;
         let calls_check = match crate::hints::join_at_most_bound(&operand) {
             Some(Err(e)) => {
                 self.errors.push(e);
@@ -584,9 +577,9 @@ impl<'a> Lowerer<'a> {
             }
         };
         let operand = self.rw.rewrite_expr(operand);
-        let step_cost = format_ident!("{}STEP{}", self.prefix, next);
+        let step_cost = format_ident!("{}STEP{}", self.opts.prefix, next);
         let loop_terms = self.loop_stack.iter().map(|&l| {
-            let cost = format_ident!("{}LOOP{}", self.prefix, l);
+            let cost = format_ident!("{}LOOP{}", self.opts.prefix, l);
             let iter = iter_var(l);
             let count = self.loops[l].count.tokens();
             quote!(+ Self::#cost * (#count - #iter))
@@ -595,8 +588,8 @@ impl<'a> Lowerer<'a> {
         let w = await_witness(aw);
         let stash = self.stash_carried(&captured);
         let fits = self.fits(&captured, operand_span);
-        let meta = self.meta;
-        let cap = self.cap;
+        let meta = self.opts.meta;
+        let cap = self.opts.cap;
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #calls_check
@@ -741,7 +734,7 @@ impl<'a> Lowerer<'a> {
 
         let mut body_scope = Scope { vars: head_inputs.clone() };
         let mut code = self.restore(&head_inputs);
-        let meta = self.meta;
+        let meta = self.opts.meta;
         let at = self.bound(format!("loop at {}", crate::analysis::location(span)));
         let reached = quote!(::near_flow::__private::trace_bound(&#meta, #at, #count_tokens););
         // First, so that a loop at its bound never evaluates its condition.
@@ -1138,7 +1131,7 @@ fn run_pass<'a>(
     params: &[Param],
     body: &syn::Block,
     rw: &'a Rewriter,
-    opts: &Options<'a>,
+    opts: &'a Options<'a>,
     known: Option<HashSet<usize>>,
 ) -> (Lowerer<'a>, Vec<Segment>) {
     let mut l = Lowerer {
@@ -1154,16 +1147,11 @@ fn run_pass<'a>(
         bounds: Vec::new(),
         loops: Vec::new(),
         loop_stack: Vec::new(),
-        prefix: opts.prefix,
         current: 0,
         awaits: 0,
         errors: Vec::new(),
         rw,
-        meta: opts.meta,
-        cap: opts.cap,
-        trace_labels: opts.trace_labels,
-        trace_notes: opts.trace_notes,
-        unbounded: opts.unbounded,
+        opts,
     };
     let entry = l.alloc_segment();
     rw.segment.set(entry);

@@ -118,52 +118,35 @@ fn field_bound(field: &Field) -> syn::Result<FieldBound> {
 /// How the deriving crate names `borsh-bounded`, from its manifest: its own
 /// dependency on it (renamed or not), else `near-flow`'s re-export.
 fn default_crate_path() -> TokenStream2 {
-    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("borsh-bounded") {
-        return quote!(::borsh_bounded);
-    }
-    let manifest = std::env::var("CARGO_MANIFEST_DIR")
-        .ok()
-        .and_then(|dir| std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml")).ok())
-        .and_then(|text| text.parse::<toml::Table>().ok());
-    let Some(manifest) = manifest else { return quote!(::borsh_bounded) };
-    let mut tables: Vec<&toml::Table> = Vec::new();
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        tables.extend(manifest.get(key).and_then(toml::Value::as_table));
-        for target in
-            manifest.get("target").and_then(toml::Value::as_table).into_iter().flat_map(|t| t.values())
-        {
-            tables.extend(target.get(key).and_then(toml::Value::as_table));
+    use proc_macro_crate::{crate_name, FoundCrate};
+    let named = |name: String| syn::Ident::new(&name, proc_macro2::Span::call_site());
+    match (crate_name("borsh-bounded"), crate_name("near-flow")) {
+        // borsh-bounded itself names itself `::borsh_bounded` (`extern crate self`).
+        (Ok(FoundCrate::Itself), _) | (Err(_), Err(_)) => quote!(::borsh_bounded),
+        (Ok(FoundCrate::Name(name)), _) => {
+            let name = named(name);
+            quote!(::#name)
         }
-    }
-    // The name the crate is known by, for a dependency on `package`.
-    let known_as = |package: &str| {
-        tables.iter().flat_map(|t| t.iter()).find_map(|(name, dep)| {
-            let actual = dep.get("package").and_then(toml::Value::as_str).unwrap_or(name);
-            (actual == package)
-                .then(|| syn::Ident::new(&name.replace('-', "_"), proc_macro2::Span::call_site()))
-        })
-    };
-    if let Some(name) = known_as("borsh-bounded") {
-        quote!(::#name)
-    } else if let Some(name) = known_as("near-flow") {
-        quote!(::#name::borsh_bounded)
-    } else {
-        quote!(::borsh_bounded)
+        (Err(_), Ok(FoundCrate::Name(name))) => {
+            let name = named(name);
+            quote!(::#name::borsh_bounded)
+        }
+        (Err(_), Ok(FoundCrate::Itself)) => quote!(::near_flow::borsh_bounded),
     }
 }
 
 fn crate_path(attrs: &[Attribute]) -> syn::Result<TokenStream2> {
-    let mut path = default_crate_path();
+    let mut path = None;
     for attr in attrs.iter().filter(|a| a.path().is_ident("max_borsh_size")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {
                 let lit: syn::LitStr = meta.value()?.parse()?;
-                path = lit.parse::<syn::Path>()?.into_token_stream();
+                path = Some(lit.parse::<syn::Path>()?.into_token_stream());
                 Ok(())
             } else {
                 Err(meta.error("MaxBorshSize: expected `crate = \"path\"`"))
             }
         })?;
     }
-    Ok(path)
+    Ok(path.unwrap_or_else(default_crate_path))
 }
