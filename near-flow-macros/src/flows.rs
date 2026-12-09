@@ -12,7 +12,7 @@ use crate::lower::{lower, Param};
 
 struct Args {
     /// The size caps the budget charges, in bytes.
-    caps: crate::gas::Caps,
+    caps: crate::gas::SizeCaps,
     /// `unprofiled`: every flow is unprofiled, as with
     /// `#[flow(unprofiled)]`, and there need be no `flow-gas.lock`.
     unprofiled: bool,
@@ -45,7 +45,7 @@ const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `ma
 /// each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args = Args {
-        caps: crate::gas::Caps {
+        caps: crate::gas::SizeCaps {
             result: defaults::MAX_RESULT_LEN,
             args: defaults::MAX_ARGS_LEN,
             continuation: defaults::MAX_CONTINUATION_LEN,
@@ -90,6 +90,21 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             _ => None,
         } {
             *cap = syn::parse2::<syn::LitInt>(nv.value.to_token_stream())?.base10_parse()?;
+        } else if let Some(n) = match key.as_str() {
+            "report_gas_above_percent" => Some(&mut args.report_gas_above_percent),
+            "trace_labels" => Some(&mut args.trace_labels),
+            "trace_notes" => Some(&mut args.trace_notes),
+            "state_headroom" => Some(&mut args.state_headroom),
+            _ => None,
+        } {
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            *n = lit.base10_parse()?;
+            if key == "report_gas_above_percent" && !(1..=100).contains(n) {
+                return Err(syn::Error::new(
+                    lit.span(),
+                    format!("near-flow: `{key}` is a percentage, 1 to 100"),
+                ));
+            }
         } else if key == "gas" {
             // `gas = "manual"`, and `gas = "unprofiled"` before it was a flag.
             return Err(syn::Error::new(
@@ -100,26 +115,6 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             let gas = gas_expr(&key, &nv.value)?;
             args.warn_prepaid_gas_above =
                 (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
-        } else if key == "report_gas_above_percent" {
-            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            args.report_gas_above_percent = lit.base10_parse()?;
-            if !(1..=100).contains(&args.report_gas_above_percent) {
-                return Err(syn::Error::new(
-                    lit.span(),
-                    "near-flow: `report_gas_above_percent` is a percentage, 1 to 100",
-                ));
-            }
-        } else if key == "trace_labels" || key == "trace_notes" {
-            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            let n: u8 = lit.base10_parse()?;
-            if key == "trace_labels" {
-                args.trace_labels = n;
-            } else {
-                args.trace_notes = n;
-            }
-        } else if key == "state_headroom" {
-            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
-            args.state_headroom = lit.base10_parse()?;
         } else if key == "schema_version" {
             // Only checked here: like the other arguments, it reaches
             // `SCHEMA_HASH` through `text`.
@@ -366,8 +361,8 @@ fn contract_meta(contract: &Contract) -> TokenStream {
     let Contract { args, shared, meta, .. } = contract;
     let (report_gas_above_percent, trace_labels, trace_notes, max_args_len) =
         (args.report_gas_above_percent, args.trace_labels, args.trace_notes, args.caps.args);
-    let (note_gas, reject_gas, reject_reserve, wrap_gas) =
-        (shared.note, shared.reject, shared.reject_cost(), shared.wrap);
+    let crate::gas::Shared { note: note_gas, reject: reject_gas, wrap: wrap_gas } = *shared;
+    let (note_cost, reject_cost, wrap_cost) = (shared.note_cost(), shared.reject_cost(), shared.wrap_cost());
     quote! {
         #[allow(dead_code)]
         const #meta: ::near_flow::__private::ContractMeta = ::near_flow::__private::ContractMeta {
@@ -377,9 +372,11 @@ fn contract_meta(contract: &Contract) -> TokenStream {
             trace_notes: #trace_notes,
             max_args_len: #max_args_len,
             note_gas: #note_gas,
+            note_cost: #note_cost,
             reject_gas: #reject_gas,
-            reject_reserve: #reject_reserve,
+            reject_cost: #reject_cost,
             wrap_gas: #wrap_gas,
+            wrap_cost: #wrap_cost,
         };
     }
 }
@@ -937,7 +934,6 @@ fn expand_flow(
             exits: &[#((#exit_kinds, #exit_locations)),*],
             bounds: &[#(#bound_labels),*],
             unprofiled: #unprofiled,
-            min_prepaid_gas: #min_prepaid_gas,
             outcome: Self::#outcome_fn,
         };
 
@@ -983,10 +979,20 @@ fn expand_flow(
             let _ = Self::#budget_const;
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #(let #carried = ::near_flow::__private::bound::CarriedWitness::new();)*
-            let __flow_sizes = #sizes;
-            let #costs = Self::#costs_fn(&__flow_sizes);
+            // The sizes table and what each receipt costs at it, for the
+            // entry's budget check and each `.await`: a receipt that ends the
+            // flow needs neither.
+            let __flow_plan = || {
+                let __flow_sizes = #sizes;
+                let #costs = Self::#costs_fn(&__flow_sizes);
+                (__flow_sizes, #costs)
+            };
             if __flow_params.is_some() {
-                ::near_flow::__private::check_budget(&Self::#meta_const, #runtime_budget);
+                let (_, #costs) = __flow_plan();
+                ::near_flow::__private::check_budget(
+                    &Self::#meta_const,
+                    ::near_flow::__private::gas_max(#runtime_budget, #min_prepaid_gas),
+                );
             }
             #join_consts
             let mut __flow_cont = __flow_cont;

@@ -79,7 +79,7 @@ impl Shared {
 
     /// `__flow_note`, which a flow ending may create: its static gas and
     /// creating it.
-    fn note_cost(&self) -> u64 {
+    pub fn note_cost(&self) -> u64 {
         self.note + fees::receipt(true, NOTE_BYTES)
     }
 
@@ -90,7 +90,7 @@ impl Shared {
 
     /// `__flow_wrap` after a forwarded call: its static gas, creating it and
     /// its wait for the call.
-    fn wrap_cost(&self) -> u64 {
+    pub fn wrap_cost(&self) -> u64 {
         self.wrap + fees::receipt(true, WRAP_BYTES) + fees::DEPENDENCY
     }
 }
@@ -99,13 +99,13 @@ impl Shared {
 /// have no bound: `#[flows(max_result_len = .., max_args_len = ..,
 /// max_continuation_len = ..)]`.
 #[derive(Clone)]
-pub struct Caps {
+pub struct SizeCaps {
     pub result: usize,
     pub args: usize,
     pub continuation: usize,
 }
 
-impl Caps {
+impl SizeCaps {
     fn args_size(&self, call: &CallSite) -> TokenStream {
         let (ext, cap) = (ext_bounds(call), self.args);
         quote!(::near_flow::__private::bound::args(#ext, #cap))
@@ -175,9 +175,7 @@ impl Count {
     }
 }
 
-pub fn tgas(gas: u64) -> String {
-    format!("{:.1} Tgas", gas as f64 / TGAS as f64)
-}
+pub use near_flow_profile::costs::tgas;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Mode {
@@ -514,7 +512,7 @@ struct Region {
 
 struct Planner<'a> {
     edges: &'a [Edges],
-    caps: Caps,
+    caps: SizeCaps,
     loops: &'a [LoopInfo],
     lock: Option<Option<&'a FlowGas>>,
     layouts: Vec<u64>,
@@ -892,7 +890,7 @@ pub fn plan(
     loops: &[LoopInfo],
     lock: Option<Option<&FlowGas>>,
     shared: Shared,
-    caps: Caps,
+    caps: SizeCaps,
     sizes: FlowSizes,
 ) -> Plan {
     let len = edges.len();
@@ -981,7 +979,7 @@ mod tests {
     }
 
     /// The contract's caps; sizes count as zero in `min_budget`.
-    const NO_CAPS: Caps = Caps { result: 0, args: 0, continuation: 0 };
+    const NO_CAPS: SizeCaps = SizeCaps { result: 0, args: 0, continuation: 0 };
 
     fn shared() -> Shared {
         Shared::from_lock(&Lockfile::new())

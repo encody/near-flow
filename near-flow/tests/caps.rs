@@ -157,8 +157,7 @@ fn a_resume_is_reserved_decoding_its_results_at_their_cap() {
 }
 
 #[test]
-fn a_resume_is_reserved_decoding_its_continuation_as_sent() {
-    use near_flow::config::prices;
+fn a_resume_is_reserved_decoding_its_continuation_at_its_cap() {
     let gas = |n: usize| tester().start(|c| c.carry(svc(), "n".repeat(n))).resume_gas().unwrap();
-    assert_eq!(gas(3000) - gas(1000), 2000 * prices::CARRIED_RECV_BYTE, "not at the 4096-byte cap");
+    assert_eq!(gas(3000), gas(1000), "at the 4096-byte cap, whatever is carried");
 }

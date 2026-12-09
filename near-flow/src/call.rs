@@ -134,28 +134,32 @@ impl DecodeWith<Raw> for Vec<u8> {
     }
 }
 
-/// Deposit and gas for a call started with `ext_awaitable`, applied with
-/// near-sdk's own `with_attached_deposit` / `with_static_gas` /
-/// `with_unused_gas_weight` when the call is built.
+/// Deposit and unused-gas weight for a call started with `ext_awaitable`,
+/// applied as near-sdk's builder applies them when the call is built.
 #[derive(Clone, Copy, Debug)]
-pub struct CallConfig {
-    pub deposit: NearToken,
-    pub static_gas: Gas,
-    pub gas_weight: u64,
+struct CallConfig {
+    deposit: NearToken,
+    gas_weight: u64,
 }
 
 impl Default for CallConfig {
     fn default() -> Self {
         // near-sdk's defaults for ext builders.
-        CallConfig { deposit: NearToken::from_yoctonear(0), static_gas: Gas::from_gas(0), gas_weight: 1 }
+        CallConfig { deposit: NearToken::from_yoctonear(0), gas_weight: 1 }
     }
 }
 
-type Build = Box<dyn FnOnce(CallConfig) -> Promise>;
 type Markers<R, F, S> = PhantomData<fn() -> (R, F, S)>;
 
 enum Source {
-    Lazy { build: Build, config: CallConfig },
+    /// A call `#[near_flow::ext]` started, with its arguments encoded; built
+    /// as near-sdk's builder builds it once its gas is known.
+    Lazy {
+        callee: near_sdk::AccountId,
+        method: &'static str,
+        args: Vec<u8>,
+        config: CallConfig,
+    },
     Built(Promise),
 }
 
@@ -164,10 +168,13 @@ impl Source {
     /// promise keeps the gas near-sdk's builder gave it.
     fn build_with_gas(self, gas: Gas) -> Promise {
         match self {
-            Source::Lazy { build, mut config } => {
-                config.static_gas = gas;
-                build(config)
-            }
+            Source::Lazy { callee, method, args, config } => Promise::new(callee).function_call_weight(
+                method.to_owned(),
+                args,
+                config.deposit,
+                gas,
+                near_sdk::GasWeight(config.gas_weight),
+            ),
             Source::Built(p) => p,
         }
     }
@@ -193,17 +200,7 @@ pub struct Prebuilt;
 /// `.and` and method returns.
 #[must_use = "a call does nothing unless it is `.await`ed, forwarded, detached or turned into a Promise"]
 pub struct Call<R, F = Json, S = Configurable> {
-    source: Source,
-    max_result_len: Option<usize>,
-    /// The encoded arguments' length, when `#[near_flow::ext]` built them.
-    args_len: Option<usize>,
-    /// The bounds of the arguments' and the result's types, when
-    /// `#[near_flow::ext]` built the call and they have one.
-    args_bound: Option<usize>,
-    result_bound: Option<usize>,
-    label: Option<(near_sdk::AccountId, &'static str)>,
-    hint: Option<Gas>,
-    exact: Option<Gas>,
+    pending: Pending,
     _marker: Markers<R, F, S>,
 }
 
@@ -218,32 +215,18 @@ impl<R, F> Call<R, F, Configurable> {
         args: Vec<u8>,
         bounds: crate::__private::bound::CallBounds,
     ) -> Self {
-        let args_len = args.len();
-        let callee = account_id.clone();
-        let build = move |c: CallConfig| {
-            Promise::new(callee).function_call_weight(
-                method.to_owned(),
-                args,
-                c.deposit,
-                c.static_gas,
-                near_sdk::GasWeight(c.gas_weight),
-            )
-        };
-        Call {
-            source: Source::Lazy { build: Box::new(build), config: CallConfig::default() },
+        Call::new(Pending {
+            source: Source::Lazy { callee: account_id, method, args, config: CallConfig::default() },
             max_result_len: bounds.result_cap,
-            args_len: Some(args_len),
             args_bound: bounds.args,
             result_bound: bounds.result,
-            label: Some((account_id, method)),
             hint: None,
             exact: None,
-            _marker: PhantomData,
-        }
+        })
     }
 
     fn config(&mut self) -> &mut CallConfig {
-        match &mut self.source {
+        match &mut self.pending.source {
             Source::Lazy { config, .. } => config,
             Source::Built(_) => unreachable!("configurable calls are lazy"),
         }
@@ -264,18 +247,19 @@ impl<R, F> Call<R, F, Configurable> {
 }
 
 impl<R, F, S> Call<R, F, S> {
+    fn new(pending: Pending) -> Self {
+        Call { pending, _marker: PhantomData }
+    }
+
     fn from_promise(p: Promise) -> Self {
-        Call {
+        Call::new(Pending {
             source: Source::Built(p),
             max_result_len: None,
-            args_len: None,
             args_bound: None,
             result_bound: None,
-            label: None,
             hint: None,
             exact: None,
-            _marker: PhantomData,
-        }
+        })
     }
 
     /// Lowers the result length read for this call below the cap its flow's
@@ -285,7 +269,7 @@ impl<R, F, S> Call<R, F, S> {
     /// [`Unreadable::TooLong`]. Raise a cap where the budget sees it: on the
     /// interface method, or in `#[flows]`.
     pub fn max_result_len(mut self, len: usize) -> Self {
-        self.max_result_len = Some(len);
+        self.pending.max_result_len = Some(len);
         self
     }
 
@@ -296,7 +280,7 @@ impl<R, F, S> Call<R, F, S> {
     /// forwarded or detached (ADR 0007). In an unprofiled flow, its static gas.
     pub fn gas_hint(mut self, gas: Gas) -> Self {
         // The last setting wins, as for any builder setting.
-        (self.hint, self.exact) = (Some(gas), None);
+        (self.pending.hint, self.pending.exact) = (Some(gas), None);
         self
     }
 
@@ -307,57 +291,33 @@ impl<R, F, S> Call<R, F, S> {
     /// Recorded by profiling as [`Call::gas_hint`] is; in an unprofiled flow,
     /// its static gas.
     pub fn gas_override(mut self, gas: Gas) -> Self {
-        (self.hint, self.exact) = (None, Some(gas));
+        (self.pending.hint, self.pending.exact) = (None, Some(gas));
         self
     }
 
     /// What its settings ask for, built outside a flow: a hint or an
     /// override is its static gas.
     fn into_promise(self) -> Promise {
-        let gas = self.exact.or(self.hint).unwrap_or(Gas::from_gas(0));
-        self.source.build_with_gas(gas)
+        self.pending.build_with_min_gas(Gas::from_gas(0))
     }
 
     /// Skips decoding: resolves to the raw bytes. Only
     /// [`Unreadable::TooLong`] can occur.
     pub fn raw(self) -> Call<Vec<u8>, Raw, S> {
-        Call {
-            source: self.source,
-            max_result_len: self.max_result_len,
-            args_len: self.args_len,
-            args_bound: self.args_bound,
-            result_bound: None,
-            label: self.label,
-            hint: self.hint,
-            exact: self.exact,
-            _marker: PhantomData,
-        }
+        Call::new(Pending { result_bound: None, ..self.pending })
     }
 
     /// Tail call: `return call.forward()` ends the flow and the caller
     /// receives the callee's result. The flow's locks are released before the
     /// call runs. Only valid in `return` / tail position of a flow.
     pub fn forward(self) -> Forwarded<R> {
-        Forwarded { pending: self.into_pending_one(), _marker: PhantomData }
+        Forwarded { pending: self.pending, _marker: PhantomData }
     }
 
     /// Fire and forget: scheduled from the current receipt, and nothing
     /// waits for it.
     pub fn detach(self) {
-        crate::__private::detach(self.into_pending_one());
-    }
-
-    fn into_pending_one(self) -> Pending {
-        Pending {
-            source: self.source,
-            max_result_len: self.max_result_len,
-            args_len: self.args_len,
-            args_bound: self.args_bound,
-            result_bound: self.result_bound,
-            label: self.label,
-            hint: self.hint,
-            exact: self.exact,
-        }
+        crate::__private::detach(self.pending);
     }
 }
 
@@ -375,7 +335,7 @@ impl<R, F, S> From<Call<R, F, S>> for PromiseOrValue<R> {
 
 impl<R, F, S> std::fmt::Debug for Call<R, F, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Call").field("max_result_len", &self.max_result_len).finish_non_exhaustive()
+        f.debug_struct("Call").field("max_result_len", &self.pending.max_result_len).finish_non_exhaustive()
     }
 }
 
@@ -413,21 +373,30 @@ pub struct Forwarded<R> {
 #[doc(hidden)]
 pub struct Pending {
     source: Source,
-    pub(crate) max_result_len: Option<usize>,
-    pub(crate) args_len: Option<usize>,
-    pub(crate) args_bound: Option<usize>,
-    pub(crate) result_bound: Option<usize>,
-    label: Option<(near_sdk::AccountId, &'static str)>,
-    pub(crate) hint: Option<Gas>,
+    /// The call's own `.max_result_len(..)`, else its interface method's.
+    max_result_len: Option<usize>,
+    /// The bounds of the arguments' and the result's types, when
+    /// `#[near_flow::ext]` started the call and they have one.
+    args_bound: Option<usize>,
+    result_bound: Option<usize>,
+    hint: Option<Gas>,
     exact: Option<Gas>,
 }
 
 impl Pending {
     /// `callee method`, for traces.
     pub(crate) fn label(&self) -> String {
-        match &self.label {
-            Some((account, method)) => format!("{account} {method}"),
-            None => "promise".to_owned(),
+        match &self.source {
+            Source::Lazy { callee, method, .. } => format!("{callee} {method}"),
+            Source::Built(_) => "promise".to_owned(),
+        }
+    }
+
+    /// The encoded arguments' length, when `#[near_flow::ext]` encoded them.
+    pub(crate) fn args_len(&self) -> Option<usize> {
+        match &self.source {
+            Source::Lazy { args, .. } => Some(args.len()),
+            Source::Built(_) => None,
         }
     }
 
@@ -532,7 +501,7 @@ impl<R: DecodeWith<F>, F, S> Awaitable for Call<R, F, S> {
     const CALLS: usize = 1;
 
     fn into_pending(self, out: &mut Vec<Pending>) {
-        out.push(self.into_pending_one());
+        out.push(self.pending);
     }
 
     fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output {

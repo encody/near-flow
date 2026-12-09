@@ -48,8 +48,8 @@ mod locks;
 mod tester;
 
 pub use call::{
-    join_at_most, Awaitable, Borsh, Call, CallConfig, CallResult, Configurable, DecodeWith, Forwarded, Join,
-    JoinAtMost, Json, Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
+    join_at_most, Awaitable, Borsh, Call, CallResult, Configurable, DecodeWith, Forwarded, Join, JoinAtMost,
+    Json, Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
 };
 pub use locks::{Locked, Locks};
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]

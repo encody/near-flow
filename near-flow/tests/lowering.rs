@@ -710,7 +710,7 @@ fn underfunded_flow_fails_before_step_zero() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 123.1 Tgas of prepaid gas (123174626789183 gas), got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 123.2 Tgas of prepaid gas (123174626789183 gas), got 20.0 Tgas")]
 fn the_budget_covers_reloading_the_state_with_headroom() {
     // 113.0 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas
     // a byte, as only the entry loads the state (neither resume uses

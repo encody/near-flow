@@ -3,6 +3,12 @@
 // embeds this file through `near_flow_macros::costs!()`. Keep it free of
 // dependencies and of paths outside it.
 
+/// `gas` in Tgas, to the nearest tenth, for messages.
+pub fn tgas(gas: u64) -> String {
+    let tenths = (gas + fees::TGAS / 20) / (fees::TGAS / 10);
+    format!("{}.{} Tgas", tenths / 10, tenths % 10)
+}
+
 /// The protocol's fees and host costs near-flow pays, as of protocol version
 /// 88. `cargo near-flow profile` fails when the sandbox charges others.
 pub mod fees {

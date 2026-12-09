@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, NOTE_LEN, TRACE_ID_LEN};
+use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, MAX_LINE, TRACE_ID_LEN};
 use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapArgs};
 use near_flow::config::costs::messages::{FINALIZE_ARGS_LEN, WRAP_ARGS_LEN};
 use near_flow::drain::InFlight;
@@ -121,7 +121,7 @@ fn the_typed_and_raw_continuations_encode_the_same() {
 #[test]
 fn a_continuation_filled_to_every_bound_is_exactly_its_bound() {
     let b = BoundedString::try_from("abc").unwrap();
-    let (trace, label, note) = ("t".repeat(TRACE_ID_LEN), "l".repeat(LABEL_LEN), "n".repeat(NOTE_LEN));
+    let (trace, label, note) = ("t".repeat(TRACE_ID_LEN), "l".repeat(LABEL_LEN), "n".repeat(MAX_LINE));
     let (typed, _) = both(&3, &b, &trace, &label, &note);
     assert_eq!(borsh::to_vec(&typed).unwrap().len(), Typed::MAX_BORSH_SIZE);
 }
