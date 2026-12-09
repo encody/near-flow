@@ -1,6 +1,6 @@
 # ADR 0003: Carried locals have a bounded size
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-18
 - **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section C (oversized continuations); [ADR 0001](0001-near-flow.md), `Unreadable::Undecodable`, `join_at_most`'s result type and the schema hash
 
@@ -157,3 +157,5 @@ A flow taking `orders: Vec<Order>` and carrying it can take `orders: BoundedVec<
 2. near-flow: implement the trait for its own types, `Undecodable { len }`, bounded `for` buffers and `join_at_most` results, `stash`'s bound, the opt-out.
 3. `Continuation<V, CALLS, LABELS, NOTES>` and near-flow's other messages derive their bounds; trace fields in every build, with `trace_labels` and `trace_notes`; the typed and raw views, and the two tests that keep them together; the per-`.await` assertion; the `#[flows(..)]` arguments and `FORMAT_VERSION` in `SCHEMA_HASH`, with the golden test.
 4. ADR 0002's C charges decoding at the continuation's bound when every local is bounded.
+
+1 to 3 shipped in #21, with `Continuation<V, W, LABELS, NOTES>` taking the call count from the awaited type (`Awaitable::MAX_CALLS`). 4, and the runtime check for opted-out locals, are in #22.
