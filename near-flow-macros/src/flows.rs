@@ -20,6 +20,10 @@ struct Args {
     /// A receipt using more than this percentage of its reservation is
     /// reported, in production too.
     report_gas_above_percent: u8,
+    /// The most calls an `.await` labels in traces, and notes a continuation
+    /// carries. Every build reserves room for them.
+    trace_labels: u8,
+    trace_notes: u8,
     /// Every argument but [`UNHASHED_ARGS`], as `key = value` sorted by
     /// key: they are part of `SCHEMA_HASH`, but not their order or how a
     /// number is written.
@@ -27,7 +31,8 @@ struct Args {
 }
 
 const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `unprofiled`, \
-                             `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>` or `schema_version = <n>`";
+                             `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>`, \
+                             `trace_labels = <n>`, `trace_notes = <n>` or `schema_version = <n>`";
 
 /// `#[flows(max_result_len = N, unprofiled, warn_prepaid_gas_above = T,
 /// report_gas_above_percent = P, schema_version = N)]`, all
@@ -41,6 +46,8 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             crate::gas::tgas(500 * crate::gas::TGAS),
         ),
         report_gas_above_percent: 90,
+        trace_labels: 8,
+        trace_notes: 4,
         text: String::new(),
     };
     let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
@@ -87,6 +94,14 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                     lit.span(),
                     "near-flow: `report_gas_above_percent` is a percentage, 1 to 100",
                 ));
+            }
+        } else if key == "trace_labels" || key == "trace_notes" {
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            let n: u8 = lit.base10_parse()?;
+            if key == "trace_labels" {
+                args.trace_labels = n;
+            } else {
+                args.trace_notes = n;
             }
         } else if key == "schema_version" {
             // Only checked here: like the other arguments, it reaches
@@ -308,6 +323,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
 struct FlowSig {
     params: Vec<Param>,
+    /// Parameters marked `#[flow(unbounded)]`.
+    unbounded: Vec<String>,
     /// Parameters as written for the entry method (minus `mut`).
     entry_params: Vec<TokenStream>,
     ret: Type,
@@ -325,6 +342,7 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
     }
     let mut params = Vec::new();
     let mut entry_params = Vec::new();
+    let mut unbounded = Vec::new();
     let mut inputs = sig.inputs.iter();
     match inputs.next() {
         Some(FnArg::Receiver(r)) if r.reference.is_some() && r.mutability.is_some() => {}
@@ -357,7 +375,18 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
             mutable: pi.mutability.is_some(),
             ty: (*pt.ty).clone(),
         });
-        let attrs = &pt.attrs;
+        let mut marked = false;
+        let mut attrs = Vec::new();
+        for a in &pt.attrs {
+            if is_unbounded(a)? {
+                marked = true;
+            } else {
+                attrs.push(a);
+            }
+        }
+        if marked {
+            unbounded.push(pi.ident.to_string());
+        }
         let ident = &pi.ident;
         let ty = &pt.ty;
         entry_params.push(quote!(#(#attrs)* #ident: #ty));
@@ -370,7 +399,119 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
         Some((ok, err)) => (ok, Some(err)),
         None => (ret.clone(), None),
     };
-    Ok(FlowSig { params, entry_params, ret, ok_ty, err_ty })
+    Ok(FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty })
+}
+
+/// Whether `a` is `#[flow(unbounded)]`, the only `#[flow(..)]` a parameter
+/// or `let` may carry: any other is an error here, not rustc's "cannot find
+/// attribute `flow`".
+fn is_unbounded(a: &syn::Attribute) -> syn::Result<bool> {
+    if !a.path().is_ident("flow") {
+        return Ok(false);
+    }
+    match a.parse_args::<syn::Ident>() {
+        Ok(i) if i == "unbounded" => Ok(true),
+        _ => Err(syn::Error::new(
+            a.span(),
+            "near-flow: on a parameter or `let`, `#[flow(..)]` is `#[flow(unbounded)]`; \
+             `unprofiled` and `min_prepaid_gas` go on the flow",
+        )),
+    }
+}
+
+/// `#[flow(unbounded)]` applies to a name: one bound more than once in the
+/// flow (shadowed, or in another branch) would opt out every binding of it,
+/// so it is refused.
+fn check_unbounded_names(
+    params: &[Param],
+    block: &syn::Block,
+    unbounded: &std::collections::HashSet<String>,
+) -> syn::Result<()> {
+    struct Count<'a>(
+        &'a std::collections::HashSet<String>,
+        std::collections::HashMap<String, Vec<proc_macro2::Span>>,
+    );
+    impl<'ast> syn::visit::Visit<'ast> for Count<'_> {
+        fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+            let name = p.ident.to_string();
+            if self.0.contains(&name) {
+                self.1.entry(name).or_default().push(p.ident.span());
+            }
+            syn::visit::visit_pat_ident(self, p);
+        }
+        // Not the flow's locals: they are never carried.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut count = Count(unbounded, Default::default());
+    for p in params.iter().filter(|p| unbounded.contains(&p.ident.to_string())) {
+        count.1.entry(p.ident.to_string()).or_default().push(p.ident.span());
+    }
+    syn::visit::Visit::visit_block(&mut count, block);
+    let mut errors = Vec::new();
+    for (name, spans) in count.1.iter().filter(|(_, s)| s.len() > 1) {
+        errors.push(syn::Error::new(
+            spans[1],
+            format!(
+                "near-flow: `{name}` is marked `#[flow(unbounded)]` and bound {} times in this flow; the mark \
+                 applies to every `{name}`, so give the unbounded one its own name",
+                spans.len()
+            ),
+        ));
+    }
+    crate::analysis::combine(errors)
+}
+
+/// Removes `#[flow(unbounded)]` from the body's `let`s, returning the names
+/// they bind.
+fn take_unbounded_lets(block: &mut syn::Block) -> syn::Result<Vec<String>> {
+    struct Strip(Vec<String>, Vec<syn::Error>);
+    impl syn::visit_mut::VisitMut for Strip {
+        // A closure's or nested item's locals are never carried: a mark
+        // there would opt out the flow's own local of that name.
+        fn visit_expr_closure_mut(&mut self, c: &mut syn::ExprClosure) {
+            syn::visit::Visit::visit_expr(&mut Nested(&mut self.1), &c.body);
+        }
+        fn visit_item_mut(&mut self, i: &mut syn::Item) {
+            syn::visit::Visit::visit_item(&mut Nested(&mut self.1), i);
+        }
+        fn visit_local_mut(&mut self, local: &mut syn::Local) {
+            let before = local.attrs.len();
+            local.attrs.retain(|a| match is_unbounded(a) {
+                Ok(marked) => !marked,
+                Err(e) => {
+                    self.1.push(e);
+                    true
+                }
+            });
+            if local.attrs.len() != before {
+                // The names the lowering declares for this `let`.
+                let bound = crate::analysis::pattern_bindings(&local.pat);
+                self.0.extend(bound.into_iter().map(|b| b.ident.to_string()));
+            }
+            syn::visit_mut::visit_local_mut(self, local);
+        }
+    }
+    let mut strip = Strip(Vec::new(), Vec::new());
+    syn::visit_mut::VisitMut::visit_block_mut(&mut strip, block);
+    crate::analysis::combine(strip.1)?;
+    Ok(strip.0)
+}
+
+/// Refuses `#[flow(..)]` on a `let` in a closure or nested item.
+struct Nested<'a>(&'a mut Vec<syn::Error>);
+
+impl<'ast> syn::visit::Visit<'ast> for Nested<'_> {
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        for a in local.attrs.iter().filter(|a| a.path().is_ident("flow")) {
+            self.0.push(syn::Error::new(
+                a.span(),
+                "near-flow: `#[flow(unbounded)]` marks the flow's own locals; a closure's or nested \
+                 item's are never carried",
+            ));
+        }
+        syn::visit::visit_local(self, local);
+    }
 }
 
 /// `Result<T, E>` (by last path segment) → `(T, E)`.
@@ -475,13 +616,13 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
 fn expand_flow(
     mut f: ImplItemFn,
     args: &Args,
-    opts: &FlowOpts,
+    flow_opts: &FlowOpts,
     lockfile: Option<&near_flow_profile::Lockfile>,
     schema_base: &str,
     self_ty: &Type,
 ) -> syn::Result<(Vec<ImplItem>, TokenStream)> {
-    let (cap, unprofiled) = (&args.cap, opts.unprofiled);
-    let FlowSig { params, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
+    let (cap, unprofiled) = (&args.cap, flow_opts.unprofiled);
+    let FlowSig { params, unbounded, entry_params, ret, ok_ty, err_ty } = analyze_sig(&f)?;
     for a in &f.attrs {
         if a.path().is_ident("result_serializer") {
             return Err(syn::Error::new(
@@ -509,7 +650,19 @@ fn expand_flow(
     let meta_path = quote!(Self::#meta_const);
     let rw = Rewriter::new(ok_ty.to_token_stream());
     let prefix = format!("__FLOW_{upper}_");
-    let lowered = lower(&params, &f.block, &rw, &meta_path, cap, &prefix)?;
+    let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
+    let mut block = f.block.clone();
+    unbounded.extend(take_unbounded_lets(&mut block)?);
+    check_unbounded_names(&params, &block, &unbounded)?;
+    let opts = crate::lower::Options {
+        meta: &meta_path,
+        cap,
+        prefix: &prefix,
+        trace_labels: args.trace_labels,
+        trace_notes: args.trace_notes,
+        unbounded: &unbounded,
+    };
+    let lowered = lower(&params, &block, &rw, &opts)?;
     let name_str = name.to_string();
     // Without a lockfile, every site is a gap, as with an empty one. An
     // unprofiled flow has no gaps: it is planned from the defaults.
@@ -535,7 +688,7 @@ fn expand_flow(
     let step_gas = gas.step_gas(&names);
     let budget = gas.budget(&names);
     // An unprofiled flow's declared minimum raises its budget, never lowers it.
-    let budget = match &opts.min_prepaid_gas {
+    let budget = match &flow_opts.min_prepaid_gas {
         Some(min) => {
             let min = as_gas(&min.to_token_stream());
             quote!(::near_flow::__private::gas_max(#budget, #min))
@@ -618,7 +771,8 @@ fn expand_flow(
         )
     };
 
-    let report_gas_above_percent = args.report_gas_above_percent;
+    let (report_gas_above_percent, trace_labels, trace_notes) =
+        (args.report_gas_above_percent, args.trace_labels, args.trace_notes);
     let entry_location = crate::analysis::location(f.sig.ident.span());
     let step_locations = lowered.segments.iter().map(|s| s.location.clone().unwrap_or_default());
     let exits = rw.exits.borrow().clone();
@@ -693,6 +847,8 @@ fn expand_flow(
             bounds: &[#(#bound_labels),*],
             report_gas_above_percent: #report_gas_above_percent,
             unprofiled: #unprofiled,
+            trace_labels: #trace_labels,
+            trace_notes: #trace_notes,
         };
 
         #return_check
@@ -832,7 +988,16 @@ mod tests {
         let f: syn::ImplItemFn = syn::parse_str(&format!("{}{f}", "\n".repeat(offset))).unwrap();
         let sig = super::analyze_sig(&f).unwrap();
         let rw = super::Rewriter::new(quote::ToTokens::to_token_stream(&sig.ok_ty));
-        super::lower(&sig.params, &f.block, &rw, &quote!(M), &quote!(None), "P_").unwrap()
+        let (meta, cap, unbounded) = (quote!(M), quote!(None), std::collections::HashSet::new());
+        let opts = crate::lower::Options {
+            meta: &meta,
+            cap: &cap,
+            prefix: "P_",
+            trace_labels: 8,
+            trace_notes: 4,
+            unbounded: &unbounded,
+        };
+        super::lower(&sig.params, &f.block, &rw, &opts).unwrap()
     }
 
     /// The lockfile keys a step's code: moving the flow in its file, as an
@@ -917,6 +1082,43 @@ mod tests {
         let out =
             super::gated(&quote!(#[cfg(feature = "x")]), quote! { fn a() {} fn b() {} const C: u64 = 1; });
         assert_eq!(out.to_string().matches("cfg").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn an_unbounded_name_bound_twice_is_refused() {
+        let err = expand_err(quote! {
+            #[flow(unbounded)] let s = String::new();
+            let _ = X::at(&t).go().await;
+            if a > 1 { let s = 1u8; }
+            Ok(a)
+        });
+        assert!(err.contains("`s` is marked `#[flow(unbounded)]` and bound 2 times"), "{err}");
+        let fine = expand_err(
+            quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; Ok(a) },
+        );
+        assert!(!fine.contains("bound"), "{fine}");
+        let closure = expand_err(quote! {
+            #[flow(unbounded)] let s = String::new();
+            let _ = X::at(&t).go().await;
+            let n = [1u8].iter().map(|s| *s).count();
+            Ok(a + n as u64)
+        });
+        assert!(!closure.contains("bound"), "a closure's `s` isn't the flow's: {closure}");
+        let marked_in_closure = expand_err(quote! {
+            let s = String::new();
+            let _ = X::at(&t).go().await;
+            let f = || { #[flow(unbounded)] let s = 1u8; s };
+            Ok(a + s.len() as u64 + f() as u64)
+        });
+        assert!(marked_in_closure.contains("marks the flow's own locals"), "{marked_in_closure}");
+    }
+
+    #[test]
+    fn a_local_takes_only_flow_unbounded() {
+        for attr in [quote!(#[flow(unbouned)]), quote!(#[flow(unprofiled)]), quote!(#[flow(unbounded, x)])] {
+            let err = expand_err(quote! { #attr let s = String::new(); let _ = X::at(&t).go().await; Ok(a) });
+            assert!(err.contains("`#[flow(..)]` is `#[flow(unbounded)]`"), "{attr}: {err}");
+        }
     }
 
     #[test]

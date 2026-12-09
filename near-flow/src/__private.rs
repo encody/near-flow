@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
+use borsh_bounded::MaxBorshSize;
 use near_sdk::{env, GasWeight, NearToken, Promise, PromiseError, PromiseOrValue};
 
 pub use borsh;
@@ -18,8 +19,15 @@ use crate::config;
 
 /// A suspended flow: which step to run next and the locals that live across
 /// the `.await`, one Borsh blob each.
-#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Continuation {
+///
+/// The one layout of the message: [`Continuation`] is it as written and
+/// read, and [`bound::Continuation`] the same struct with each field's type
+/// bounded, from which its largest encoding is derived (ADR 0003), so the
+/// two can't drift apart.
+#[derive(
+    BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, Default, PartialEq, Eq, MaxBorshSize,
+)]
+pub struct ContinuationOf<Vars, Caps, Trace, Labels, Notes> {
     /// The flow's id, or 0 if it has none yet (one is allocated when the
     /// flow first acquires a lock or awaits).
     pub flow: u64,
@@ -29,21 +37,136 @@ pub struct Continuation {
     /// Static gas of this step's resume receipt: the step and the most
     /// expensive path after it, given the iterations its loops have left.
     pub reserve: u64,
-    pub vars: Vec<Vec<u8>>,
+    pub vars: Vars,
     /// Length cap for each awaited call's result, in order.
-    pub caps: Vec<u32>,
+    pub caps: Caps,
     /// Trace id (`trace` feature only; empty otherwise).
-    pub trace: String,
-    /// Callee and method of each awaited call, for the trace (`trace`
-    /// feature only).
-    pub labels: Vec<String>,
+    pub trace: Trace,
+    /// Callee and method of the first awaited calls, for the trace (`trace`
+    /// feature only); the results' count says how many more there are.
+    pub labels: Labels,
     /// What the previous step learned after its own code ran, for the
-    /// resume's first trace line (`trace` feature only).
-    pub notes: Vec<String>,
+    /// resume's first line.
+    pub notes: Notes,
+    /// Notes past the most a continuation carries.
+    pub dropped_notes: u16,
+}
+
+/// A continuation as written and read.
+pub type Continuation = ContinuationOf<Vec<Vec<u8>>, Vec<u32>, String, Vec<String>, Vec<String>>;
+
+/// The continuation's largest encoding, derived from its type (ADR 0003):
+/// [`Continuation`]'s layout, with every field bounded. `V` is the carried
+/// locals, `W` what the step awaits; `LABELS` and `NOTES` are the contract's
+/// `trace_labels` and `trace_notes`.
+pub mod bound {
+    use std::marker::PhantomData;
+
+    use borsh::BorshSerialize;
+    use borsh_bounded::{BoundedString, BoundedVec, MaxBorshSize};
+
+    use crate::call::Awaitable;
+
+    /// The longest trace id: a 32-byte seed in base58.
+    pub const TRACE_ID_LEN: usize = 44;
+    /// A label: the callee's account id, a space, its method cut to 64 bytes.
+    pub const LABEL_LEN: usize = 64 + 1 + 64;
+    /// A note: at most one trace line.
+    pub const NOTE_LEN: usize = super::MAX_TRACE_LINE;
+
+    /// [`super::ContinuationOf`] with every field bounded: `V` is the carried
+    /// locals, `W` what the step awaits.
+    pub type Continuation<V, W, const LABELS: usize, const NOTES: usize> = super::ContinuationOf<
+        V,
+        Caps<W>,
+        BoundedString<TRACE_ID_LEN>,
+        Labels<W, LABELS>,
+        BoundedVec<BoundedString<NOTE_LEN>, NOTES>,
+    >;
+
+    /// One result cap per call `W` makes.
+    pub struct Caps<W>(pub Vec<u32>, pub PhantomData<W>);
+
+    impl<W: Awaitable> MaxBorshSize for Caps<W> {
+        const MAX_BORSH_SIZE: usize = 4 + 4 * W::MAX_CALLS;
+    }
+
+    impl<W> BorshSerialize for Caps<W> {
+        fn serialize<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            self.0.serialize(w)
+        }
+    }
+
+    /// Labels for the first `LABELS` of the calls `W` makes.
+    pub struct Labels<W, const LABELS: usize>(pub Vec<String>, pub PhantomData<W>);
+
+    impl<W: Awaitable, const LABELS: usize> MaxBorshSize for Labels<W, LABELS> {
+        const MAX_BORSH_SIZE: usize = {
+            let n = if W::MAX_CALLS < LABELS { W::MAX_CALLS } else { LABELS };
+            4 + n * (4 + LABEL_LEN)
+        };
+    }
+
+    impl<W, const LABELS: usize> BorshSerialize for Labels<W, LABELS> {
+        fn serialize<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            self.0.serialize(w)
+        }
+    }
+
+    /// Carried locals as the continuation stores them: their count, then one
+    /// length-prefixed Borsh blob each. `L` is `(&A, (&B, ()))`.
+    pub struct Carried<L>(pub L);
+
+    pub trait CarriedList {
+        const COUNT: usize;
+        const MAX: usize;
+        fn write_blobs<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()>;
+    }
+
+    impl CarriedList for () {
+        const COUNT: usize = 0;
+        const MAX: usize = 0;
+        fn write_blobs<Wr: borsh::io::Write>(&self, _: &mut Wr) -> borsh::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<H: MaxBorshSize + BorshSerialize, T: CarriedList> CarriedList for (&H, T) {
+        const COUNT: usize = 1 + T::COUNT;
+        const MAX: usize = (4usize + H::MAX_BORSH_SIZE).saturating_add(T::MAX);
+        fn write_blobs<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            borsh::to_vec(self.0)?.serialize(w)?;
+            self.1.write_blobs(w)
+        }
+    }
+
+    impl<L: CarriedList> MaxBorshSize for Carried<L> {
+        const MAX_BORSH_SIZE: usize = 4usize.saturating_add(L::MAX);
+    }
+
+    impl<L: CarriedList> BorshSerialize for Carried<L> {
+        fn serialize<Wr: borsh::io::Write>(&self, w: &mut Wr) -> borsh::io::Result<()> {
+            (L::COUNT as u32).serialize(w)?;
+            self.0.write_blobs(w)
+        }
+    }
+
+    /// Fails the build when the continuation an `.await` writes could be
+    /// longer than the cap.
+    pub fn fits<W: Awaitable, L: CarriedList, const LABELS: usize, const NOTES: usize>(_: &W, _: &L) {
+        const {
+            assert!(
+                <Continuation<Carried<L>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE
+                    <= crate::config::MAX_CONTINUATION_LEN,
+                "near-flow: what this `.await` carries can be longer than the continuation's cap \
+                 (`near_flow::config::MAX_CONTINUATION_LEN`): carry smaller values, or lower the bounds in their types"
+            )
+        };
+    }
 }
 
 /// Arguments of a finalizer.
-#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq, MaxBorshSize)]
 pub struct FinalizeArgs {
     pub flow: u64,
     /// The step whose resume receipt this finalizer follows.
@@ -52,16 +175,16 @@ pub struct FinalizeArgs {
     /// to the caller.
     pub outermost: bool,
     /// Trace id (`trace` feature only).
-    pub trace: String,
+    pub trace: borsh_bounded::BoundedString<{ bound::TRACE_ID_LEN }>,
 }
 
 /// Arguments of `__flow_wrap`.
-#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema, Clone, Debug, PartialEq, Eq, MaxBorshSize)]
 pub struct WrapArgs {
     /// Index of the `.forward()` in the flow's exit table.
     pub exit: u16,
     /// Trace line prefix (`trace` feature only).
-    pub trace_prefix: String,
+    pub trace_prefix: borsh_bounded::BoundedString<MAX_TRACE_LINE>,
 }
 
 /// Exit index meaning "a resume step panicked".
@@ -121,9 +244,9 @@ pub fn forwarding<R>(call: Pending, exit: u16) -> Exit<R> {
 }
 
 /// The first `n` items in reverse, so `pop` yields them in order.
-pub fn bounded_items<I: IntoIterator>(items: I, n: u64) -> Vec<I::Item> {
-    let mut items: Vec<I::Item> = items.into_iter().take(usize::try_from(n).unwrap_or(usize::MAX)).collect();
-    items.reverse();
+pub fn bounded_items<I: IntoIterator, const N: usize>(items: I) -> borsh_bounded::BoundedVec<I::Item, N> {
+    let mut items = borsh_bounded::BoundedVec::truncating(items);
+    items.as_mut_slice().reverse();
     items
 }
 
@@ -356,6 +479,10 @@ pub struct FlowMeta {
     /// are built with their own settings, unchecked, resume receipts share
     /// unused gas with them, and nothing is logged for profiling.
     pub unprofiled: bool,
+    /// The most calls an `.await` labels, and notes a continuation carries
+    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
+    pub trace_labels: u8,
+    pub trace_notes: u8,
 }
 
 impl FlowMeta {
@@ -404,6 +531,9 @@ impl FlowMeta {
     ) -> Continuation {
         let flow = current_flow_or_allocate();
         crate::drain::record_step(flow, self.name);
+        let mut labels = calls.labels;
+        cap_strings(&mut labels, self.trace_labels, bound::LABEL_LEN);
+        let (notes, dropped_notes) = self.cap_notes(take_notes());
         Continuation {
             flow,
             step,
@@ -412,9 +542,17 @@ impl FlowMeta {
             vars,
             caps: calls.caps,
             trace: current_trace(),
-            labels: calls.labels,
-            notes: take_notes(),
+            labels,
+            notes,
+            dropped_notes,
         }
+    }
+
+    /// At most `trace_notes` notes, each at most a trace line; how many were
+    /// dropped.
+    fn cap_notes(&self, mut notes: Vec<String>) -> (Vec<String>, u16) {
+        let dropped = cap_strings(&mut notes, self.trace_notes, bound::NOTE_LEN);
+        (notes, dropped.min(u16::MAX as usize) as u16)
     }
 
     /// The exit at `index`, as `kind at file:line`.
@@ -468,11 +606,17 @@ impl<T: BorshDeserialize> Witness<T> {
 
 /// Serializes a captured local and forgets it: it continues to exist only in
 /// the continuation (and is dropped when the next step restores and ends it).
+/// Also a local marked `#[flow(unbounded)]`.
 pub fn stash<T: BorshSerialize>(value: T) -> Vec<u8> {
     let bytes = borsh::to_vec(&value)
         .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize captured local"));
     std::mem::forget(value);
     bytes
+}
+
+/// [`stash`] for a local carried across an `.await`, which needs a bound.
+pub fn stash_carried<T: BorshSerialize + borsh_bounded::MaxBorshSize>(value: T) -> Vec<u8> {
+    stash(value)
 }
 
 /// The gas plan reserves for `N` calls at this `.await`.
@@ -849,14 +993,24 @@ const MAX_TRACE_LINE: usize = 512;
 
 fn log_trace(mut line: String) {
     if line.len() > MAX_TRACE_LINE {
-        let mut end = MAX_TRACE_LINE - 3;
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        line.truncate(end);
+        cut(&mut line, MAX_TRACE_LINE - 3);
         line.push_str("...");
     }
     env::log_str(&line);
+}
+
+/// `s` cut to at most `len` bytes, at a character boundary.
+fn cut(s: &mut String, len: usize) {
+    s.truncate(s.floor_char_boundary(len));
+}
+
+/// Keeps the first `count` of `items`, each cut to `len` bytes; how many were
+/// dropped.
+fn cap_strings(items: &mut Vec<String>, count: u8, len: usize) -> usize {
+    let dropped = items.len().saturating_sub(count as usize);
+    items.truncate(count as usize);
+    items.iter_mut().for_each(|s| cut(s, len));
+    dropped
 }
 
 fn tgas(gas: near_sdk::Gas) -> String {
@@ -884,23 +1038,36 @@ pub fn trace_start(meta: &FlowMeta) -> String {
     id
 }
 
+/// A continuation's notes, and how many were dropped, joined with `; `.
+fn notes_text(cont: &Continuation) -> String {
+    let mut notes = cont.notes.join("; ");
+    if cont.dropped_notes > 0 {
+        if !notes.is_empty() {
+            notes.push_str("; ");
+        }
+        notes.push_str(&format!("{} more notes dropped", cont.dropped_notes));
+    }
+    notes
+}
+
 /// A resume receipt's trace line, written before the step's code runs.
 pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult]) {
     if PROFILE {
         log_step_tag(meta, "resume", cont.step);
     }
     if !TRACE {
-        if !cont.notes.is_empty() {
-            log_trace(notes_line(meta, "", cont.flow, &cont.notes));
+        if !cont.notes.is_empty() || cont.dropped_notes > 0 {
+            log_trace(format!("{}{}", flow_prefix(meta, "", cont.flow), notes_text(cont)));
         }
         return;
     }
     let at = meta.steps.get(cont.step as usize).copied().unwrap_or("");
-    let calls: Vec<String> = results
+    // Only the first calls are labelled; the rest are counted.
+    let shown = cont.labels.len().min(results.len());
+    let mut calls: Vec<String> = results
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let label = cont.labels.get(i).map(String::as_str).unwrap_or("call");
+        .zip(&cont.labels)
+        .map(|(r, label)| {
             let status = match r {
                 RawResult::Successful(_) => "committed",
                 RawResult::Failed => "reverted",
@@ -909,8 +1076,14 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
             format!("{label} {status}")
         })
         .collect();
+    if results.len() > shown {
+        calls.push(format!("+{} more", results.len() - shown));
+    }
     // Notes before the call list, so that the line's length cap cuts labels first.
-    let notes: String = cont.notes.iter().map(|n| format!("{n}; ")).collect();
+    let mut notes = notes_text(cont);
+    if !notes.is_empty() {
+        notes.push_str("; ");
+    }
     log_trace(format!(
         "{}step {} at {}, {notes}{}, {}",
         prefix(meta, &cont.trace),
@@ -960,18 +1133,16 @@ fn flow_prefix(meta: &FlowMeta, trace: &str, flow: u64) -> String {
     }
 }
 
-/// One line carrying a flow's notes.
-fn notes_line(meta: &FlowMeta, trace: &str, flow: u64, notes: &[String]) -> String {
-    format!("{}{}", flow_prefix(meta, trace, flow), notes.join("; "))
-}
-
 /// Schedules `__flow_note` for notes still pending as the flow ends.
 fn send_notes(meta: &FlowMeta, flow: u64) {
     let notes = take_notes();
     if !notes.is_empty() {
         // The step has ended, so its trace id is the ended step's.
-        let line = with_ended_step(|s| notes_line(meta, &s.trace, flow, &notes))
-            .unwrap_or_else(|| notes_line(meta, "", flow, &notes));
+        let text = notes.join("; ");
+        let trace = with_ended_step(|s| s.trace.clone()).unwrap_or_default();
+        let mut line = format!("{}{text}", flow_prefix(meta, &trace, flow));
+        // One trace line, as `__flow_note` logs it, which bounds its arguments.
+        cut(&mut line, MAX_TRACE_LINE);
         own_call("__flow_note", line.into_bytes(), config::NOTE_GAS, 0).detach();
     }
 }
@@ -1107,8 +1278,12 @@ fn schedule_step(
         with_ended_step(|s| log_schedule(s, Some(next.step), &calls, None));
     }
     let gas = meta.gas.get(next.step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
-    let finalize_args =
-        FinalizeArgs { flow: next.flow, step: next.step, outermost, trace: next.trace.clone() };
+    let finalize_args = FinalizeArgs {
+        flow: next.flow,
+        step: next.step,
+        outermost,
+        trace: borsh_bounded::BoundedString::truncating(&next.trace),
+    };
     let finalize_args = borsh::to_vec(&finalize_args).unwrap();
     // The outermost finalizer may create `__flow_reject`.
     let reject = config::REJECT_GAS.as_gas() + config::RECEIPT_GAS.as_gas();
@@ -1134,9 +1309,13 @@ fn schedule_step(
             + next.reserve
             + finalize_gas;
         report_usage(meta, r, children, config::fees::RETURN);
-        let notes = take_notes();
-        if !notes.is_empty() {
-            next.notes.extend(notes);
+        let added = take_notes();
+        if !added.is_empty() {
+            let mut notes = std::mem::take(&mut next.notes);
+            notes.extend(added);
+            let (notes, dropped) = meta.cap_notes(notes);
+            next.notes = notes;
+            next.dropped_notes = next.dropped_notes.saturating_add(dropped);
             resume_args = encode(&next);
         }
     }
@@ -1276,6 +1455,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             } else {
                 String::new()
             };
+            let trace_prefix = borsh_bounded::BoundedString::truncating_owned(trace_prefix);
             let args = borsh::to_vec(&WrapArgs { exit, trace_prefix }).unwrap();
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());
@@ -1371,7 +1551,8 @@ pub fn wrap() {
         env::log_str("near-flow-profile: - - wrap 0");
     }
     let args = env::input().and_then(|b| WrapArgs::try_from_slice(&b).ok());
-    let (exit, trace_prefix) = args.map(|a| (a.exit, a.trace_prefix)).unwrap_or((0, String::new()));
+    let (exit, trace_prefix) =
+        args.map(|a| (a.exit, a.trace_prefix.into_inner())).unwrap_or((0, String::new()));
     let outcome = match env::promise_result_checked(0, usize::MAX) {
         Ok(value) => FlowOutcome::Done { value, exit },
         Err(_) => FlowOutcome::Failed { error: b"near-flow: the forwarded call reverted".to_vec(), exit },

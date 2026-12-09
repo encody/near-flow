@@ -81,7 +81,7 @@ fn unexpected_return_value_still_counts_as_committed() {
     // withdrawal is kept.
     let mut t = setup(100);
     let run = t.start(|c| c.withdraw(token(), U128(60)));
-    run.resolve_unreadable(0, Unreadable::Undecodable { raw: b"not json".to_vec() });
+    run.resolve_unreadable(0, Unreadable::Undecodable { len: 8 });
     t.settle();
     assert_eq!(run.result::<U128>(), Some(U128(60)));
     assert_eq!(balance(&t), 40);

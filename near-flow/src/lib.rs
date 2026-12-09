@@ -57,6 +57,12 @@ pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
 
 pub use near_flow_macros::{ext, flows};
 
+#[doc(hidden)]
+pub use borsh_bounded;
+/// Types with a maximum Borsh size, which locals carried across an `.await`
+/// need (ADR 0003).
+pub use borsh_bounded::{BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, TooLong};
+
 /// The version of the encoding near-flow uses for continuations and its other
 /// messages. Part of every flow's schema hash, so a near-flow upgrade that
 /// changes it rejects continuations written before.
@@ -113,8 +119,9 @@ macro_rules! gas_override {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, join_at_most, Call, CallResult, Join, JoinAtMost, Locked, Locks, PromiseExt,
-        Reverted, Unreadable, ONE_YOCTO,
+        ext, flows, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
+        CallResult, Join, JoinAtMost, Locked, Locks, MaxBorshSize, PromiseExt, Reverted, Unreadable,
+        ONE_YOCTO,
     };
 }
 
@@ -155,3 +162,85 @@ mod exports {
         crate::__private::wrap();
     }
 }
+
+/// Locals carried across an `.await` need a maximum Borsh size: a `String`
+/// doesn't compile,
+///
+/// ```compile_fail,E0277
+/// use near_flow::prelude::*;
+/// use near_sdk::{near, AccountId, PanicOnDefault};
+///
+/// #[near_flow::ext(ext_svc)]
+/// pub trait Svc {
+///     fn get(&self) -> u64;
+/// }
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(unprofiled)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self, svc: AccountId, note: String) -> String {
+///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         note
+///     }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// while a bounded type, or the explicit opt-out, does:
+///
+/// ```
+/// use near_flow::prelude::*;
+/// use near_sdk::{near, AccountId, PanicOnDefault};
+///
+/// #[near_flow::ext(ext_svc)]
+/// pub trait Svc {
+///     fn get(&self) -> u64;
+/// }
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(unprofiled)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow(unbounded)] other: String) -> String {
+///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         format!("{note}{other}")
+///     }
+/// }
+/// # fn main() {}
+/// ```
+/// and a bound larger than the continuation's cap doesn't compile either:
+///
+/// ```compile_fail,E0080
+/// use near_flow::prelude::*;
+/// use near_sdk::{near, AccountId, PanicOnDefault};
+///
+/// #[near_flow::ext(ext_svc)]
+/// pub trait Svc {
+///     fn get(&self) -> u64;
+/// }
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flows(unprofiled)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self, svc: AccountId, big: BoundedVec<u8, 20000>) -> u64 {
+///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         big.len() as u64
+///     }
+/// }
+/// // The check runs where the flow is compiled for use, as every contract's
+/// // exported methods are.
+/// fn main() { let _: fn(&mut C, _, _) -> _ = C::f; }
+/// ```
+#[doc(hidden)]
+pub mod carried_locals_need_a_bound {}

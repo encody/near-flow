@@ -11,6 +11,17 @@ pub trait Token {
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
+/// Derives its bound through near-flow's re-export, with no dependency on
+/// `borsh-bounded`.
+#[near(serializers = [borsh])]
+#[derive(MaxBorshSize)]
+pub struct Reading {
+    pub token: AccountId,
+    pub amount: U128,
+}
+
+const _: () = assert!(<Reading as MaxBorshSize>::MAX_BORSH_SIZE == 68 + 16);
+
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
 pub struct Probe {
@@ -52,7 +63,7 @@ impl Probe {
         &mut self,
         token: AccountId,
         amount: U128,
-        end: String,
+        end: BoundedString<8>,
     ) -> Result<U128, String> {
         self.locks.acquire(&token).map_err(|e| e.to_string())?;
         self.reserved += amount.0;
@@ -66,7 +77,7 @@ impl Probe {
 
         // Committed on `Ok` and `Err`, reverted with a panic.
         self.writes += 1;
-        match end.as_str() {
+        match &*end {
             "panic" => env::panic_str("probe: panicking after the await"),
             "err" => Err("probe: asked to fail".into()),
             _ => held.map_err(|e| e.to_string()),
@@ -112,7 +123,7 @@ impl Probe {
         &mut self,
         token: AccountId,
         accounts: Vec<AccountId>,
-        skip: Vec<AccountId>,
+        skip: BoundedVec<AccountId, 8>,
     ) -> Result<U128, String> {
         let mut total = 0u128;
         #[max_iterations(2)]

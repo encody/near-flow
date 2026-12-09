@@ -33,6 +33,20 @@ pub struct Param {
     pub ty: syn::Type,
 }
 
+/// Per-contract settings the lowering needs.
+pub struct Options<'a> {
+    pub meta: &'a TokenStream,
+    /// The contract's default result length cap (`Option<usize>` tokens).
+    pub cap: &'a TokenStream,
+    /// Prefix of the flow's generated gas constants.
+    pub prefix: &'a str,
+    /// `trace_labels` and `trace_notes`, for the continuation's bound.
+    pub trace_labels: u8,
+    pub trace_notes: u8,
+    /// Locals and parameters marked `#[flow(unbounded)]`.
+    pub unbounded: &'a HashSet<String>,
+}
+
 #[derive(Clone)]
 struct Var {
     ident: Ident,
@@ -40,6 +54,8 @@ struct Var {
     /// Initialized with a `join!` or `join_at_most`, which must be awaited
     /// where it's built.
     join: bool,
+    /// Marked `#[flow(unbounded)]`: carried without a size bound.
+    unbounded: bool,
 }
 
 #[derive(Clone, Default)]
@@ -146,15 +162,11 @@ struct Lowerer<'a> {
     loops: Vec<LoopBuild>,
     /// The loops enclosing the code being lowered, innermost last.
     loop_stack: Vec<usize>,
-    /// Prefix of the flow's generated gas constants.
-    prefix: &'a str,
     current: u16,
     awaits: usize,
     errors: Vec<syn::Error>,
     rw: &'a Rewriter,
-    meta: &'a TokenStream,
-    /// The contract's default result length cap (`Option<usize>` tokens).
-    cap: &'a TokenStream,
+    opts: &'a Options<'a>,
 }
 
 fn witness(id: usize) -> Ident {
@@ -186,7 +198,8 @@ impl<'a> Lowerer<'a> {
 
     fn declare(&mut self, b: &Binding, scope: &mut Scope) -> usize {
         let id = self.vars.len();
-        self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, join: false });
+        let unbounded = self.opts.unbounded.contains(&b.ident.to_string());
+        self.vars.push(Var { ident: b.ident.clone(), mutable: b.mutable, join: false, unbounded });
         scope.vars.push(id);
         id
     }
@@ -268,6 +281,35 @@ impl<'a> Lowerer<'a> {
     fn stash(&self, inputs: &[usize]) -> TokenStream {
         let names = inputs.iter().map(|&id| &self.vars[id].ident);
         quote!(::std::vec![#(::near_flow::__private::stash(#names)),*])
+    }
+
+    /// [`Self::stash`] across an `.await`: each local needs a size bound
+    /// (spanned at the local) unless it is marked `#[flow(unbounded)]`.
+    fn stash_carried(&self, inputs: &[usize]) -> TokenStream {
+        let stashes = inputs.iter().map(|&id| {
+            let v = &self.vars[id];
+            let name = &v.ident;
+            if v.unbounded {
+                quote!(::near_flow::__private::stash(#name))
+            } else {
+                quote_spanned!(name.span()=> ::near_flow::__private::stash_carried(#name))
+            }
+        });
+        quote!(::std::vec![#(#stashes),*])
+    }
+
+    /// The compile-time check that what an `.await` carries fits the
+    /// continuation's cap; none when a local is unbounded.
+    fn fits(&self, inputs: &[usize], at: Span) -> TokenStream {
+        if inputs.iter().any(|&id| self.vars[id].unbounded) {
+            return TokenStream::new();
+        }
+        let list = inputs.iter().rev().fold(quote!(()), |rest, &id| {
+            let name = &self.vars[id].ident;
+            quote!((&#name, #rest))
+        });
+        let (labels, notes) = (self.opts.trace_labels as usize, self.opts.trace_notes as usize);
+        quote_spanned!(at=> ::near_flow::__private::bound::fits::<_, _, #labels, #notes>(&__flow_call, &#list);)
     }
 
     /// Stashes `inputs` (after binding `value` to `bind`) and jumps to join
@@ -513,7 +555,7 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         }
-        let meta = self.meta;
+        let meta = self.opts.meta;
         let calls_check = match crate::hints::join_at_most_bound(&operand) {
             Some(Err(e)) => {
                 self.errors.push(e);
@@ -535,21 +577,23 @@ impl<'a> Lowerer<'a> {
             }
         };
         let operand = self.rw.rewrite_expr(operand);
-        let step_cost = format_ident!("{}STEP{}", self.prefix, next);
+        let step_cost = format_ident!("{}STEP{}", self.opts.prefix, next);
         let loop_terms = self.loop_stack.iter().map(|&l| {
-            let cost = format_ident!("{}LOOP{}", self.prefix, l);
+            let cost = format_ident!("{}LOOP{}", self.opts.prefix, l);
             let iter = iter_var(l);
             let count = self.loops[l].count.tokens();
             quote!(+ Self::#cost * (#count - #iter))
         });
         let reserve = quote!(Self::#step_cost #(#loop_terms)*);
         let w = await_witness(aw);
-        let stash = self.stash(&captured);
-        let meta = self.meta;
-        let cap = self.cap;
+        let stash = self.stash_carried(&captured);
+        let fits = self.fits(&captured, operand_span);
+        let meta = self.opts.meta;
+        let cap = self.opts.cap;
         let pre = quote_spanned! {operand_span=>
             let __flow_call = ::near_flow::__private::into_awaitable(#operand);
             #calls_check
+            #fits
             #w.bind(&__flow_call);
             let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, #cap);
             return ::near_flow::__private::Exit::Await {
@@ -624,7 +668,13 @@ impl<'a> Lowerer<'a> {
         let count = Count::new(&bound.count);
         let count_tokens = count.tokens();
         self.loops.push(LoopBuild { head: 0, exit: 0, count, body_end: 0 });
-        let (iter, items) = (iter_var(li), format_ident!("__flow_items_{}", li));
+        // The buffer is carried across the loop's `.await`s: a missing bound
+        // on its items points at the iterable.
+        let items_span = match &kind {
+            LoopKind::For(_, iterable) => iterable.span(),
+            _ => span,
+        };
+        let (iter, items) = (iter_var(li), Ident::new(&format!("__flow_items_{li}"), items_span));
 
         let mut rest_live = uses_in_stmts(&rest);
         rest_live.extend(live_out.iter().cloned());
@@ -638,7 +688,7 @@ impl<'a> Lowerer<'a> {
         if let LoopKind::For(_, iterable) = &kind {
             let iterable = self.rw.rewrite_expr(iterable.clone());
             pre.extend(quote! {
-                let mut #items = ::near_flow::__private::bounded_items(#iterable, #count_tokens);
+                let mut #items = ::near_flow::__private::bounded_items::<_, { #count_tokens as usize }>(#iterable);
             });
             let ids = self.declare_all(&[Binding { ident: items.clone(), mutable: true }], &mut loop_scope);
             pre.extend(self.binds(&ids));
@@ -684,7 +734,7 @@ impl<'a> Lowerer<'a> {
 
         let mut body_scope = Scope { vars: head_inputs.clone() };
         let mut code = self.restore(&head_inputs);
-        let meta = self.meta;
+        let meta = self.opts.meta;
         let at = self.bound(format!("loop at {}", crate::analysis::location(span)));
         let reached = quote!(::near_flow::__private::trace_bound(&#meta, #at, #count_tokens););
         // First, so that a loop at its bound never evaluates its condition.
@@ -1081,9 +1131,7 @@ fn run_pass<'a>(
     params: &[Param],
     body: &syn::Block,
     rw: &'a Rewriter,
-    meta: &'a TokenStream,
-    cap: &'a TokenStream,
-    prefix: &'a str,
+    opts: &'a Options<'a>,
     known: Option<HashSet<usize>>,
 ) -> (Lowerer<'a>, Vec<Segment>) {
     let mut l = Lowerer {
@@ -1099,13 +1147,11 @@ fn run_pass<'a>(
         bounds: Vec::new(),
         loops: Vec::new(),
         loop_stack: Vec::new(),
-        prefix,
         current: 0,
         awaits: 0,
         errors: Vec::new(),
         rw,
-        meta,
-        cap,
+        opts,
     };
     let entry = l.alloc_segment();
     rw.segment.set(entry);
@@ -1131,22 +1177,15 @@ fn run_pass<'a>(
     (l, segments)
 }
 
-pub fn lower(
-    params: &[Param],
-    body: &syn::Block,
-    rw: &Rewriter,
-    meta: &TokenStream,
-    cap: &TokenStream,
-    prefix: &str,
-) -> syn::Result<Lowered> {
+pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options) -> syn::Result<Lowered> {
     // Pass 1 finds which locals are captured; pass 2 emits witness bindings
     // for exactly those (binding every local would tie unrelated borrows to
     // the witnesses' lifetimes).
-    let (pass1, _) = run_pass(params, body, rw, meta, cap, prefix, None);
+    let (pass1, _) = run_pass(params, body, rw, opts, None);
     crate::analysis::combine(pass1.errors)?;
     rw.forwards.borrow_mut().clear();
     rw.jumps.borrow_mut().clear();
-    let (l, segments) = run_pass(params, body, rw, meta, cap, prefix, Some(pass1.captured));
+    let (l, segments) = run_pass(params, body, rw, opts, Some(pass1.captured));
     crate::analysis::combine(l.errors.clone())?;
 
     let mut witnesses: Vec<Ident> =

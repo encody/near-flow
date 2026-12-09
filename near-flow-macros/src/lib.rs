@@ -35,6 +35,9 @@ use proc_macro::TokenStream;
 ///   `near_flow::drain::assert_drained()` (see `near_flow::drain`). It
 ///   applies to this impl block only: a contract with several `#[flows]`
 ///   blocks bumps each block whose flows the change affects.
+/// - `trace_labels = <n>`, `trace_notes = <n>` (`u8`s, default 8 and 4): the
+///   most call labels and notes a continuation carries for traces; they
+///   count towards its size bound (ADR 0003).
 ///
 /// Every argument but `unprofiled`, `warn_prepaid_gas_above` and
 /// `report_gas_above_percent` is part of each flow's schema hash, so changing one rejects in-flight
@@ -52,6 +55,10 @@ use proc_macro::TokenStream;
 /// `min_prepaid_gas`, a `Gas` expression the compiler evaluates (a named
 /// constant works), raises the prepaid gas the entry checks for: a floor the
 /// flow may spend past, not a cap.
+///
+/// A local carried across an `.await` must have a bounded encoded size
+/// (ADR 0003). `#[flow(unbounded)]` on a parameter or `let` carries it
+/// without one, at the risk of a continuation over the size cap.
 #[proc_macro_attribute]
 pub fn flows(attr: TokenStream, item: TokenStream) -> TokenStream {
     flows::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()
@@ -75,7 +82,7 @@ pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Bumped whenever a message near-flow encodes (continuations, finalizer and
 /// wrapper arguments, outcomes) changes layout or bounds; part of every
 /// `SCHEMA_HASH`, and checked by near-flow's golden test.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 3;
 
 #[doc(hidden)]
 #[proc_macro]

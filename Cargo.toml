@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "borsh-bounded",
+    "borsh-bounded-derive",
     "near-flow",
     "near-flow-macros",
     "near-flow-profile",
@@ -13,6 +15,8 @@ members = [
 # The sandbox tests download a NEAR sandbox node; run them explicitly with
 # `cargo test -p near-flow-sandbox-tests` (see README).
 default-members = [
+    "borsh-bounded",
+    "borsh-bounded-derive",
     "near-flow",
     "near-flow-macros",
     "near-flow-profile",
@@ -33,6 +37,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 near-sdk = { version = "5.30", default-features = false }
+borsh-bounded = { path = "borsh-bounded", version = "0.1.0" }
 near-flow = { path = "near-flow", version = "0.1.0" }
 near-flow-macros = { path = "near-flow-macros", version = "=0.1.0" }
 near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }

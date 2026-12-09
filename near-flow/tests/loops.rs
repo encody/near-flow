@@ -11,14 +11,17 @@ use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
 
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
-    fn get(&self, key: String) -> u64;
+    fn get(&self, key: Key) -> u64;
 }
+
+/// Carried across `.await`s, so it needs a bound.
+type Key = BoundedString<16>;
 
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
 pub struct Loops {
     log: Vec<String>,
-    queue: Vec<String>,
+    queue: Vec<Key>,
 }
 
 fn val(r: CallResult<u64>) -> u64 {
@@ -28,6 +31,9 @@ fn val(r: CallResult<u64>) -> u64 {
 #[near_flow::flows]
 #[near]
 impl Loops {
+    /// A bound may be any constant expression, `Self`'s constants included.
+    const FIRST: usize = 3;
+
     #[init]
     pub fn new() -> Self {
         Self { log: Vec::new(), queue: Vec::new() }
@@ -35,7 +41,7 @@ impl Loops {
 
     /// Reads each key in turn; keys starting with `skip` are skipped without
     /// an `.await`.
-    pub async fn sum_all(&mut self, svc: AccountId, keys: Vec<String>) -> u64 {
+    pub async fn sum_all(&mut self, svc: AccountId, keys: Vec<Key>) -> u64 {
         let mut total = 0u64;
         #[max_iterations(3)]
         for key in keys {
@@ -50,9 +56,9 @@ impl Loops {
     }
 
     /// The same loop, logging its total afterwards.
-    pub async fn first_three(&mut self, svc: AccountId, keys: Vec<String>) -> u64 {
+    pub async fn first_three(&mut self, svc: AccountId, keys: Vec<Key>) -> u64 {
         let mut total = 0u64;
-        #[max_iterations(3)]
+        #[max_iterations(Self::FIRST)]
         for key in keys {
             total += val(ext_svc::ext_awaitable(svc.clone()).get(key).await);
         }
@@ -63,18 +69,18 @@ impl Loops {
     /// Reads `n`, `n - 1`, .. until a read returns 0.
     pub async fn countdown(&mut self, svc: AccountId, mut n: u64) -> u64 {
         let mut reads = 0u64;
-        #[max_iterations(4)]
+        #[max_iterations(Self::FIRST + 1)]
         while n > 0 {
-            n = val(ext_svc::ext_awaitable(svc.clone()).get(format!("{n}")).await);
+            n = val(ext_svc::ext_awaitable(svc.clone()).get(Key::truncating(&format!("{n}"))).await);
             reads += 1;
         }
         reads
     }
 
     /// The first of the last five keys whose value is over 5.
-    pub async fn find(&mut self, svc: AccountId, keys: Vec<String>) -> String {
+    pub async fn find(&mut self, svc: AccountId, keys: BoundedVec<Key, 8>) -> Key {
         let mut keys = keys;
-        let mut found = String::new();
+        let mut found = Key::new();
         #[max_iterations(5)]
         loop {
             let Some(key) = keys.pop() else { break };
@@ -87,7 +93,7 @@ impl Loops {
     }
 
     /// `while let` over a stack.
-    pub async fn drain_stack(&mut self, svc: AccountId, mut stack: Vec<String>) -> u64 {
+    pub async fn drain_stack(&mut self, svc: AccountId, mut stack: BoundedVec<Key, 8>) -> u64 {
         let mut total = 0;
         #[max_iterations(3)]
         while let Some(key) = stack.pop() {
@@ -101,18 +107,18 @@ impl Loops {
         #[max_iterations(2)]
         while let Some(key) = self.queue.pop() {
             let _ = ext_svc::ext_awaitable(svc.clone()).get(key.clone()).await;
-            self.log.push(key);
+            self.log.push(key.to_string());
         }
     }
 
     /// Nested loops, with a labeled `break` from the inner one.
-    pub async fn grid(&mut self, svc: AccountId, rows: Vec<Vec<String>>) -> u64 {
+    pub async fn grid(&mut self, svc: AccountId, rows: Vec<BoundedVec<Key, 2>>) -> u64 {
         let mut total = 0;
         #[max_iterations(2)]
         'rows: for row in rows {
             #[max_iterations(2)]
             for key in row {
-                if key == "stop" {
+                if &*key == "stop" {
                     break 'rows;
                 }
                 total += val(ext_svc::ext_awaitable(svc.clone()).get(key).await);
@@ -122,14 +128,14 @@ impl Loops {
     }
 
     /// All keys at once.
-    pub async fn read_all(&mut self, svc: AccountId, keys: Vec<String>) -> u64 {
+    pub async fn read_all(&mut self, svc: AccountId, keys: Vec<Key>) -> u64 {
         let results =
             join_at_most::<3, _>(keys.into_iter().map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
         results.into_iter().map(val).sum()
     }
 
     /// Debits before reading, and refunds each read that reverted.
-    pub async fn charge_and_read(&mut self, svc: AccountId, keys: Vec<String>) -> usize {
+    pub async fn charge_and_read(&mut self, svc: AccountId, keys: Vec<Key>) -> usize {
         self.log.push("debit".to_owned());
         let results =
             join_at_most::<3, _>(keys.into_iter().map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
@@ -141,12 +147,12 @@ impl Loops {
         results.len()
     }
 
-    pub fn set_queue(&mut self, queue: Vec<String>) {
+    pub fn set_queue(&mut self, queue: Vec<Key>) {
         self.queue = queue;
     }
 
     pub fn queue(&self) -> Vec<String> {
-        self.queue.clone()
+        self.queue.iter().map(ToString::to_string).collect()
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -158,8 +164,12 @@ fn svc() -> AccountId {
     "svc.near".parse().unwrap()
 }
 
-fn keys(k: &[&str]) -> Vec<String> {
-    k.iter().map(|s| (*s).to_owned()).collect()
+fn keys(k: &[&str]) -> Vec<Key> {
+    k.iter().map(|s| Key::try_from(*s).unwrap()).collect()
+}
+
+fn stack(k: &[&str]) -> BoundedVec<Key, 8> {
+    BoundedVec::try_from(keys(k)).unwrap()
 }
 
 fn tester() -> FlowTester<Loops> {
@@ -249,11 +259,11 @@ fn a_loop_at_its_bound_never_evaluates_its_condition() {
 #[test]
 fn a_plain_loop_stops_at_its_bound() {
     let mut t = tester();
-    let run = t.start(|c| c.find(svc(), keys(&["x", "y", "z"])));
+    let run = t.start(|c| c.find(svc(), stack(&["x", "y", "z"])));
     feed(&mut t, &run, &[1, 9]);
     assert_eq!(run.result::<String>().as_deref(), Some("y"));
 
-    let run = t.start(|c| c.find(svc(), keys(&["a", "b", "c", "d", "e", "f"])));
+    let run = t.start(|c| c.find(svc(), stack(&["a", "b", "c", "d", "e", "f"])));
     feed(&mut t, &run, &[1, 1, 1, 1, 1]);
     assert_eq!(run.result::<String>().as_deref(), Some(""), "stopped after five reads");
 }
@@ -261,7 +271,7 @@ fn a_plain_loop_stops_at_its_bound() {
 #[test]
 fn while_let_loops() {
     let mut t = tester();
-    let run = t.start(|c| c.drain_stack(svc(), keys(&["a", "b"])));
+    let run = t.start(|c| c.drain_stack(svc(), stack(&["a", "b"])));
     feed(&mut t, &run, &[4, 5]);
     assert_eq!(run.result::<u64>(), Some(9));
 }
@@ -269,7 +279,9 @@ fn while_let_loops() {
 #[test]
 fn nested_loops_and_labeled_break() {
     let mut t = tester();
-    let run = t.start(|c| c.grid(svc(), vec![keys(&["a", "b"]), keys(&["c", "stop"])]));
+    let run = t.start(|c| {
+        c.grid(svc(), [["a", "b"], ["c", "stop"]].map(|r| BoundedVec::try_from(keys(&r)).unwrap()).into())
+    });
     feed(&mut t, &run, &[1, 2, 3]);
     assert_eq!(run.result::<u64>(), Some(6));
 }
