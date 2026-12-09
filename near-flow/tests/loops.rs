@@ -31,6 +31,9 @@ fn val(r: CallResult<u64>) -> u64 {
 #[near_flow::flows]
 #[near]
 impl Loops {
+    /// A bound may be any constant expression, `Self`'s constants included.
+    const FIRST: usize = 3;
+
     #[init]
     pub fn new() -> Self {
         Self { log: Vec::new(), queue: Vec::new() }
@@ -55,7 +58,7 @@ impl Loops {
     /// The same loop, logging its total afterwards.
     pub async fn first_three(&mut self, svc: AccountId, keys: Vec<Key>) -> u64 {
         let mut total = 0u64;
-        #[max_iterations(3)]
+        #[max_iterations(Self::FIRST)]
         for key in keys {
             total += val(ext_svc::ext_awaitable(svc.clone()).get(key).await);
         }
@@ -66,7 +69,7 @@ impl Loops {
     /// Reads `n`, `n - 1`, .. until a read returns 0.
     pub async fn countdown(&mut self, svc: AccountId, mut n: u64) -> u64 {
         let mut reads = 0u64;
-        #[max_iterations(4)]
+        #[max_iterations(Self::FIRST + 1)]
         while n > 0 {
             n = val(ext_svc::ext_awaitable(svc.clone()).get(Key::truncating(&format!("{n}"))).await);
             reads += 1;
