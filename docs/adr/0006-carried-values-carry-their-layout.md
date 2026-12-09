@@ -38,7 +38,8 @@ A contract that deploys without `assert_drained` no longer bumps `schema_version
 - **Cost, measured on the example contracts against `main` (release builds; gas profiled with no margin, where two runs of the same build differ by under 1 Ggas per receipt):**
   - Wasm: the exchange contract grew by 445 bytes (0.17%), and the probe by 577 (0.16%).
   - Each finalizer costs 0.48 Ggas (0.1%) more, which is loading the larger code. Calls are unchanged.
-  - A receipt's own code costs one hash of about 22 bytes more at each `.await` and resume. Measured, the probe's receipts rose by 0.04% to 0.14%. The exchange's rose by 0.6 to 28 Ggas (0.05% to 1.6%, 1.0% in total). That spread doesn't follow what the receipts carry, so it comes from how the compiler lays out the larger step functions, not from the check itself.
+  - A receipt's own code costs one hash of about 22 bytes more at each `.await` and resume. By the receipts' gas profiles, that is 0.5 to 1.3 Ggas more Wasm instructions, besides the 0.48 Ggas of loading.
+  - The exchange's profiled bounds rose by up to 28 Ggas (1.6%), but not from code. The worst sample of a few receipts walked more storage trie nodes for the same 7 reads, 11 more in the worst case (2.28 Ggas each cached, 4.56 uncached). How deep a key sits depends on the state around it, including the randomly named accounts the sandbox tests create. near-flow's keys and its reads and writes are the same on both branches. The profiler keeps the worst sample, so variation like this lands in the bounds; the 0.25 Tgas margin floor covers it.
   - The `layout_hash` keys in `flow-gas.lock` changed, since each resume's code now names the layout, so the lockfiles were profiled again.
 
 ## Alternatives considered
