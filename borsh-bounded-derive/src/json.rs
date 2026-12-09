@@ -88,8 +88,9 @@ impl Ctx<'_> {
             Style::Unit => quote!(4usize),
             // A newtype is its one field as written: serde writes `[x]` for
             // two fields with one skipped.
-            Style::Newtype => entries.pop().map(|(_, v)| v).unwrap_or_default(),
-            _ if transparent => entries.pop().map(|(_, v)| v).unwrap_or_default(),
+            // Its field skipped, serde writes `null`.
+            Style::Newtype => entries.pop().map_or(quote!(4usize), |(_, v)| v),
+            _ if transparent => entries.pop().map_or(quote!(4usize), |(_, v)| v),
             Style::Struct => {
                 let terms = entries.into_iter().map(|(key, v)| quote!(#key + #v));
                 quote!(#krate::__private::delimited(&[#(#terms),*]))

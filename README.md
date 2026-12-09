@@ -77,7 +77,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   (`#[flows(max_result_len = N)]`) or per interface method (`#[max_result_len(N)]`), and it is
   lowered to the result type's bound when it has one (`MaxJsonLen`, or `MaxBorshSize` for
   Borsh results). The flow's budget is charged for it, so a call can only lower it
-  (`.max_result_len(N)`). Longer results are `Unreadable::TooLong`, including JSON padded
+  (`.max_result_len(N)`). The planner reads a method's cap and bounds from the call as written
+  in the `.await` (`ext_ft::ext_awaitable(token).ft_balance_of(..)`); a call built elsewhere,
+  in a helper or a `let`, is charged and read at the contract's cap. Longer results are `Unreadable::TooLong`, including JSON padded
   with whitespace.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
   **`join_at_most::<N, _>(calls).await`** to a `BoundedVec<_, N>` of the results of the first `N` calls,
@@ -207,8 +209,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   where they arise, reverting that step. Each receipt reads the length of the contract's
   `STATE`, and one that runs code using `self` (the entry always does) reserves for reading,
   decoding, encoding and writing it at that length plus `#[flows(state_headroom = ..)]` (25%
-  by default); the entry's budget check fails outright, with the state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the release
-  Wasm is larger than the profiled one, since contract loading is charged per byte.
+  by default). The length is the stored state's when the receipt plans: growth after that,
+  the flow's own included, must fit the headroom. The entry's budget check fails outright, with
+  the state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the
+  release Wasm is larger than the profiled one, since contract loading is charged per byte.
 
   A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
   contract calling the flow needs room for its own receipts (`#[flows(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`

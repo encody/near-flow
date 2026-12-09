@@ -2,6 +2,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned, ToTokens};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
 
@@ -286,17 +287,18 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let shared = crate::gas::Shared::from_lock(lockfile.as_ref().map_or(&empty, |l| &l.0));
     // Named for the block's first flow, so blocks of one contract don't clash.
     let first = item.items.iter().find_map(|it| match it {
-        ImplItem::Fn(f) if f.sig.asyncness.is_some() => Some(f.sig.ident.to_string().to_uppercase()),
+        ImplItem::Fn(f) if f.sig.asyncness.is_some() => Some(f.sig.ident.unraw().to_string().to_uppercase()),
         _ => None,
     });
     let contract = Contract {
         lockfile: lockfile.as_ref().map(|l| &l.0),
         shared,
         schema_base,
-        meta: format_ident!("__FLOW_{}_CONTRACT", first.unwrap_or_default()),
+        meta: format_ident!("__FLOW_{}_CONTRACT", first.clone().unwrap_or_default()),
         args,
     };
-    let mut helpers = contract_meta(&contract);
+    // A block without flows has none to share it.
+    let mut helpers = if first.is_some() { contract_meta(&contract) } else { TokenStream::new() };
     let mut new_items = Vec::new();
     let mut errors = Vec::new();
     // Whether any flow here needs `flow-gas.lock`.
@@ -709,7 +711,7 @@ fn expand_flow(
         format!("{} {}", canonical(f.sig.to_token_stream()), canonical(f.block.to_token_stream()));
 
     let name = f.sig.ident.clone();
-    let upper = name.to_string().to_uppercase();
+    let upper = name.unraw().to_string().to_uppercase();
     let meta_const = format_ident!("__FLOW_{}_META", upper);
     let step_fn = format_ident!("__flow_{}_step", name);
     let drive_fn = format_ident!("__flow_{}_drive", name);

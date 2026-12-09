@@ -134,7 +134,7 @@ pub mod bound {
     }
 
     impl<H: MaxBorshSize, T: CarriedTypes> CarriedTypes for (H, T) {
-        const MAX: usize = (4usize + H::MAX_BORSH_SIZE).saturating_add(T::MAX);
+        const MAX: usize = 4usize.saturating_add(H::MAX_BORSH_SIZE).saturating_add(T::MAX);
     }
 
     impl CarriedList for () {
@@ -278,6 +278,10 @@ pub mod bound {
         Size { len, send: len.saturating_mul(prices::RESULT_SEND_BYTE), recv: len.saturating_mul(price) }
     }
 
+    /// A `FlowOutcome`'s bytes besides its value: the variant, the value's
+    /// length and the exit.
+    pub const OUTCOME_HEADER: usize = 1 + 4 + 2;
+
     /// The flow's outcome, which every finalizer above the step that ends it
     /// passes on: the flow's result (JSON, or a forwarded call's in either
     /// encoding) at its type's bound, else at the contract's result cap; or
@@ -286,8 +290,7 @@ pub mod bound {
     /// receipt passing it on.
     pub fn outcome(json: Option<usize>, borsh: Option<usize>, cap: usize) -> Size {
         let value = json.map_or(cap, |j| j.max(borsh.unwrap_or(0)));
-        // `FlowOutcome`'s variant, the value's length and the exit.
-        let len = (1 + 4 + 2 + value.max(MAX_LINE)) as u64;
+        let len = (OUTCOME_HEADER + value.max(MAX_LINE)) as u64;
         Size {
             len,
             send: len.saturating_mul(prices::OUTCOME_SEND_BYTE),
@@ -1818,7 +1821,9 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             let trace_prefix = if TRACE { with_ended_step(|s| prefix(meta, &s.trace)) } else { None };
             let trace_prefix =
                 borsh_bounded::BoundedString::truncating_owned(trace_prefix.unwrap_or_default());
-            let max_len = u32::try_from(charged.len).unwrap_or(u32::MAX);
+            // The forwarded result is the outcome's value.
+            let value_len = charged.len.saturating_sub(bound::OUTCOME_HEADER as u64);
+            let max_len = u32::try_from(value_len).unwrap_or(u32::MAX);
             let args = borsh::to_vec(&WrapArgs { exit, max_len, trace_prefix }).unwrap();
             let wrap_gas = meta.contract.wrap_gas + charged.recv;
             // Built, but created only when dropped: still to come.
