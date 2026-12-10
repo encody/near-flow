@@ -235,8 +235,11 @@ fn parse_flow_opts(attrs: &[syn::Attribute]) -> syn::Result<FlowOpts> {
     Ok(opts)
 }
 
-/// The contract crate's `flow-gas.lock`, if it has one, and its path.
-fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>> {
+/// The contract crate's `flow-gas.lock`, if it has one, and its path. While
+/// profiling, one of another version reads as none (`cargo near-flow
+/// profile` replaces it), but its path is still returned, so the build
+/// tracks it.
+fn load_lockfile() -> syn::Result<Option<(Option<near_flow_profile::Lockfile>, String)>> {
     let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") else { return Ok(None) };
     let path = std::path::Path::new(&dir).join(near_flow_profile::FILE_NAME);
     let text = match std::fs::read_to_string(&path) {
@@ -249,17 +252,24 @@ fn load_lockfile() -> syn::Result<Option<(near_flow_profile::Lockfile, String)>>
             ))
         }
     };
-    let lock = near_flow_profile::Lockfile::parse(&text).map_err(|e| {
-        syn::Error::new(proc_macro2::Span::call_site(), format!("near-flow: {}: {e}", path.display()))
-    })?;
-    Ok(Some((lock, path.display().to_string())))
+    match near_flow_profile::Lockfile::parse(&text) {
+        Ok(lock) => Ok(Some((Some(lock), path.display().to_string()))),
+        Err(e) if e.is_other_version() && near_flow_profile::profiling() => {
+            Ok(Some((None, path.display().to_string())))
+        }
+        Err(e) => Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("near-flow: {}: {e}", path.display()),
+        )),
+    }
 }
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args = parse_args(attr)?;
     // A contract with only unprofiled flows needs no lockfile (ADR 0007 D):
     // one it can't read, stale or of another version, is as good as none.
-    let lockfile = if args.unprofiled { load_lockfile().unwrap_or(None) } else { load_lockfile()? };
+    let loaded = if args.unprofiled { load_lockfile().unwrap_or(None) } else { load_lockfile()? };
+    let lockfile = loaded.as_ref().and_then(|(l, _)| l.as_ref());
     // What every step's schema hash shares: near-flow's format and the
     // `#[flow(..)]` arguments, `schema_version` included (ADR 0005).
     let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);
@@ -284,14 +294,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let self_ty = &*item.self_ty;
     // Without a lockfile, the contract-wide receipts get the defaults.
     let empty = near_flow_profile::Lockfile::new();
-    let shared = crate::gas::Shared::from_lock(lockfile.as_ref().map_or(&empty, |l| &l.0));
+    let shared = crate::gas::Shared::from_lock(lockfile.unwrap_or(&empty));
     // Named for the block's first flow, so blocks of one contract don't clash.
     let first = item.items.iter().find_map(|it| match it {
         ImplItem::Fn(f) if f.sig.asyncness.is_some() => Some(f.sig.ident.unraw().to_string().to_uppercase()),
         _ => None,
     });
     let contract = Contract {
-        lockfile: lockfile.as_ref().map(|l| &l.0),
+        lockfile,
         shared,
         schema_base,
         meta: format_ident!("__FLOW_{}_CONTRACT", first.clone().unwrap_or_default()),
@@ -330,7 +340,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     item.items = new_items;
 
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
-    let track = match lockfile {
+    let track = match &loaded {
         // Rebuilds the contract when the lockfile changes.
         Some((_, path)) => quote!(
             const _: &[u8] = ::core::include_bytes!(#path);

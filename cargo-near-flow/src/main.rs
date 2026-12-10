@@ -96,9 +96,18 @@ fn metadata() -> Result<Metadata, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("reading `cargo metadata` output: {e}"))
 }
 
-fn load(path: &Path) -> Result<Option<Lockfile>, String> {
+/// The lockfile at `path`, if any. One of another format version is
+/// `replace`d (as if there were none) when profiling, which regenerates it.
+fn load(path: &Path, replace: bool) -> Result<Option<Lockfile>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Lockfile::parse(&text).map(Some).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => match Lockfile::parse(&text) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e) if replace && e.is_other_version() => {
+                eprintln!("note: {}: replacing a lockfile of another format version", path.display());
+                Ok(None)
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -198,13 +207,18 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
             continue;
         };
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
-        let existing = load(&path)?;
+        let existing = load(&path, !args.check)?;
         // A contract without flows only had its size recorded.
         if existing.is_none() && observations.iter().all(|o| o.measured == near_flow_profile::Measured::Code)
         {
             continue;
         }
         let weak = near_flow_profile::weak_settings(&observations);
+        if tests_ok || args.check {
+            for w in near_flow_profile::exact_settings_below_usage(&observations) {
+                eprintln!("warning: {package}: {w}");
+            }
+        }
         if args.check {
             let lock = existing.unwrap_or_else(Lockfile::new);
             violations.extend(lock.violations(&observations).into_iter().map(|v| format!("{package}: {v}")));
@@ -216,7 +230,8 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
                 eprintln!("warning: {package}: {w}");
             }
         }
-        let created = existing.is_none();
+        // A lockfile of another version, replaced, is tracked already.
+        let created = !path.exists();
         let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
         let min = (args.min_margin * TGAS).round() as u64;
         let margin = Margin { percent: args.margin, min };
@@ -242,8 +257,8 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
 
     if !violations.is_empty() {
         return Err(format!(
-            "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise gas settings below their \
-             measured usage:\n  {}",
+            "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise `reserve_gas` settings \
+             below their measured usage:\n  {}",
             violations.len(),
             violations.join("\n  ")
         ));
@@ -265,7 +280,7 @@ fn wasm_violations(meta: &Metadata, wasm: &[PathBuf]) -> Result<Vec<String>, Str
         };
         let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
         let bytes = std::fs::metadata(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?.len();
-        let lock = load(&path)?.unwrap_or_else(Lockfile::new);
+        let lock = load(&path, false)?.unwrap_or_else(Lockfile::new);
         violations.extend(lock.code_violation(bytes).map(|v| format!("{}: {v}", package.name)));
     }
     Ok(violations)
