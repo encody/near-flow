@@ -110,10 +110,8 @@ impl Probe {
     ) -> Result<BoundedString<64>, String> {
         let request =
             SignRequest { path: "probe".try_into().unwrap(), payload: Payload::ecdsa(hash), domain_id: 0 };
-        let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) = ext_mpc_signer::ext_awaitable(signer)
-            .sign(request)
-            .deposit(mpc::SIGN_DEPOSIT)
-            .await
+        let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) =
+            ext_mpc_signer::ext_awaitable(signer).sign(request).deposit(mpc::SIGN_DEPOSIT).await
         else {
             return Err("not signed".into());
         };

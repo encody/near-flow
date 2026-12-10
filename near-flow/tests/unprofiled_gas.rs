@@ -10,7 +10,7 @@ pub trait Svc {
     fn get(&self, key: String) -> u64;
 
     /// Needs 15 Tgas, more than it uses.
-    #[gas_hint(Gas::from_tgas(15))]
+    #[reserve_gas(Gas::from_tgas(15))]
     fn demanding(&self) -> u64;
 }
 
@@ -27,26 +27,26 @@ impl Unprofiled {
     }
 
     pub async fn read(&mut self, svc: AccountId) -> u64 {
-        let v = ext_svc::ext_awaitable(svc).get("k".into()).gas_override(Gas::from_tgas(5)).await;
+        let v = ext_svc::ext_awaitable(svc).get("k".into()).exact_gas(Gas::from_tgas(5)).await;
         v.ok().and_then(|r| r.ok()).unwrap_or(0)
     }
 
-    /// `demanding`, with the interface's hint, `extra` more and `exact`.
+    /// `demanding`, with the interface's floor, `extra` more and `exact`.
     pub async fn demand(&mut self, svc: AccountId, extra: Option<u64>, exact: Option<u64>) -> u64 {
         let mut call = ext_svc::ext_awaitable(svc).demanding();
         if let Some(tgas) = extra {
-            call = call.gas_hint(Gas::from_tgas(tgas));
+            call = call.reserve_gas(Gas::from_tgas(tgas));
         }
         if let Some(tgas) = exact {
-            call = call.gas_override(Gas::from_tgas(tgas));
+            call = call.exact_gas(Gas::from_tgas(tgas));
         }
         call.await.ok().and_then(|r| r.ok()).unwrap_or(0)
     }
 
     /// Settings are runtime values, written anywhere.
-    pub async fn hinted(&mut self, svc: AccountId, tgas: u64) -> u64 {
+    pub async fn reserved(&mut self, svc: AccountId, tgas: u64) -> u64 {
         let call = ext_svc::ext_awaitable(svc).get("k".into());
-        let call = if tgas > 0 { call.gas_hint(Gas::from_tgas(tgas)) } else { call };
+        let call = if tgas > 0 { call.reserve_gas(Gas::from_tgas(tgas)) } else { call };
         call.await.ok().and_then(|r| r.ok()).unwrap_or(0)
     }
 }
@@ -122,24 +122,24 @@ fn calls_get_their_own_settings() {
     let mut t = tester(300);
     let run = t.start(|c| c.read(svc()));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(5).as_gas());
-    let run = t.start(|c| c.hinted(svc(), 7));
-    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(7).as_gas(), "a hint from an argument");
-    let run = t.start(|c| c.hinted(svc(), 0));
+    let run = t.start(|c| c.reserved(svc(), 7));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(7).as_gas(), "a floor from an argument");
+    let run = t.start(|c| c.reserved(svc(), 0));
     assert_eq!(run.pending_calls()[0].static_gas, 0, "no setting: the call lives on its share of unused gas");
     assert_eq!(run.pending_calls()[0].gas_weight, 1);
 }
 
-/// An interface method's `#[gas_hint]` starts each call with that hint: it
-/// adds up with the call site's, and an override wins over both.
+/// An interface method's `#[reserve_gas]` starts each call with that floor: it
+/// adds up with the call site's, and `exact_gas` wins over both.
 #[test]
-fn an_interface_hint_is_a_call_hint() {
+fn an_interface_floor_is_a_call_floor() {
     let mut t = tester(300);
     let run = t.start(|c| c.demand(svc(), None, None));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(15).as_gas());
     let run = t.start(|c| c.demand(svc(), Some(5), None));
-    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(20).as_gas(), "hints add up");
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(20).as_gas(), "floors add up");
     let run = t.start(|c| c.demand(svc(), Some(5), Some(3)));
-    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(3).as_gas(), "an override wins");
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(3).as_gas(), "exact gas wins");
 }
 
 /// Without a declared minimum, the entry checks for the defaults (entry 10,
@@ -168,4 +168,4 @@ fn a_declared_minimum_is_enough() {
 }
 
 /// `#[flow(unprofiled)]` covers every flow in the impl block.
-const _: () = assert!(Unprofiled::__FLOW_READ_META.unprofiled && Unprofiled::__FLOW_HINTED_META.unprofiled);
+const _: () = assert!(Unprofiled::__FLOW_READ_META.unprofiled && Unprofiled::__FLOW_RESERVED_META.unprofiled);

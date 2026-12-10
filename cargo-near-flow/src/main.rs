@@ -47,7 +47,7 @@ enum NearFlow {
 #[derive(clap::Args)]
 struct Args {
     /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none, if a gas setting is above its bound or an override no longer
+    /// none, if a gas setting is above its bound or an exact setting no longer
     /// equals it, or if a setting is below the gas used (for CI).
     #[arg(long)]
     check: bool,

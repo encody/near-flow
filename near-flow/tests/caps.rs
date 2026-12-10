@@ -27,7 +27,7 @@ impl Caps {
 
     /// Reads `key`, whose type has no bound.
     pub async fn read(&mut self, svc: AccountId, key: String) -> String {
-        let r = ext_svc::ext_awaitable(svc).get(key).gas_hint(Gas::from_tgas(5)).await;
+        let r = ext_svc::ext_awaitable(svc).get(key).reserve_gas(Gas::from_tgas(5)).await;
         if r.is_err() {
             return "reverted".to_owned();
         }
@@ -36,32 +36,35 @@ impl Caps {
 
     /// Detaches a read of `key`.
     pub async fn detach_read(&mut self, svc: AccountId, key: String) {
-        ext_svc::ext_awaitable(svc).get(key).gas_hint(Gas::from_tgas(5)).detach();
+        ext_svc::ext_awaitable(svc).get(key).reserve_gas(Gas::from_tgas(5)).detach();
     }
 
     /// Carries `note` without a bound.
     pub async fn carry(&mut self, svc: AccountId, #[flow(unbounded)] note: String) -> String {
-        let _ = ext_svc::ext_awaitable(svc).get("k".into()).gas_hint(Gas::from_tgas(5)).await;
+        let _ = ext_svc::ext_awaitable(svc).get("k".into()).reserve_gas(Gas::from_tgas(5)).await;
         note
     }
 
     /// A result cap above the one the budget charged, for a result type
     /// with no bound.
     pub async fn wide(&mut self, svc: AccountId, cap: u64) -> String {
-        let r =
-            ext_svc::ext_awaitable(svc).name().gas_hint(Gas::from_tgas(5)).max_result_len(cap as usize).await;
+        let r = ext_svc::ext_awaitable(svc)
+            .name()
+            .reserve_gas(Gas::from_tgas(5))
+            .max_result_len(cap as usize)
+            .await;
         r.ok().and_then(Result::ok).unwrap_or_default()
     }
 
     /// Awaits a result with no bound, at the default 16 KiB cap.
     pub async fn named(&mut self, svc: AccountId) -> String {
-        let r = ext_svc::ext_awaitable(svc).name().gas_hint(Gas::from_tgas(5)).await;
+        let r = ext_svc::ext_awaitable(svc).name().reserve_gas(Gas::from_tgas(5)).await;
         r.ok().and_then(Result::ok).unwrap_or_default()
     }
 
     /// Bounded argument and result types: charged at their bounds.
     pub async fn bounded(&mut self, svc: AccountId, key: BoundedString<16>) -> u64 {
-        let r = ext_svc::ext_awaitable(svc).get_bounded(key).gas_override(Gas::from_tgas(5)).await;
+        let r = ext_svc::ext_awaitable(svc).get_bounded(key).exact_gas(Gas::from_tgas(5)).await;
         r.ok().and_then(Result::ok).unwrap_or(0)
     }
 }

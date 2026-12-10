@@ -1,10 +1,10 @@
 //! Procedural macros for `near-flow`. Use them through the `near-flow` crate.
 
 mod analysis;
+mod call_sites;
 mod ext;
 mod flows;
 mod gas;
-mod hints;
 mod lower;
 
 use proc_macro::TokenStream;
@@ -85,9 +85,9 @@ pub fn flow(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// the same methods returning a typed `near_flow::Call<R>` instead of a
 /// `Promise`. Results decode as JSON unless the method carries
 /// `#[result_serializer(borsh)]`; `#[max_result_len(N)]` on a method sets its
-/// result length cap, in place of the contract's. `#[gas_hint(expr)]` on a
+/// result length cap, in place of the contract's. `#[reserve_gas(expr)]` on a
 /// method, any `Gas` expression, starts each of its calls with that
-/// `.gas_hint(expr)`: for a callee that needs more gas than it uses.
+/// `.reserve_gas(expr)`: for a callee that needs more gas than it uses.
 #[proc_macro_attribute]
 pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
     ext::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()

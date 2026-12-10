@@ -78,6 +78,13 @@ pub trait NonFungibleTokenCore {
     /// Needs 1 yoctoNEAR. Transfers the token, calls the receiver's
     /// `nft_on_transfer` with `msg`, and returns the token if it asks.
     /// Resolves to whether the receiver kept it.
+    ///
+    /// **Gas.** Tokens built on near-contract-standards 4.x or older (many deployed NFT contracts)
+    /// refuse this call with 30 Tgas or less, and keep 30 Tgas for themselves
+    /// whatever the receiver uses. Calling one, reserve for it at the call
+    /// site (`.reserve_gas(..)`), or profile against its own code. Newer
+    /// tokens share their unused gas with the receiver instead, so the
+    /// interface declares no floor.
     fn nft_transfer_call(
         &mut self,
         receiver_id: AccountId,

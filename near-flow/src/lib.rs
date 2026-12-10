@@ -95,35 +95,35 @@ macro_rules! join {
 
 /// The least gas the current step's own receipt needs, for work profiling
 /// can't see the worst case of (a loop over stored data, say). A floor: the
-/// step's hints add up, and `cargo near-flow profile` records the larger of
+/// step's floors add up, and `cargo near-flow profile` records the larger of
 /// them and the gas the receipt used. Any expression, anywhere in the step's
 /// code (helpers too). Outside flow code it does nothing, so a plain method
 /// two flows share may hold one; written in an unprofiled flow, whose steps
 /// share unused gas instead, it is a compile error.
 ///
 /// ```ignore
-/// near_flow::gas_hint!(Gas::from_tgas(self.items.len() as u64 * 2));
+/// near_flow::reserve_gas!(Gas::from_tgas(self.items.len() as u64 * 2));
 /// ```
 #[macro_export]
-macro_rules! gas_hint {
+macro_rules! reserve_gas {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
         if $crate::__private::records_step_setting() {
-            $crate::__private::step_gas_hint($gas)
+            $crate::__private::step_reserve_gas($gas)
         }
     };
 }
 
 /// Reserves exactly this much gas for the current step's own receipt,
-/// whatever it used and whatever [`gas_hint!`]s say: for when the profiled
-/// bound is wrong. The last override in a step wins. Recorded by
-/// `cargo near-flow profile`, as [`gas_hint!`] is, and checked as it is.
+/// whatever it used and whatever [`reserve_gas!`]s say: for when the profiled
+/// bound is wrong. The last one in a step wins. Recorded by
+/// `cargo near-flow profile`, as [`reserve_gas!`] is, and checked as it is.
 #[macro_export]
-macro_rules! gas_override {
+macro_rules! exact_gas {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
         if $crate::__private::records_step_setting() {
-            $crate::__private::step_gas_override($gas)
+            $crate::__private::step_exact_gas($gas)
         }
     };
 }
@@ -195,7 +195,7 @@ mod exports {
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: String) -> String {
-///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         let _ = ext_svc::ext_awaitable(svc).get().reserve_gas(near_sdk::Gas::from_tgas(5)).await;
 ///         note
 ///     }
 /// }
@@ -221,7 +221,7 @@ mod exports {
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow(unbounded)] other: String) -> String {
-///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         let _ = ext_svc::ext_awaitable(svc).get().reserve_gas(near_sdk::Gas::from_tgas(5)).await;
 ///         format!("{note}{other}")
 ///     }
 /// }
@@ -246,7 +246,7 @@ mod exports {
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, big: BoundedVec<u8, 20000>) -> u64 {
-///         let _ = ext_svc::ext_awaitable(svc).get().gas_hint(near_sdk::Gas::from_tgas(5)).await;
+///         let _ = ext_svc::ext_awaitable(svc).get().reserve_gas(near_sdk::Gas::from_tgas(5)).await;
 ///         big.len() as u64
 ///     }
 /// }

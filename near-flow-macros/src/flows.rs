@@ -482,7 +482,7 @@ fn is_unbounded(a: &syn::Attribute) -> syn::Result<bool> {
 }
 
 /// An unprofiled flow's steps share unused gas rather than reserving it, so
-/// `gas_hint!` and `gas_override!` written in its body would do nothing
+/// `reserve_gas!` and `exact_gas!` written in its body would do nothing
 /// (ADR 0007). A helper it shares with a profiled flow may still use them,
 /// and so may an item declared in the body.
 fn check_no_step_settings(block: &syn::Block) -> syn::Result<()> {
@@ -490,7 +490,7 @@ fn check_no_step_settings(block: &syn::Block) -> syn::Result<()> {
     impl<'ast> syn::visit::Visit<'ast> for Find {
         fn visit_macro(&mut self, m: &'ast syn::Macro) {
             if let Some(name) = m.path.segments.last().map(|s| &s.ident) {
-                if name == "gas_hint" || name == "gas_override" {
+                if name == "reserve_gas" || name == "exact_gas" {
                     self.0.push(syn::Error::new(
                         name.span(),
                         format!(
@@ -1288,10 +1288,10 @@ mod tests {
     #[test]
     fn gas_settings_can_be_any_expression() {
         for body in [
-            quote! { let r = join_at_most::<3, _>(ks.map(|k| X::at(&t).get(k).gas_hint(Gas::from_tgas(k.len() as u64)))).await; Ok(a) },
-            quote! { let r = X::at(&t).get().gas_hint(Gas::from_tgas(a)).await; Ok(a) },
-            quote! { let g = Gas::from_tgas(5); X::at(&t).go().gas_override(g).detach(); Ok(a) },
-            quote! { if a > 1 { near_flow::gas_hint!(Gas::from_tgas(self.n)); } Ok(a) },
+            quote! { let r = join_at_most::<3, _>(ks.map(|k| X::at(&t).get(k).reserve_gas(Gas::from_tgas(k.len() as u64)))).await; Ok(a) },
+            quote! { let r = X::at(&t).get().reserve_gas(Gas::from_tgas(a)).await; Ok(a) },
+            quote! { let g = Gas::from_tgas(5); X::at(&t).go().exact_gas(g).detach(); Ok(a) },
+            quote! { if a > 1 { near_flow::reserve_gas!(Gas::from_tgas(self.n)); } Ok(a) },
         ] {
             assert_eq!(expand_err(body.clone()), "", "{body}");
         }
@@ -1493,7 +1493,7 @@ mod tests {
     /// A step gas setting written in an unprofiled flow would do nothing.
     #[test]
     fn step_gas_settings_need_a_profiled_flow() {
-        for setting in [quote!(gas_hint), quote!(gas_override)] {
+        for setting in [quote!(reserve_gas), quote!(exact_gas)] {
             let item = quote! {
                 #[near]
                 impl C {

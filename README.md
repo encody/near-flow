@@ -64,7 +64,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **Typed calls.** `#[near_flow::ext(ext_ft)]` replaces `#[ext_contract(ext_ft)]` and
   expands to it. `ext_ft::ext(..)` is near-sdk's untyped builder, unchanged;
   `ext_ft::ext_awaitable(account)` is the typed one, whose methods return `Call<R>`. Set
-  `.deposit(..)`, `.gas_hint(..)`, `.gas_override(..)` and `.gas_weight(..)` after the method; they are applied with
+  `.deposit(..)`, `.reserve_gas(..)`, `.exact_gas(..)` and `.gas_weight(..)` after the method; they are applied with
   near-sdk's `with_*` setters, and arguments are encoded by near-sdk's generated method.
   Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
   `near-flow-standards` has these interfaces for NEAR's token standards
@@ -166,7 +166,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   would only be guesses. Moving a flow
   within its file doesn't count as a change. Native builds (unit tests) get a warning instead
   and use near-flow's defaults. `--check` writes nothing and fails if a
-  measurement exceeds its bound or a gas hint, for CI. In this repository:
+  measurement exceeds its bound or a gas setting does, for CI. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
   `near_flow_profile::profiling()` is true, and pass every transaction result to
@@ -180,27 +180,27 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   | Setting | Applies to | Effect |
   | --- | --- | --- |
-  | `.gas_hint(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
-  | `#[gas_hint(g)]` | an `ext` interface method | each of its calls starts with `.gas_hint(g)`, for a callee that needs more gas than it uses |
-  | `.gas_override(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled |
-  | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` |
-  | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` |
+  | `.reserve_gas(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
+  | `#[reserve_gas(g)]` | an `ext` interface method | each of its calls starts with `.reserve_gas(g)`, for a callee that needs more gas than it uses |
+  | `.exact_gas(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled |
+  | `near_flow::reserve_gas!(g);` | the step it's in | the step's receipt needs at least `g` |
+  | `near_flow::exact_gas!(g);` | the step it's in | the step's receipt gets exactly `g` |
 
-  Calls and steps follow one rule: hints add up, as a floor, so each helper can declare its
-  own part; an override wins over every hint, whatever the order; of two overrides, the last
-  wins. Outside flow code, `gas_hint!` and `gas_override!` do nothing, so a plain method two
+  Calls and steps follow one rule: `reserve_gas` settings add up, as a floor, so each helper
+  can declare its own part; `exact_gas` wins over every floor, whatever the order; of two
+  `exact_gas` settings, the last wins. Outside flow code, `reserve_gas!` and `exact_gas!` do nothing, so a plain method two
   flows share (ADR 0008) may hold one. Written in an unprofiled flow, whose steps share unused
   gas instead of reserving it, they are a compile error.
 
   Settings are runtime values (ADR 0007): any expression (`Gas::from_tgas(self.n)`, a
-  per-item hint inside a join), written anywhere in the step's code, helpers included.
+  per-item floor inside a join), written anywhere in the step's code, helpers included.
   `cargo near-flow profile` records them with the gas used, so a setting counts once a
   profiled test makes the call or runs the step with it. After a setting grows, the first
   run can fail a test that runs a flow at its exact budget; the profiler keeps what it saw
   and runs again. In production, a call that asks for more gas than its flow reserved for
   it, because no profiled test made it with a setting that large, panics when it is
   scheduled, reverting the step, rather than taking gas the rest of the flow needs. An
-  override below the gas used gives a profiling warning. A setting doesn't stand in for a
+  `exact_gas` below the gas used gives a profiling warning. A setting doesn't stand in for a
   measurement: a call or step no test reaches is still a gap.
 
   Costs that grow with a size are charged at the size's bound, so no input the tests didn't
@@ -244,8 +244,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   reported; but a resume step can run out of gas, which reverts it after the calls before
   it committed, without the compensation written in it. The entry checks only for the
   defaults; `#[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(200))]` raises that check
-  (a floor the flow may spend past, not a cap; any constant `Gas` expression). `gas_hint!` and
-  `gas_override!` have no effect in an unprofiled flow. A contract whose flows are all
+  (a floor the flow may spend past, not a cap; any constant `Gas` expression). `reserve_gas!` and
+  `exact_gas!` have no effect in an unprofiled flow. A contract whose flows are all
   unprofiled needs no lockfile.
 - **Plain methods.** Methods that aren't `async` are near-sdk methods, untouched, for
   anything that needs control of every receipt. An `ext` interface's `Call` converts into a
@@ -331,7 +331,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   and `Debug` otherwise.
 - Gas profiling measures each receipt as a whole: ADR 0002's regions inside a receipt, and the
   self-check comparing a composed bound with each observation, aren't implemented yet.
-- Gas profiling measures what the tests exercise, gas settings included; use gas hints where
+- Gas profiling measures what the tests exercise, gas settings included; use `reserve_gas` where
   tests can't see the worst case, and `#[flow(unprofiled)]` for flows they can't reach. Not
   covered by the budget: a size costlier per byte than the shapes near-flow measures (a
   hand-written `Serialize` or `BorshDeserialize`, a contract built with other settings than its

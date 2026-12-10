@@ -8,7 +8,7 @@
 
 near-flow attaches gas to every receipt a flow creates and checks the whole budget before step 0 runs (ADR 0001, Gas). The two ways to get this wrong are not equally bad:
 
-- **Overestimating** costs the caller prepaid gas that is refunded at the end. The user can lower any figure with `gas_override`. It only becomes a problem near the protocol's 1 Pgas prepaid gas limit, where callers, contracts in particular, run out of room to call the flow.
+- **Overestimating** costs the caller prepaid gas that is refunded at the end. The user can lower any figure with `exact_gas`. It only becomes a problem near the protocol's 1 Pgas prepaid gas limit, where callers, contracts in particular, run out of room to call the flow.
 - **Underestimating** is a hidden bug. A resume step that runs out of gas reverts after earlier calls have committed, so its compensation never runs. Nothing in the build shows it; it surfaces in production on inputs the tests didn't use.
 
 So near-flow must attach the least gas that still **guarantees** no receipt it creates runs out, with protocol changes (gas limits, operation costs) as the only exception.
@@ -76,19 +76,19 @@ These become errors in a wasm build that reads a lockfile (they were warnings, o
 
 - a step, finalizer, call site or region with no measurement, or whose code changed since profiling;
 - a call's `.gas(..)` above what near-flow reserves for it;
-- a `gas_hint`/`gas_override` the macro can't see (not written in the awaited, forwarded or detached expression).
+- a `reserve_gas`/`exact_gas` the macro can't see (not written in the awaited, forwarded or detached expression).
 
-Each error names the region and gives two fixes: a test that reaches it, or a `gas_hint!`/`gas_override!` inside it, which then stands in for the measurement. Regions that diverge (`panic!`, `unreachable!`, `env::panic_str`) need neither: their receipt reverts.
+Each error names the region and gives two fixes: a test that reaches it, or a `reserve_gas!`/`exact_gas!` inside it, which then stands in for the measurement. Regions that diverge (`panic!`, `unreachable!`, `env::panic_str`) need neither: their receipt reverts.
 
-An override is the user's to set, including below the measurement. One below the lockfile's bound for the same site gives a compile warning naming both figures, so the underestimate is stated rather than hidden.
+An `exact_gas` is the user's to set, including below the measurement. One below the lockfile's bound for the same site gives a compile warning naming both figures, so the underestimate is stated rather than hidden.
 
 near-flow's defaults remain only for unprofiled flows ([ADR 0007](0007-gas-settings-are-profiled.md)).
 
 *As implemented*:
-- A `.gas(..)`, `.gas_hint(..)` or `.gas_override(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen override below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `gas_hint!`/`gas_override!` statements outside a flow's code are compile errors.
+- A `.gas(..)`, `.reserve_gas(..)` or `.exact_gas(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen override below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `reserve_gas!`/`exact_gas!` statements outside a flow's code are compile errors.
 - Without a lockfile, every site is a gap, as with an empty one: a native build warns, and a wasm build that isn't profiling fails.
 - A step's layout hash covers its code but not where the flow sits in its file: the locations that bounded loops and `join_at_most` trace are kept in the flow's metadata, not in the step code. An edit elsewhere in the file doesn't make a step stale, now that stale steps fail the build.
-- The warnings for an override below its measurement and for `warn_prepaid_gas_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a hint, or a loop bound named by a constant counts at its value.
+- The warnings for an `exact_gas` below its measurement and for `warn_prepaid_gas_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a `reserve_gas`, or a loop bound named by a constant counts at its value.
 - A receipt whose code panics before anything else can happen (a `panic!`-like statement at the top of its code, with no `return`, `?`, `break` or `.await` before it) needs no measurement; its finalizer still does.
 
 ### C. Size-dependent costs are bounded by caps
@@ -165,7 +165,7 @@ A bound is the measured worst plus the larger of `--margin` (20% default) and a 
 
 ## Outside the guarantee
 
-These remain empirical: tests plus hints, with E as the safety net. The README lists them.
+These remain empirical: tests plus `reserve_gas` settings, with E as the safety net. The README lists them.
 
 - **Callee contracts.** A callee's gas is profiled against the sandbox build of it, and the mainnet callee may differ or be upgraded. A callee that runs out of gas comes back as `Reverted`, which the flow already handles, so this failure is visible.
 - **Data-dependent work in user code** that is not a near-flow size: reading a stored value of variable size, iterating stored data, a loop without `.await` over a carried collection. Bounds for such loops are left for later (Rollout).
@@ -175,7 +175,7 @@ These remain empirical: tests plus hints, with E as the safety net. The README l
 
 ## Consequences
 
-- Tests must reach every region, including error exits. This is more work than today and is the point: an unreached region is an unmeasured cost. A hint is the explicit alternative.
+- Tests must reach every region, including error exits. This is more work than today and is the point: an unreached region is an unmeasured cost. A `reserve_gas` is the explicit alternative.
 - Budgets rise: caps, headroom and the floor all add gas. D keeps that visible.
 - Profile builds are instrumented and differ from release builds more than today; only in the direction of higher estimates.
 - The lockfile grows from one entry per receipt to one per region. It is still generated, never edited.

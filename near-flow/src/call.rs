@@ -136,12 +136,12 @@ impl DecodeWith<Raw> for Vec<u8> {
 
 /// The settings of a call started with `ext_awaitable`: deposit and
 /// unused-gas weight, applied as near-sdk's builder applies them when the
-/// call is built, and its gas hints (summed) and last gas override.
+/// call is built, and its `reserve_gas` floors (summed) and last `exact_gas`.
 #[derive(Clone, Copy, Debug)]
 struct CallConfig {
     deposit: NearToken,
     gas_weight: u64,
-    hint: Gas,
+    reserve: Gas,
     exact: Option<Gas>,
 }
 
@@ -151,7 +151,7 @@ impl Default for CallConfig {
         CallConfig {
             deposit: NearToken::from_yoctonear(0),
             gas_weight: 1,
-            hint: Gas::from_gas(0),
+            reserve: Gas::from_gas(0),
             exact: None,
         }
     }
@@ -173,11 +173,11 @@ enum Source {
 
 impl Source {
     /// The static gas a call configured after the method asks for given
-    /// `min`: at least `min` or its gas hints if larger, or exactly its gas
-    /// override. 0 for a promise near-sdk's builder built, which keeps the
+    /// `min`: at least `min` or its floors if larger, or exactly its
+    /// `exact_gas`. 0 for a promise near-sdk's builder built, which keeps the
     /// gas set there.
     fn static_gas(&self, min: Gas) -> Gas {
-        self.config().map_or(Gas::from_gas(0), |c| c.exact.unwrap_or(min.max(c.hint)))
+        self.config().map_or(Gas::from_gas(0), |c| c.exact.unwrap_or(min.max(c.reserve)))
     }
 
     /// The settings of a call configured after the method.
@@ -269,20 +269,20 @@ impl<R, F> Call<R, F, Configurable> {
 
     /// The least gas this call needs, for when profiling can't see its worst
     /// case (a user-supplied callee, a large result). A floor: `cargo
-    /// near-flow profile` records the larger of the hints and the gas the
-    /// call used. Hints add up, and an override wins over them. Any
+    /// near-flow profile` records the larger of the floors and the gas the
+    /// call used. Floors add up, and an [`Call::exact_gas`] wins over them. Any
     /// expression, set anywhere before the call is awaited, forwarded or
     /// detached (ADR 0007). In an unprofiled flow, its static gas.
-    pub fn gas_hint(mut self, gas: Gas) -> Self {
-        self.config().hint = self.config().hint.saturating_add(gas);
+    pub fn reserve_gas(mut self, gas: Gas) -> Self {
+        self.config().reserve = self.config().reserve.saturating_add(gas);
         self
     }
 
     /// Reserves exactly `gas` for this call, whatever it used when profiled
-    /// and any gas hint: for when the profiled bound is wrong. The last
-    /// override wins. Recorded by profiling as [`Call::gas_hint`] is; in an
+    /// and any floor: for when the profiled bound is wrong. The last
+    /// one wins. Recorded by profiling as [`Call::reserve_gas`] is; in an
     /// unprofiled flow, its static gas.
-    pub fn gas_override(mut self, gas: Gas) -> Self {
+    pub fn exact_gas(mut self, gas: Gas) -> Self {
         self.config().exact = Some(gas);
         self
     }
@@ -313,8 +313,8 @@ impl<R, F, S> Call<R, F, S> {
         self
     }
 
-    /// What its settings ask for, built outside a flow: its hints or its
-    /// override are its static gas.
+    /// What its settings ask for, built outside a flow: its floors or its
+    /// exact setting are its static gas.
     fn into_promise(self) -> Promise {
         self.pending.build_with_min_gas(Gas::from_gas(0))
     }
@@ -460,10 +460,10 @@ impl Pending {
     }
 
     /// What the call's own settings ask for, for profiling: its static gas
-    /// with no floor, and whether that is an override.
+    /// with no floor, and whether that is exact.
     pub(crate) fn setting(&self) -> (u64, bool) {
-        let overridden = self.source.config().is_some_and(|c| c.exact.is_some());
-        (self.static_gas(Gas::from_gas(0)).as_gas(), overridden)
+        let exact = self.source.config().is_some_and(|c| c.exact.is_some());
+        (self.static_gas(Gas::from_gas(0)).as_gas(), exact)
     }
 
     pub(crate) fn prebuilt(&self) -> bool {
@@ -645,18 +645,20 @@ mod tests {
     #[test]
     fn a_call_outside_a_flow_is_built_with_its_setting() {
         assert_eq!(built_with(|c| c), 0);
-        assert_eq!(built_with(|c| c.gas_hint(Gas::from_tgas(5))), Gas::from_tgas(5).as_gas());
-        assert_eq!(built_with(|c| c.gas_override(Gas::from_tgas(30))), Gas::from_tgas(30).as_gas());
+        assert_eq!(built_with(|c| c.reserve_gas(Gas::from_tgas(5))), Gas::from_tgas(5).as_gas());
+        assert_eq!(built_with(|c| c.exact_gas(Gas::from_tgas(30))), Gas::from_tgas(30).as_gas());
     }
 
     #[test]
-    fn hints_add_up_and_an_override_wins() {
+    fn floors_add_up_and_exact_gas_wins() {
         let tgas = |n| Gas::from_tgas(n).as_gas();
-        assert_eq!(built_with(|c| c.gas_hint(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20))), tgas(25));
-        let hinted_after = |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_hint(Gas::from_tgas(20));
-        assert_eq!(built_with(hinted_after), tgas(5), "an override wins whatever the order");
-        let overridden_twice =
-            |c: Call<u64>| c.gas_override(Gas::from_tgas(5)).gas_override(Gas::from_tgas(7));
-        assert_eq!(built_with(overridden_twice), tgas(7), "the last override wins");
+        assert_eq!(
+            built_with(|c| c.reserve_gas(Gas::from_tgas(5)).reserve_gas(Gas::from_tgas(20))),
+            tgas(25)
+        );
+        let reserved_after = |c: Call<u64>| c.exact_gas(Gas::from_tgas(5)).reserve_gas(Gas::from_tgas(20));
+        assert_eq!(built_with(reserved_after), tgas(5), "exact gas wins whatever the order");
+        let exact_twice = |c: Call<u64>| c.exact_gas(Gas::from_tgas(5)).exact_gas(Gas::from_tgas(7));
+        assert_eq!(built_with(exact_twice), tgas(7), "the last exact setting wins");
     }
 }
