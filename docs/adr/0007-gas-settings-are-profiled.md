@@ -39,7 +39,7 @@ The first need is a correction at one call or step, inside a profiled flow. The 
 - **An override below what was used** is reported by profiling, against the raw usage, instead of by a compile warning.
 - **`--check` covers settings too.** It fails on a setting above its item's bound, which would panic in production, and on an override the bound no longer equals.
 - **One rule combines settings, on calls and steps alike.** Hints add up as a floor, so each helper a step calls can declare its own part. An override wins over every hint, whatever the order. Of two overrides, the last wins. (A call's last setting used to win and a step's settings all added up; neither was what a reader of the code would guess, and they disagreed.)
-- **A setting is only accepted where it can act.** `.gas_hint(..)` and `.gas_override(..)` exist only on calls started with `ext_awaitable`; a call built with near-sdk's builder has its gas set there. `gas_hint!` and `gas_override!` panic outside flow code, and written in an unprofiled flow's body (D) they are a compile error. A helper shared with profiled flows may still contain them; in an unprofiled flow's step they do nothing.
+- **A setting is only accepted where it can act.** `.gas_hint(..)` and `.gas_override(..)` exist only on calls started with `ext_awaitable`; a call built with near-sdk's builder has its gas set there. Written in an unprofiled flow's body (D), `gas_hint!` and `gas_override!` are a compile error. A helper may still contain them: in an unprofiled flow's step, and outside flow code, they do nothing. (Panicking outside flow code was tried and dropped: a plain method two flows share, as ADR 0008 recommends, may also be called by a transaction.)
 
 ### B. A gap is closed by a test, or by opting out
 

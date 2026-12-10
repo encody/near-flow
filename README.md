@@ -181,8 +181,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   Calls and steps follow one rule: hints add up, as a floor, so each helper can declare its
   own part; an override wins over every hint, whatever the order; of two overrides, the last
-  wins. `gas_hint!` and `gas_override!` panic outside flow code. Written in an unprofiled
-  flow, whose steps share unused gas instead of reserving it, they are a compile error.
+  wins. Outside flow code, `gas_hint!` and `gas_override!` do nothing, so a plain method two
+  flows share (ADR 0008) may hold one. Written in an unprofiled flow, whose steps share unused
+  gas instead of reserving it, they are a compile error.
 
   Settings are runtime values (ADR 0007): any expression (`Gas::from_tgas(self.n)`, a
   per-item hint inside a join), written anywhere in the step's code, helpers included.
@@ -307,6 +308,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `.await`.
 - Liveness is syntactic: a local is carried across an `.await` if its name is used
   afterwards.
+- Items a flow declares (`fn`, `struct`, `use`, ..) are visible in all of it, whichever block
+  declares them: two of one name are a compile error.
 - A receipt runs at most one flow: a flow's entry method called from code that already runs a
   flow (another flow's step, or a second call in one method) panics. To start a flow from a
   flow, `.await` a call to the contract's own account through an `#[near_flow::ext]`

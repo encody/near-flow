@@ -121,7 +121,9 @@ impl Activate {
     }
 }
 impl Drop for Activate {
+    /// Ends the simulated receipt: what follows on this thread is another.
     fn drop(&mut self) {
+        crate::__private::new_receipt();
         ACTIVE.with(|a| a.set(self.0));
     }
 }

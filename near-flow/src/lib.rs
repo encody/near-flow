@@ -97,8 +97,9 @@ macro_rules! join {
 /// can't see the worst case of (a loop over stored data, say). A floor: the
 /// step's hints add up, and `cargo near-flow profile` records the larger of
 /// them and the gas the receipt used. Any expression, anywhere in the step's
-/// code (helpers too). Outside flow code it panics; written in an unprofiled
-/// flow, whose steps share unused gas instead, it is a compile error.
+/// code (helpers too). Outside flow code it does nothing, so a plain method
+/// two flows share may hold one; written in an unprofiled flow, whose steps
+/// share unused gas instead, it is a compile error.
 ///
 /// ```ignore
 /// near_flow::gas_hint!(Gas::from_tgas(self.items.len() as u64 * 2));
@@ -107,7 +108,7 @@ macro_rules! join {
 macro_rules! gas_hint {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
-        if $crate::__private::records_step_setting("gas_hint") {
+        if $crate::__private::records_step_setting() {
             $crate::__private::step_gas_hint($gas)
         }
     };
@@ -121,7 +122,7 @@ macro_rules! gas_hint {
 macro_rules! gas_override {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
-        if $crate::__private::records_step_setting("gas_override") {
+        if $crate::__private::records_step_setting() {
             $crate::__private::step_gas_override($gas)
         }
     };

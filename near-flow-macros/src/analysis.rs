@@ -551,8 +551,8 @@ impl VisitMut for StrayForwards {
             Expr::MethodCall(m) if is_forward(m) => {
                 *e = Expr::Verbatim(quote_spanned! {m.method.span()=>
                     ::core::compile_error!(
-                        "near-flow: `.forward()` ends the flow, so it must be returned: `return call.forward()`, \
-                         or the flow's last expression"
+                        "near-flow: `.forward()` ends the flow, so it must be returned: `return call.forward()`. \
+                         A `forward` method of another type is called as `Type::forward(x)` in a flow"
                     )
                 });
             }

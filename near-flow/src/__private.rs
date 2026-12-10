@@ -1121,14 +1121,29 @@ pub(crate) fn current_flow_or_allocate() -> u64 {
 }
 
 /// Forgets the flow state of the receipt before: the tester runs simulated
-/// receipts one after another on one thread.
-#[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
+/// receipts one after another on one thread, and a native test may go on
+/// after catching a step's panic.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn new_receipt() {
     CURRENT_FLOW.with(|c| c.set(None));
     CURRENT_TRACE.with(|t| t.borrow_mut().clear());
     FLOW_RAN.with(|r| r.set(false));
     CURRENT_STEP.with(|s| *s.borrow_mut() = None);
     ENDED_STEP.with(|s| *s.borrow_mut() = None);
+}
+
+/// Held while a step runs. On chain a panic ends the receipt; a native test
+/// outside the tester may catch it and go on, so an unwinding step forgets
+/// its flow state there. (The tester resets it per simulated receipt.)
+pub struct StepGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StepGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !receipts_known() {
+            new_receipt();
+        }
+    }
 }
 
 /// Whether receipts are known to end between steps: on chain, and in the
@@ -1215,12 +1230,10 @@ fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
 
 /// Whether a step gas setting (`gas_hint!`, `gas_override!`) is recorded:
 /// only profiling reads one, so its value is evaluated only then. Outside
-/// flow code it panics in every build.
-pub fn records_step_setting(what: &str) -> bool {
-    if CURRENT_STEP.with(|s| s.borrow().is_none()) {
-        env::panic_str(&format!("near-flow: `{what}!` called outside flow code"));
-    }
-    PROFILE
+/// flow code there is no step for it: a plain method two flows share may be
+/// called by a transaction too.
+pub fn records_step_setting() -> bool {
+    PROFILE && CURRENT_STEP.with(|s| s.borrow().is_some())
 }
 
 fn with_step(f: impl FnOnce(&mut StepState)) {

@@ -555,8 +555,9 @@ fn check_unbounded_names(
 /// body, for the step function to declare before its segments. An item is
 /// visible in its whole block, but each segment of a block split at an
 /// `.await` is its own code; and an item's `self` is its own, not the
-/// contract the segments rename `self` to.
-fn take_items(block: &mut syn::Block) -> Vec<syn::Item> {
+/// contract the segments rename `self` to. Declared together, items of
+/// different blocks share one scope, so two of one name are refused.
+fn take_items(block: &mut syn::Block) -> syn::Result<Vec<syn::Item>> {
     struct Take(Vec<syn::Item>);
     impl syn::visit_mut::VisitMut for Take {
         fn visit_block_mut(&mut self, b: &mut syn::Block) {
@@ -573,7 +574,52 @@ fn take_items(block: &mut syn::Block) -> Vec<syn::Item> {
     }
     let mut take = Take(Vec::new());
     syn::visit_mut::VisitMut::visit_block_mut(&mut take, block);
-    take.0
+    let mut seen = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    for name in take.0.iter().flat_map(item_names) {
+        if !seen.insert(name.to_string()) {
+            errors.push(syn::Error::new(
+                name.span(),
+                format!(
+                    "near-flow: `{name}` is declared twice in this flow; the items a flow declares share one \
+                     scope, so give each its own name"
+                ),
+            ));
+        }
+    }
+    crate::analysis::combine(errors).map(|()| take.0)
+}
+
+/// The names an item declares (none for an `impl` or a glob import).
+fn item_names(item: &syn::Item) -> Vec<syn::Ident> {
+    fn use_names(tree: &syn::UseTree, out: &mut Vec<syn::Ident>) {
+        match tree {
+            syn::UseTree::Path(p) => use_names(&p.tree, out),
+            syn::UseTree::Name(n) if n.ident != "self" => out.push(n.ident.clone()),
+            syn::UseTree::Rename(r) if r.rename != "_" => out.push(r.rename.clone()),
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_names(t, out)),
+            _ => {}
+        }
+    }
+    let ident = match item {
+        syn::Item::Const(i) => &i.ident,
+        syn::Item::Enum(i) => &i.ident,
+        syn::Item::Fn(i) => &i.sig.ident,
+        syn::Item::Mod(i) => &i.ident,
+        syn::Item::Static(i) => &i.ident,
+        syn::Item::Struct(i) => &i.ident,
+        syn::Item::Trait(i) => &i.ident,
+        syn::Item::Type(i) => &i.ident,
+        syn::Item::Union(i) => &i.ident,
+        syn::Item::Macro(syn::ItemMacro { ident: Some(ident), .. }) => ident,
+        syn::Item::Use(u) => {
+            let mut out = Vec::new();
+            use_names(&u.tree, &mut out);
+            return out;
+        }
+        _ => return Vec::new(),
+    };
+    vec![ident.clone()]
 }
 
 /// Removes `#[flow(unbounded)]` from the body's `let`s, returning the names
@@ -782,7 +828,7 @@ fn expand_flow(
     let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
     let mut block = f.block.clone();
     unbounded.extend(take_unbounded_lets(&mut block)?);
-    let items = take_items(&mut block);
+    let items = take_items(&mut block)?;
     check_unbounded_names(&params, &block, &unbounded)?;
     let opts = crate::lower::Options {
         meta: &meta_path,
@@ -1075,6 +1121,7 @@ fn expand_flow(
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Outcome<#ok_ty> {
+            let __flow_guard = ::near_flow::__private::StepGuard;
             let __flow_outcome =
                 Self::#step_fn(__flow_this, __flow_params, __flow_cont, __flow_results).into_outcome(#convert);
             // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
@@ -1428,6 +1475,19 @@ mod tests {
         ] {
             assert!(!expanded(body.clone()).contains(stray), "{body}");
         }
+    }
+
+    /// The items a flow declares share one scope.
+    #[test]
+    fn items_of_one_name_in_two_blocks_are_refused() {
+        let err = expand_err(quote! {
+            if a > 1 { const LIMIT: u64 = 1; } else { const LIMIT: u64 = 2; }
+            { use std::fmt::Write; } { use std::io::Write; }
+            Ok(a)
+        });
+        assert!(err.contains("`LIMIT` is declared twice"), "{err}");
+        assert!(expand_err(quote! { { use std::fmt::Write as _; } { use std::io::Write as _; } Ok(a) })
+            .is_empty());
     }
 
     /// A step gas setting written in an unprofiled flow would do nothing.

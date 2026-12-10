@@ -686,6 +686,14 @@ fn acquire_outside_flow_code_panics() {
     tester().contract_mut().acquire_outside_flow();
 }
 
+/// After a tester receipt, code on the same thread runs in another.
+#[test]
+fn a_flow_called_after_a_tester_receipt_runs() {
+    let mut t = tester();
+    t.start(|c| c.no_await());
+    let _ = t.contract_mut().no_await();
+}
+
 #[test]
 fn a_nested_item_keeps_its_own_self() {
     let mut t = tester();
@@ -706,11 +714,14 @@ fn outside_the_tester_each_flow_call_is_its_own_receipt() {
     let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(lab.nested(svc()))));
     let message = nested.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
     assert!(message.contains("a receipt runs one flow"), "{message}");
+    // The caught panic ended that receipt.
+    let _ = lab.no_await();
 }
 
+/// A plain method two flows share may hold a step setting, and also be
+/// called by a transaction: there it does nothing.
 #[test]
-#[should_panic(expected = "`gas_hint!` called outside flow code")]
-fn a_step_gas_setting_outside_flow_code_panics() {
+fn a_step_gas_setting_outside_flow_code_does_nothing() {
     tester().contract_mut().hint_outside_flow();
 }
 
