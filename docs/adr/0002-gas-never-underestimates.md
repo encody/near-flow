@@ -85,7 +85,7 @@ An `exact_gas` is the user's to set, including below the measurement. One below 
 near-flow's defaults remain only for unprofiled flows ([ADR 0007](0007-gas-settings-are-profiled.md)).
 
 *As implemented*:
-- A `.gas(..)`, `.reserve_gas(..)` or `.exact_gas(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen override below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `reserve_gas!`/`exact_gas!` statements outside a flow's code are compile errors.
+- A `.gas(..)`, `.reserve_gas(..)` or `.exact_gas(..)` written where the macro can't see it, in a helper function say, can't be a compile error: the macro sees only the flow's own code. It panics when the call is scheduled if it asks for more than the plan reserved, which reverts that step's receipt. An unseen exact setting below the plan is attached as written: it can't overspend the budget, and it is the user's explicit setting. `reserve_gas!`/`exact_gas!` statements outside a flow's code are compile errors.
 - Without a lockfile, every site is a gap, as with an empty one: a native build warns, and a wasm build that isn't profiling fails.
 - A step's layout hash covers its code but not where the flow sits in its file: the locations that bounded loops and `join_at_most` trace are kept in the flow's metadata, not in the step code. An edit elsewhere in the file doesn't make a step stale, now that stale steps fail the build.
 - The warnings for an `exact_gas` below its measurement and for `warn_prepaid_gas_above` (D) are evaluated by the compiler on the constants as written, so a constant expression, a `reserve_gas`, or a loop bound named by a constant counts at its value.
@@ -182,7 +182,7 @@ These remain empirical: tests plus `reserve_gas` settings, with E as the safety 
 
 ## Alternatives considered
 
-- **Static worst-case analysis of the Wasm.** It would bound instruction counts without tests, but loops and host calls whose cost depends on data (storage, decoding) have no static bound without the same caps and hints, and it would have to be redone for each compiler output. A–C get the same guarantee for the code near-flow controls, with far less machinery.
+- **Static worst-case analysis of the Wasm.** It would bound instruction counts without tests, but loops and host calls whose cost depends on data (storage, decoding) have no static bound without the same caps and floors, and it would have to be redone for each compiler output. A–C get the same guarantee for the code near-flow controls, with far less machinery.
 - **Branch coverage instead of regions.** Requiring coverage of every branch still leaves the worst path untested; regions turn coverage into a bound.
 - **Fitting a line to sizes.** A least-squares line passes below some observations. A fixed part and a per-byte part, each the worst observed, give a line above all of them.
 - **The largest marginal cost between pairs of observations.** Two observations of nearly equal size whose costs differ by content give a slope of their whole difference per byte, which reproduces the blow-up at the cap.

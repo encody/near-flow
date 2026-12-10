@@ -91,7 +91,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let mut docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
         // The method's floor: what the callee needs, recorded by profiling
         // as a `.reserve_gas(..)` at the call site is.
-        let floor = reserve_gas.as_ref().map(|gas| {
+        let reserve = reserve_gas.as_ref().map(|gas| {
             let line = format!(" Reserves at least `{}` (the interface's `reserve_gas`).", quote!(#gas));
             docs.extend([syn::parse_quote!(#[doc = ""]), syn::parse_quote!(#[doc = #line])]);
             quote!(.reserve_gas(#gas))
@@ -182,7 +182,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #(#cfgs)*
             #(#docs)*
             pub fn #method(&self, #(#arg_names: #arg_tys),*) -> ::near_flow::Call<#ret, #format> {
-                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())#floor
+                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())#reserve
             }
         });
     }

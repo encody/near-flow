@@ -274,9 +274,9 @@ impl Lockfile {
                 (Some(b), _) if gas > b => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
                 // A run would panic asking for more than its plan, or a
                 // changed exact setting would be reserved at its old value.
-                (Some(b), Some(h)) if h > b || (worst.exact && h != b) => {
-                    let what = if worst.exact { "exact gas setting" } else { "gas setting" };
-                    out.push(format!("{key}: {what} of {h} gas, but its bound is {b}"))
+                (Some(b), Some(setting)) if setting > b || (worst.exact && setting != b) => {
+                    let what = if worst.exact { "exact_gas" } else { "reserve_gas" };
+                    out.push(format!("{key}: `{what}` of {setting} gas, but its bound is {b}"))
                 }
                 _ => {}
             }
@@ -361,7 +361,7 @@ impl Worst {
     fn bound(&self, margin: Margin) -> u64 {
         match self.setting {
             Some(h) if self.exact => h,
-            floor => margin.bound(self.gas).max(floor.unwrap_or(0)),
+            reserved => margin.bound(self.gas).max(reserved.unwrap_or(0)),
         }
     }
 }
@@ -1019,14 +1019,14 @@ mod tests {
     #[test]
     fn settings_raise_or_set_bounds() {
         let mut lock = Lockfile::new();
-        let mut floored = obs("f", 1, Measured::Call { index: 0 }, 10);
-        floored.setting = Some(50);
+        let mut reserved = obs("f", 1, Measured::Call { index: 0 }, 10);
+        reserved.setting = Some(50);
         let mut exact = obs("f", 1, Measured::Call { index: 1 }, 10);
         exact.setting = Some(5);
         exact.exact = true;
-        let mut low_floor = obs("f", 1, Measured::Call { index: 2 }, 10);
-        low_floor.setting = Some(3);
-        lock.apply(&[floored, exact.clone(), low_floor], Margin { percent: 20, floor: 0 });
+        let mut low_reserve = obs("f", 1, Measured::Call { index: 2 }, 10);
+        low_reserve.setting = Some(3);
+        lock.apply(&[reserved, exact.clone(), low_reserve], Margin { percent: 20, floor: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![50, 5, 12]);
         let weak = weak_settings(&[exact]);
         assert!(weak[0].contains("`exact_gas` of 5 is below the 10 gas it used"), "{weak:?}");
@@ -1035,7 +1035,7 @@ mod tests {
     /// An exact setting sets a bound only when every run had it: a run without
     /// one, on a path where it isn't written, keeps its usage in the bound.
     #[test]
-    fn exact_gas_on_some_runs_is_a_floor() {
+    fn an_exact_setting_on_some_runs_is_a_floor() {
         let mut exact = obs("f", 1, Measured::Call { index: 0 }, 4);
         exact.setting = Some(5);
         exact.exact = true;
@@ -1087,12 +1087,12 @@ mod tests {
         let mut raised = obs("f", 1, Measured::Call { index: 0 }, 10);
         raised.setting = Some(50);
         let v = lock.violations(&[raised]);
-        assert!(v.len() == 1 && v[0].contains("gas setting of 50 gas, but its bound is 10"), "{v:?}");
+        assert!(v.len() == 1 && v[0].contains("`reserve_gas` of 50 gas, but its bound is 10"), "{v:?}");
         let mut lowered = obs("f", 1, Measured::Call { index: 0 }, 5);
         lowered.setting = Some(8);
         lowered.exact = true;
         let v = lock.violations(&[lowered]);
-        assert!(v.len() == 1 && v[0].contains("exact gas setting of 8 gas"), "{v:?}");
+        assert!(v.len() == 1 && v[0].contains("`exact_gas` of 8 gas"), "{v:?}");
     }
 
     #[test]
