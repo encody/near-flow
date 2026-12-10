@@ -857,7 +857,7 @@ fn expand_flow(
         )),
         params: quote!({
             #probes
-            ::near_flow::__private::bound::params(#params_bound, #max_args_len)
+            ::near_flow::__private::bound::params(#params_bound, #max_args_len, __flow_entry_len)
         }),
         outcome: quote!(Self::#outcome_fn()),
     };
@@ -890,6 +890,21 @@ fn expand_flow(
     let sizes = gas.sizes();
     let costs = format_ident!("__flow_costs");
     let runtime_budget = gas.runtime_budget(&names, &costs);
+    // The `.await`s in the entry's receipt (step 0 and the segments it
+    // joins into) outside loops: each checks the budget with its calls'
+    // arguments as sent, so the check before step 0 leaves them out.
+    let entry_awaits: Vec<u16> = {
+        let (mut seen, mut stack, mut awaits) = (std::collections::BTreeSet::new(), vec![0usize], Vec::new());
+        while let Some(seg) = stack.pop() {
+            if seen.insert(seg) {
+                let e = &lowered.edges[seg];
+                awaits.extend(e.awaits.iter().filter(|a| lowered.outside_loops.contains(a)));
+                stack.extend(e.joins.iter().map(|&j| j as usize));
+            }
+        }
+        awaits
+    };
+    let without_args = gas.without_args(&names, &entry_awaits);
     let max_gas = crate::gas::MAX_PREPAID_GAS;
     let cap_panic = format!("near-flow: flow `{name}`: {cap_message}");
 
@@ -1084,20 +1099,45 @@ fn expand_flow(
             let _ = Self::#budget_const;
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #(let #carried = ::near_flow::__private::bound::CarriedWitness::new();)*
+            // Whether this is the entry's receipt, and its parameters'
+            // length there: they are charged at it.
+            let __flow_entry = __flow_params.is_some();
+            let __flow_entry_len = if __flow_entry { ::near_flow::__private::input_len() } else { None };
             // The sizes table and what each receipt costs at it, for the
-            // entry's budget check and each `.await`: a receipt that ends the
-            // flow needs neither.
+            // budget checks and each `.await`: a receipt that ends the flow
+            // needs neither.
             let __flow_plan = || {
                 let __flow_sizes = #sizes;
                 let #costs = Self::#costs_fn(&__flow_sizes);
                 (__flow_sizes, #costs)
             };
-            if __flow_params.is_some() {
-                let (_, #costs) = __flow_plan();
-                ::near_flow::__private::check_budget(
-                    &Self::#meta_const,
-                    ::near_flow::__private::gas_max(#runtime_budget, #min_prepaid_gas),
-                );
+            let __flow_budget = |#costs: &[u64]| ::near_flow::__private::gas_max(#runtime_budget, #min_prepaid_gas);
+            // An `.await`'s plan. In the entry's receipt it checks the
+            // budget, with the arguments of the calls it schedules at what
+            // they send (`actual`, outside loops, where later iterations may
+            // send more): a shortfall still reverts the whole receipt.
+            let __flow_plan_await = |at: ::core::ops::Range<usize>,
+                                     actual: bool,
+                                     calls: &[::near_flow::__private::Pending]| {
+                let (mut __flow_sizes, mut #costs) = __flow_plan();
+                if __flow_entry {
+                    if actual {
+                        ::near_flow::__private::bound::actual_args(&mut __flow_sizes[at], calls);
+                        #costs = Self::#costs_fn(&__flow_sizes);
+                    }
+                    let __flow_need = __flow_budget(&#costs);
+                    ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_need);
+                }
+                (__flow_sizes, #costs)
+            };
+            // Before step 0 runs: the arguments of the `.await`s in the
+            // entry's receipt at 0, since each of those checks again.
+            if __flow_entry {
+                let (mut __flow_sizes, __flow_costs) = __flow_plan();
+                let __flow_with_args = __flow_budget(&__flow_costs);
+                #without_args
+                let __flow_need = __flow_budget(&Self::#costs_fn(&__flow_sizes));
+                ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_with_args);
             }
             #join_consts
             let mut __flow_cont = __flow_cont;

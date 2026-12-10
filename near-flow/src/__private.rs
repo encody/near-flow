@@ -14,7 +14,8 @@ pub use near_sdk;
 pub use serde;
 pub use serde_json;
 
-use crate::call::{Awaitable, Forwarded, Pending};
+pub use crate::call::Pending;
+use crate::call::{Awaitable, Forwarded};
 use crate::config;
 use crate::config::costs::messages::MAX_LINE;
 use crate::config::costs::tgas;
@@ -220,11 +221,55 @@ pub mod bound {
     /// One size the gas plan charges: at most `len` bytes, for `send` gas in
     /// the receipt sending it (or the callee, for a result) and `recv` in the
     /// receipt that receives it.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Size {
         pub len: u64,
         pub send: u64,
         pub recv: u64,
+    }
+
+    impl Size {
+        /// The same size at `len` bytes, if that is fewer: its prices per
+        /// byte kept.
+        fn at_most(self, len: u64) -> Size {
+            if len >= self.len {
+                return self;
+            }
+            let per_byte = |gas: u64| gas / self.len * len;
+            Size { len, send: per_byte(self.send), recv: per_byte(self.recv) }
+        }
+    }
+
+    /// An `.await`'s sizes (its continuation, then arguments and result per
+    /// call; a `join_at_most`'s calls share one pair) with every argument
+    /// at 0: what the entry charges them before step 0 runs, since each
+    /// `.await` in the entry's receipt checks the budget again with its own.
+    pub fn without_args(sizes: &mut [Size]) {
+        for args in sizes.iter_mut().skip(1).step_by(2) {
+            *args = Size::default();
+        }
+    }
+
+    /// An `.await`'s sizes (see [`without_args`]) with each call's arguments
+    /// at what it actually sends, where it's known (not for a promise
+    /// near-sdk's builder built): a `join_at_most`'s shared pair at the
+    /// longest of its calls'.
+    pub fn actual_args(sizes: &mut [Size], calls: &[super::Pending]) {
+        let pairs = (sizes.len() - 1) / 2;
+        let mut longest: Vec<Option<u64>> = vec![Some(0); pairs];
+        for (i, call) in calls.iter().enumerate() {
+            let slot = &mut longest[i.min(pairs - 1)];
+            *slot = match (*slot, call.args_len()) {
+                (Some(l), Some(len)) => Some(l.max(len as u64)),
+                _ => None,
+            };
+        }
+        for (pair, len) in longest.into_iter().enumerate() {
+            if let Some(len) = len {
+                let args = &mut sizes[1 + 2 * pair];
+                *args = args.at_most(len);
+            }
+        }
     }
 
     /// A continuation of `len` bytes, `vars` of them carried locals and the
@@ -315,10 +360,12 @@ pub mod bound {
         }
     }
 
-    /// A flow's parameters, which its entry decodes: at their bound
-    /// ([`json_object`]), else at the contract's argument cap.
-    pub fn params(json: Option<usize>, cap: usize) -> Size {
-        let len = json.unwrap_or(cap) as u64;
+    /// A flow's parameters, which its entry decodes: at `actual`, their
+    /// length in the entry, or at their bound ([`json_object`]), else at the
+    /// contract's argument cap.
+    pub fn params(json: Option<usize>, cap: usize, actual: Option<u64>) -> Size {
+        let bound = json.unwrap_or(cap) as u64;
+        let len = actual.map_or(bound, |actual| actual.min(bound));
         Size { len, send: 0, recv: len.saturating_mul(prices::JSON_DECODE_BYTE) }
     }
 
@@ -958,13 +1005,18 @@ pub struct CallsMeta {
 /// charged: the continuation, then each call's arguments and result (one
 /// pair for all the calls of a `join_at_most`). Each is a ceiling: arguments
 /// over theirs fail the flow, and a result is read at most at its own.
-pub fn await_calls<A: Awaitable>(
-    a: A,
+/// The calls an `.await` waits for.
+pub fn pending_calls<A: Awaitable>(a: A) -> Vec<Pending> {
+    let mut calls = Vec::new();
+    a.into_pending(&mut calls);
+    calls
+}
+
+pub fn await_calls(
+    calls: Vec<Pending>,
     planned: &[bound::Size],
     meta: &FlowMeta,
 ) -> (Vec<Pending>, CallsMeta) {
-    let mut calls = Vec::new();
-    a.into_pending(&mut calls);
     // `[arguments, result]` per call; a `join_at_most`'s calls share one.
     let (pairs, _) = planned[1..].as_chunks::<2>();
     let charged = |i: usize| pairs[i.min(pairs.len() - 1)].map(|s| s.len as usize);
@@ -1328,6 +1380,23 @@ pub const fn gas_max(a: u64, b: u64) -> u64 {
     }
 }
 
+/// The current receipt's input length, read into a register only: in the
+/// entry, its parameters. `None` natively, where `FlowTester` passes them
+/// without an input, so they are charged at their bound.
+pub fn input_len() -> Option<u64> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        const REGISTER: u64 = u64::MAX - 8;
+        // SAFETY: the register is near-flow's own.
+        unsafe {
+            near_sys::input(REGISTER);
+            Some(near_sys::register_len(REGISTER))
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    None
+}
+
 /// `STATE`'s length, read into a register only: not copied into memory.
 pub fn read_state_len(key: &[u8]) -> u64 {
     #[cfg(target_arch = "wasm32")]
@@ -1346,10 +1415,12 @@ pub fn read_state_len(key: &[u8]) -> u64 {
     env::storage_read(key).map_or(0, |v| v.len() as u64)
 }
 
-/// Fails the transaction before step 0 runs if it can't fund `budget`, the
-/// flow's most expensive path with every size at its bound and the
-/// contract's state at its length now.
-pub fn check_budget(meta: &FlowMeta, budget: u64) {
+/// Fails the transaction if it can't fund `budget`, the flow's most
+/// expensive path with every size at its bound (but those the entry knows)
+/// and the contract's state at its length now. Before step 0 runs, the
+/// arguments of the calls the entry's receipt schedules are left out, and
+/// `with_args` is the budget with them at their bounds, for the message.
+pub fn check_budget(meta: &FlowMeta, budget: u64, with_args: u64) {
     let prepaid = env::prepaid_gas();
     if budget > config::fees::MAX_PREPAID_GAS {
         env::panic_str(&format!(
@@ -1361,8 +1432,13 @@ pub fn check_budget(meta: &FlowMeta, budget: u64) {
         ));
     }
     if prepaid.as_gas() < budget {
+        let up_to = if with_args > budget {
+            format!(", up to {} ({with_args} gas) with the arguments of the calls it makes first", tgas(with_args))
+        } else {
+            String::new()
+        };
         env::panic_str(&format!(
-            "near-flow: flow `{}` needs at least {} of prepaid gas ({} gas), got {}",
+            "near-flow: flow `{}` needs at least {} of prepaid gas ({} gas){up_to}, got {}",
             meta.name,
             tgas(budget),
             budget,

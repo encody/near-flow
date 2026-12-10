@@ -516,7 +516,11 @@ accident. If one is stranded deliberately, `check_layout` refuses it.
 Every receipt near-flow creates gets *static* gas, fixed when the receipt is created. A
 resume receipt's static gas has to cover its own step, plus everything it creates, for
 the rest of the flow. The entry checks up front that the caller attached enough gas for
-the most expensive path through the whole flow. The design rule (ADR 0002) is: **no
+the most expensive path through the whole flow: before step 0 runs, with every size at its
+bound but its parameters, at their length, and the arguments of the calls its receipt
+schedules, left out; then at each of those `.await`s (outside loops), with its calls'
+arguments as built. A failed check panics in the entry's receipt, so nothing commits
+either way. The design rule (ADR 0002) is: **no
 underestimate is hidden**. Every cost is either bounded by construction, measured on every
 path by profiling, or a compile error.
 

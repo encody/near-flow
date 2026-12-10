@@ -625,15 +625,23 @@ async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A flow's budget, from the first transaction too small to start it. With
-/// less gas still, the receipt fails before the budget check.
+/// The budget a transaction reports when it can't fund it, if it does.
+fn reported(res: &ExecutionFinalResult) -> Option<u64> {
+    let text = failure_text(res);
+    text.split("of prepaid gas (").nth(1).and_then(|t| t.split(" gas)").next()).and_then(|g| g.parse().ok())
+}
+
+/// A flow's budget for `args`: from the first transaction too small to start
+/// it (with less gas still, the receipt fails before the budget check), then,
+/// funded with that, from the check of the calls its entry makes first, at
+/// what they send.
 async fn budget(user: &Account, contract: &Contract, method: &str, args: &Value) -> anyhow::Result<u64> {
+    let call = |gas: Gas| user.call(contract.id(), method).args_json(args).gas(gas).transact();
     for tgas in 2..30 {
-        let res =
-            user.call(contract.id(), method).args_json(args).gas(Gas::from_tgas(tgas)).transact().await?;
-        let text = failure_text(&res);
-        if let Some(gas) = text.split("of prepaid gas (").nth(1).and_then(|t| t.split(" gas)").next()) {
-            return Ok(gas.parse()?);
+        let res = call(Gas::from_tgas(tgas)).await?;
+        if let Some(before_step_0) = reported(&res) {
+            let res = call(Gas::from_gas(before_step_0)).await?;
+            return Ok(reported(&res).unwrap_or(before_step_0));
         }
         anyhow::ensure!(res.is_failure(), "{method} started with {tgas} Tgas before reporting its budget");
     }

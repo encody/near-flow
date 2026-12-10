@@ -148,6 +148,9 @@ pub struct Lowered {
     pub carried: Vec<Ident>,
     /// `const` declarations for join labels.
     pub join_consts: TokenStream,
+    /// The `.await`s (by the segment each resumes into) outside every loop:
+    /// in the entry's receipt, those charge their calls' arguments as sent.
+    pub outside_loops: BTreeSet<u16>,
     /// What each bounded loop and `join_at_most` is, with its location, for
     /// the trace line when it reaches its bound. Kept out of the steps' code,
     /// so that moving a flow in its file doesn't change its lockfile keys.
@@ -164,6 +167,7 @@ struct Lowerer<'a> {
     edges: Vec<(Vec<u16>, Vec<usize>)>,
     operands: Vec<Option<Expr>>,
     continuations: Vec<Option<TokenStream>>,
+    outside_loops: BTreeSet<u16>,
     /// Witnesses of what each `.await` with only bounded locals carries.
     carried: Vec<Ident>,
     detaches: Vec<Vec<CallSite>>,
@@ -563,6 +567,11 @@ impl<'a> Lowerer<'a> {
         });
         let reserve = quote!(__flow_costs[Self::#step_cost] #(#loop_terms)*);
         let (sizes_at, sizes_end) = (names.sizes_at(next), names.sizes_end(next));
+        // Inside a loop, a later iteration of this `.await` may send more.
+        let actual = self.loop_stack.is_empty();
+        if actual {
+            self.outside_loops.insert(next);
+        }
         let w = await_witness(aw);
         let stash = self.stash_carried(&carried);
         let (fits, continuation) = self.fits(&carried, operand_span, aw);
@@ -577,9 +586,11 @@ impl<'a> Lowerer<'a> {
             #calls_check
             #fits
             #w.bind(&__flow_call);
-            let (__flow_sizes, __flow_costs) = __flow_plan();
+            let __flow_pending = ::near_flow::__private::pending_calls(__flow_call);
+            let (__flow_sizes, __flow_costs) =
+                __flow_plan_await(Self::#sizes_at..Self::#sizes_end, #actual, &__flow_pending);
             let __flow_planned = &__flow_sizes[Self::#sizes_at..Self::#sizes_end];
-            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_call, __flow_planned, &#meta);
+            let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_pending, __flow_planned, &#meta);
             return #meta.await_exit(#next, #layout, #stash, __flow_meta, #reserve, __flow_calls, __flow_planned[0]);
         };
 
@@ -1139,6 +1150,7 @@ fn run_pass<'a>(
         panics: Vec::new(),
         bounds: Vec::new(),
         continuations: Vec::new(),
+        outside_loops: BTreeSet::new(),
         carried: Vec::new(),
         loops: Vec::new(),
         loop_stack: Vec::new(),
@@ -1262,7 +1274,16 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
             body: (b.head..=b.body_end).collect(),
         })
         .collect();
-    Ok(Lowered { loops, segments, edges, witnesses, carried, join_consts, bounds: l.bounds })
+    Ok(Lowered {
+        loops,
+        segments,
+        edges,
+        witnesses,
+        carried,
+        join_consts,
+        bounds: l.bounds,
+        outside_loops: l.outside_loops,
+    })
 }
 
 /// The step function has no `self`: each `self` in a segment becomes

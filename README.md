@@ -142,7 +142,11 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   across one `cargo build`, so build a traced contract on its own.
 - **Gas.** Every flow has a budget: the prepaid gas its most expensive path needs, including
   finalizers and the execution fee of every receipt it creates. The entry method checks it
-  before step 0 runs, so an underfunded transaction fails at once, naming the budget. A flow
+  before step 0 runs, so an underfunded transaction fails at once, naming the budget. Sizes
+  are charged at their bounds, except two the entry knows: its parameters, at their length,
+  and the arguments of the calls its own receipt schedules (outside loops), at what they
+  send. Those are checked again as each call is scheduled, which is still before anything
+  commits: a shortfall there reverts the whole receipt. A flow
   whose budget exceeds the protocol's 1 Pgas limit doesn't compile. Each resume step's static
   gas covers the rest of its path; awaited, forwarded and detached calls get their measured
   gas as static gas. Calls built with near-sdk's builder (`.returns::<R>()` and friends) keep

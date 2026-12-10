@@ -406,6 +406,16 @@ impl Plan {
     }
 
     /// The sizes table, as the step function computes it.
+    /// Statements setting the arguments of `awaits` in `__flow_sizes` to 0,
+    /// for the entry's check before step 0 runs.
+    pub fn without_args(&self, names: &Names, awaits: &[u16]) -> TokenStream {
+        let each = awaits.iter().filter(|s| self.await_sizes.contains_key(s)).map(|s| {
+            let (at, end) = (names.sizes_at(*s), names.sizes_end(*s));
+            quote!(::near_flow::__private::bound::without_args(&mut __flow_sizes[Self::#at..Self::#end]);)
+        });
+        quote!(#(#each)*)
+    }
+
     pub fn sizes(&self) -> TokenStream {
         let sizes = &self.sizes;
         quote!([#(#sizes),*])
