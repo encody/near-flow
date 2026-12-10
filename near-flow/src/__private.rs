@@ -1433,7 +1433,10 @@ pub fn check_budget(meta: &FlowMeta, budget: u64, with_args: u64) {
     }
     if prepaid.as_gas() < budget {
         let up_to = if with_args > budget {
-            format!(", up to {} ({with_args} gas) with the arguments of the calls it makes first", tgas(with_args))
+            format!(
+                ", up to {} ({with_args} gas) with the arguments of the calls it makes first",
+                tgas(with_args)
+            )
         } else {
             String::new()
         };

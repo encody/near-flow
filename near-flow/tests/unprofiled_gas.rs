@@ -150,7 +150,9 @@ fn an_interface_floor_is_a_call_floor() {
 /// be 25.1 Tgas at the default 64 KiB cap. A minimum, not what the flow
 /// will use.
 #[test]
-#[should_panic(expected = "needs at least 41.2 Tgas of prepaid gas (41213060286014 gas), up to 66.1 Tgas (66124668962366 gas)")]
+#[should_panic(
+    expected = "needs at least 41.2 Tgas of prepaid gas (41213060286014 gas), up to 66.1 Tgas (66124668962366 gas)"
+)]
 fn the_default_budget_is_a_minimum() {
     tester(20).start(|c| c.read(svc()));
 }

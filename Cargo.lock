@@ -1980,7 +1980,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "near-flow-example-fungible-token"
+version = "0.1.0"
+dependencies = [
+ "near-flow",
+ "near-flow-standards",
+ "near-sdk",
+]
+
+[[package]]
 name = "near-flow-example-mock-ft"
+version = "0.1.0"
+dependencies = [
+ "near-sdk",
+]
+
+[[package]]
+name = "near-flow-example-mock-receiver"
 version = "0.1.0"
 dependencies = [
  "near-sdk",

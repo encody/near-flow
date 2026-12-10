@@ -2,58 +2,58 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 3
-code_size = 276468
+code_size = 276460
 note = 788107607934
-reject = 635886635926
+reject = 635877921566
 
 [flows.audit.steps.0]
 layout = "ca524b8256a9b2c2"
-receipt = 2218659417226
+receipt = 2218566026189
 
 [flows.audit.steps.1]
 layout = "987c26fd492726d4"
-receipt = 1436034339740
-finalize = 686646136453
+receipt = 1436025625380
+finalize = 686637422093
 calls = [529064280411, 516570192522]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1131611608468
+receipt = 1131326448092
 forward = 525375884805
 
 [flows.holdings_untyped.steps.0]
 layout = "d07a4b07dea623bb"
-receipt = 1794264515073
+receipt = 1794254057841
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
-receipt = 1157971801519
-finalize = 693409154569
+receipt = 1157963087159
+finalize = 693400440209
 calls = [529064280411]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "a68d484524dd6bc1"
-receipt = 1832685591886
+receipt = 1832923936068
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
-receipt = 1338813881130
-finalize = 712863274327
+receipt = 1338805166770
+finalize = 712854559967
 calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "fc2e7a69d6337214"
-receipt = 1841799713214
+receipt = 1841816900584
 
 [flows.withdraw_checked.steps.1]
 layout = "2ac711cf27516f5f"
-receipt = 1444981255013
-finalize = 693409154569
+receipt = 1444972540653
+finalize = 693400440209
 calls = [529064280411]
 
 [flows.withdraw_checked.steps.3]
 layout = "7caf349a13239e12"
-receipt = 1347967394914
-finalize = 640311888682
+receipt = 1347958680554
+finalize = 640303174322
 calls = [646684372270]
