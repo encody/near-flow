@@ -130,23 +130,49 @@ fn a_result_cap_above_its_charge_reads_at_the_charge() {
     assert_eq!(run.result::<String>().as_deref(), Some(""), "too long at the charged 16 KiB");
 }
 
-#[test]
-#[should_panic(expected = "needs at least 41.3 Tgas of prepaid gas (41303370988646 gas), got 20.0 Tgas")]
-fn bounded_interfaces_are_charged_at_their_bounds() {
-    // An unprofiled flow's 40.1 Tgas of defaults and receipt fees, then 0.6
-    // Tgas by size: the call's arguments at this contract's 32-byte cap
-    // (their type's bound, `{"key":..}`, is 106), its result at its type's
-    // (a `u64`, 20), the continuation's trace fields, the flow's parameters
-    // at their bound and its outcome (a `u64`, or an error line), and
-    // reading the (empty) state. `unprofiled_gas`'s flow, with a `String`
-    // key under the default 64 KiB cap, is charged more.
-    let mut t = tester();
+/// Before step 0 runs, the entry checks everything but the calls' arguments.
+const BEFORE_STEP_0: u64 = 41_291_207_117_222;
+
+fn with_prepaid(gas: u64) -> FlowTester<Caps> {
+    let t = tester();
     testing_env!(VMContextBuilder::new()
         .current_account_id("caps.near".parse().unwrap())
         .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(Gas::from_tgas(20))
+        .prepaid_gas(Gas::from_gas(gas))
         .build());
-    t.start(|c| c.bounded(svc(), BoundedString::try_from("k").unwrap()));
+    t
+}
+
+#[test]
+#[should_panic(expected = "needs at least 41.3 Tgas of prepaid gas (41291207117222 gas), up to 41.3 Tgas \
+                           (41303370988646 gas) with the arguments of the calls it makes first, got 20.0 Tgas")]
+fn bounded_interfaces_are_charged_at_their_bounds() {
+    // An unprofiled flow's 40.1 Tgas of defaults and receipt fees, then 0.6
+    // Tgas by size: the call's result at its type's bound (a `u64`, 20), the
+    // continuation's trace fields, the flow's parameters at their bound (in
+    // a wasm build, at their length) and its outcome (a `u64`, or an error
+    // line), and reading the (empty) state. `unprofiled_gas`'s flow, with a
+    // `String` key under the default 64 KiB cap, is charged more.
+    with_prepaid(Gas::from_tgas(20).as_gas())
+        .start(|c| c.bounded(svc(), BoundedString::try_from("k").unwrap()));
+}
+
+/// A call step 0 schedules is charged its arguments at what it sends, when
+/// it's scheduled: at most their bound (`{"key":..}` at this contract's
+/// 32-byte cap, 12.2 Ggas).
+#[test]
+fn step_0s_calls_are_charged_their_arguments_as_sent() {
+    let start = |key: &str| {
+        let mut t = with_prepaid(BEFORE_STEP_0 + 6_000_000_000);
+        let key = BoundedString::try_from(key).unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            t.start(|c| c.bounded(svc(), key)).is_pending()
+        }))
+    };
+    assert_eq!(start("k").ok(), Some(true), "11 bytes of arguments fit");
+    let err = start(&"k".repeat(16)).unwrap_err();
+    let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("(41301090262754 gas)"), "26 bytes don't: {msg}");
 }
 
 #[test]
