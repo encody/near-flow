@@ -7,7 +7,7 @@
 //!
 //! // expands to, roughly:
 //! #[near_sdk::ext_contract(__near_sdk_ext_ft)]
-//! pub trait FungibleToken { /* unchanged, minus #[max_result_len] */ }
+//! pub trait FungibleToken { /* unchanged, minus #[max_result_len] and #[gas_hint] */ }
 //! pub mod ext_ft {
 //!     pub use super::__near_sdk_ext_ft::*;             // near-sdk's ext(), ext_on(), builder
 //!     pub fn ext_awaitable(account_id: AccountId) -> FungibleTokenAwaitable { .. }
@@ -16,7 +16,8 @@
 //!
 //! Each typed method returns a `Call<R>` with its arguments encoded as
 //! near-sdk's generated method encodes them, and builds the promise as it
-//! does. `ext_ft::__flow_bounds::<method>()` gives the bounds of the method's
+//! does, starting with the method's `#[gas_hint(..)]`, if it has one, as if
+//! the call site had written `.gas_hint(..)`. `ext_ft::__flow_bounds::<method>()` gives the bounds of the method's
 //! argument and result types, for the gas plan.
 
 use proc_macro2::TokenStream;
@@ -47,14 +48,15 @@ fn is_borsh_result(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// `#[max_result_len(N)]` on a method, removed from the attributes.
-fn take_max_result_len(attrs: &mut Vec<syn::Attribute>) -> syn::Result<Option<syn::LitInt>> {
+/// `#[name(..)]` on a method, removed from the attributes, its arguments
+/// parsed as `T`.
+fn take_attr<T: syn::parse::Parse>(attrs: &mut Vec<syn::Attribute>, name: &str) -> syn::Result<Option<T>> {
     let mut found = None;
     let mut err = None;
     attrs.retain(|a| {
-        if a.path().is_ident("max_result_len") {
-            match a.parse_args::<syn::LitInt>() {
-                Ok(lit) => found = Some(lit),
+        if a.path().is_ident(name) {
+            match a.parse_args::<T>() {
+                Ok(v) => found = Some(v),
                 Err(e) => err = Some(e),
             }
             false
@@ -82,10 +84,18 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut bounds = Vec::new();
     for item in &mut input.items {
         let TraitItem::Fn(m) = item else { continue };
-        let cap = take_max_result_len(&mut m.attrs)?;
+        let cap: Option<syn::LitInt> = take_attr(&mut m.attrs, "max_result_len")?;
+        let gas_hint: Option<syn::Expr> = take_attr(&mut m.attrs, "gas_hint")?;
         let method = m.sig.ident.clone();
         let method_str = method.to_string();
-        let docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
+        let mut docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
+        // The method's gas hint: a floor the callee needs, which profiling
+        // records as it records a hint at the call site.
+        let hint = gas_hint.as_ref().map(|gas| {
+            let line = format!(" Reserves at least `{}` (the interface's gas hint).", quote!(#gas));
+            docs.extend([syn::parse_quote!(#[doc = ""]), syn::parse_quote!(#[doc = #line])]);
+            quote!(.gas_hint(#gas))
+        });
         let cfgs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("cfg")).cloned().collect();
         if !m.sig.generics.params.is_empty() {
             return Err(syn::Error::new(
@@ -172,7 +182,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #(#cfgs)*
             #(#docs)*
             pub fn #method(&self, #(#arg_names: #arg_tys),*) -> ::near_flow::Call<#ret, #format> {
-                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())
+                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())#hint
             }
         });
     }
