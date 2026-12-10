@@ -31,12 +31,15 @@ impl Unprofiled {
         v.ok().and_then(|r| r.ok()).unwrap_or(0)
     }
 
-    /// `demanding`, with the interface's hint and `tgas` more (`0`: none),
-    /// or exactly `exact` Tgas.
-    pub async fn demand(&mut self, svc: AccountId, tgas: u64, exact: u64) -> u64 {
-        let call = ext_svc::ext_awaitable(svc).demanding();
-        let call = if tgas > 0 { call.gas_hint(Gas::from_tgas(tgas)) } else { call };
-        let call = if exact > 0 { call.gas_override(Gas::from_tgas(exact)) } else { call };
+    /// `demanding`, with the interface's hint, `extra` more and `exact`.
+    pub async fn demand(&mut self, svc: AccountId, extra: Option<u64>, exact: Option<u64>) -> u64 {
+        let mut call = ext_svc::ext_awaitable(svc).demanding();
+        if let Some(tgas) = extra {
+            call = call.gas_hint(Gas::from_tgas(tgas));
+        }
+        if let Some(tgas) = exact {
+            call = call.gas_override(Gas::from_tgas(tgas));
+        }
         call.await.ok().and_then(|r| r.ok()).unwrap_or(0)
     }
 
@@ -131,11 +134,11 @@ fn calls_get_their_own_settings() {
 #[test]
 fn an_interface_hint_is_a_call_hint() {
     let mut t = tester(300);
-    let run = t.start(|c| c.demand(svc(), 0, 0));
+    let run = t.start(|c| c.demand(svc(), None, None));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(15).as_gas());
-    let run = t.start(|c| c.demand(svc(), 5, 0));
+    let run = t.start(|c| c.demand(svc(), Some(5), None));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(20).as_gas(), "hints add up");
-    let run = t.start(|c| c.demand(svc(), 5, 3));
+    let run = t.start(|c| c.demand(svc(), Some(5), Some(3)));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(3).as_gas(), "an override wins");
 }
 
