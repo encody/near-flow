@@ -9,10 +9,10 @@ use std::marker::PhantomData;
 use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, MAX_LINE, TRACE_ID_LEN};
 use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapArgs};
 use near_flow::config::costs::messages::{FINALIZE_ARGS_LEN, WRAP_ARGS_LEN};
-use near_flow::drain::InFlight;
+use near_flow::drain::{Entry, InFlight};
 use near_flow::{BoundedString, BoundedVec, Call, MaxBorshSize};
 
-const RECORDED_FOR: u32 = 4;
+const RECORDED_FOR: u32 = 5;
 
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let cont = Continuation {
@@ -36,10 +36,15 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ("FlowOutcome::Done", borsh::to_vec(&FlowOutcome::Done { value: vec![1], exit: 4 }).unwrap()),
         ("FlowOutcome::Failed", borsh::to_vec(&FlowOutcome::Failed { error: vec![2], exit: 5 }).unwrap()),
         (
-            "drain::InFlight",
-            borsh::to_vec(&InFlight { id: 7, flow: "f".into(), last_step_height: 9 }).unwrap(),
+            "drain::Entry",
+            borsh::to_vec(&Entry {
+                record: InFlight { id: 7, flow: "f".into(), last_step_height: 9 },
+                prev: 3,
+                next: 5,
+            })
+            .unwrap(),
         ),
-        ("drain index", borsh::to_vec(&vec![7u64]).unwrap()),
+        ("drain head", borsh::to_vec(&7u64).unwrap()),
     ]
 }
 
@@ -52,8 +57,8 @@ const RECORDED: &[(&str, &str)] = &[
     ("WrapArgs", "0300060000000100000070"),
     ("FlowOutcome::Done", "0001000000010400"),
     ("FlowOutcome::Failed", "0101000000020500"),
-    ("drain::InFlight", "070000000000000001000000660900000000000000"),
-    ("drain index", "010000000700000000000000"),
+    ("drain::Entry", "07000000000000000100000066090000000000000003000000000000000500000000000000"),
+    ("drain head", "0700000000000000"),
 ];
 
 fn hex(bytes: &[u8]) -> String {

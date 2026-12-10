@@ -1,7 +1,7 @@
 # near-flow
 
 `async`/`.await` cross-contract calls for NEAR contracts, as a companion crate to
-[`near-sdk`](https://docs.rs/near-sdk). Design: [ADR 0001](docs/adr/0001-near-flow.md).
+[`near-sdk`](https://docs.rs/near-sdk). Design: [ADR 0001](docs/adr/0001-near-flow.md); how it works: [docs/implementation.md](docs/implementation.md).
 
 ```rust
 #[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
@@ -307,7 +307,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   set how many calls an `.await` labels and notes it carries. Borrows cannot cross an
   `.await`.
 - Liveness is syntactic: a local is carried across an `.await` if its name is used
-  afterwards.
+  afterwards before a `let` binds it again.
 - Items a flow declares (`fn`, `struct`, `use`, ..) are visible in all of it, whichever block
   declares them: two of one name are a compile error.
 - A receipt runs at most one flow: a flow's entry method called from code that already runs a
@@ -315,7 +315,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   flow, `.await` a call to the contract's own account through an `#[near_flow::ext]`
   interface; put logic two flows share in a plain method, which costs no receipt (ADR 0008).
 - In a statement with an `.await`, only the call builder may be evaluated before it (plus
-  locals and literals, whose value is the same either side). `foo(a(), call.await)` is
+  locals and literals the call builder doesn't name, whose value is then the same either
+  side: the call is built first). `foo(a(), call.await)` and `foo(n, call(&mut n).await)` are
   rejected. Postfix operations on the result and the `let ... else` / `match` around it
   run at the start of the next step.
 - After an `.await`, `self` is read from storage again, by the steps that use it only.

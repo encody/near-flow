@@ -23,7 +23,7 @@ use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
 
 use crate::analysis::{
-    cond_bindings, contains_await, hoist_stmt, pattern_bindings, uses_in_stmts, Binding, LoopTarget, Rewriter,
+    cond_bindings, contains_await, hoist_stmt, live_before, pattern_bindings, Binding, LoopTarget, Rewriter,
 };
 use crate::gas::Count;
 use crate::hints::CallSite;
@@ -363,9 +363,7 @@ impl<'a> Lowerer<'a> {
         let label = join_const(label);
         out.extend(quote! {
             __flow_cont = ::near_flow::__private::Continuation {
-                flow: 0,
                 step: #label,
-                schema: [0u8; 8],
                 vars: #stash,
                 ..::core::default::Default::default()
             };
@@ -403,13 +401,13 @@ impl<'a> Lowerer<'a> {
                     self.error(span, "near-flow: `max_iterations` only applies to loops containing `.await`");
                 }
             }
-            if stmts.is_empty() {
-                if let Stmt::Expr(e, None) = stmt {
-                    out.extend(self.lower_tail(e, scope, k, live_out));
+            let tail = stmts.is_empty() && matches!(&stmt, Stmt::Expr(_, None));
+            if !contains_await(&stmt) {
+                if tail {
+                    let Stmt::Expr(e, None) = stmt else { unreachable!() };
+                    out.extend(self.apply(Some(e), scope, k));
                     return out;
                 }
-            }
-            if !contains_await(&stmt) {
                 out.extend(self.plain_stmt(stmt, scope));
                 continue;
             }
@@ -429,6 +427,8 @@ impl<'a> Lowerer<'a> {
             }
             let span = stmt.span();
             match split_form(stmt) {
+                // Branches deliver the flow's value straight to `k`: no join.
+                Some((None, expr)) if tail => out.extend(self.branches(expr, scope, k, live_out)),
                 Some((bind, expr)) => {
                     let rest: Vec<Stmt> = stmts.into();
                     out.extend(self.split_stmt(bind, expr, rest, scope, k, live_out));
@@ -466,36 +466,6 @@ impl<'a> Lowerer<'a> {
         out
     }
 
-    fn lower_tail(
-        &mut self,
-        e: Expr,
-        scope: &mut Scope,
-        k: &Cont,
-        live_out: &BTreeSet<String>,
-    ) -> TokenStream {
-        if !contains_await(&e) {
-            return self.apply(Some(e), scope, k);
-        }
-        let mut stmt = Stmt::Expr(e, None);
-        let ph = placeholder(self.awaits);
-        let mut blocked = None;
-        let hoisted = hoist_stmt(&mut stmt, &ph, &mut blocked);
-        if let Some(e) = blocked {
-            self.errors.push(e);
-            return TokenStream::new();
-        }
-        if let Some(operand) = hoisted {
-            return self.await_boundary(operand, vec![stmt], scope, k, live_out);
-        }
-        let Stmt::Expr(e, None) = stmt else { unreachable!() };
-        if is_split_expr(&e) {
-            // Branches deliver their values straight to `k`: no join needed.
-            return self.branches(e, scope, k, live_out);
-        }
-        let span = e.span();
-        self.error(span, UNSUPPORTED)
-    }
-
     /// Applies continuation `k` to `value` (the block's tail, or `()`).
     fn apply(&mut self, value: Option<Expr>, scope: &Scope, k: &Cont) -> TokenStream {
         if let Some(v) = &value {
@@ -515,20 +485,8 @@ impl<'a> Lowerer<'a> {
                     Some(v) => self.rw.rewrite_expr(v).to_token_stream(),
                     None => quote!(()),
                 };
-                let mut out = TokenStream::new();
-                let mut pattern_ids: Vec<usize> = Vec::new();
-                match bind {
-                    Some((pat, ids)) => {
-                        out.extend(quote!(let #pat = #value;));
-                        out.extend(self.binds(ids));
-                        pattern_ids.extend(ids);
-                    }
-                    None => out.extend(quote!(let _ = #value;)),
-                }
-                for &id in inputs {
-                    if pattern_ids.contains(&id) {
-                        continue;
-                    }
+                let bound: &[usize] = bind.as_ref().map_or(&[], |(_, ids)| ids);
+                for &id in inputs.iter().filter(|id| !bound.contains(id)) {
                     let name = self.vars[id].ident.clone();
                     if scope.lookup(&self.vars, &name.to_string()) != Some(id) {
                         self.errors.push(syn::Error::new(
@@ -541,19 +499,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 self.edges[self.current as usize].1.push(*label);
-                let stash = self.stash(inputs);
-                let label = join_const(*label);
-                out.extend(quote! {
-                    __flow_cont = ::near_flow::__private::Continuation {
-                        flow: 0,
-                        step: #label,
-                        schema: [0u8; 8],
-                        vars: #stash,
-                        ..::core::default::Default::default()
-                    };
-                    continue '__flow_loop;
-                });
-                out
+                self.jump(*label, bind.as_ref(), inputs, value)
             }
         }
     }
@@ -568,9 +514,7 @@ impl<'a> Lowerer<'a> {
     ) -> TokenStream {
         let aw = self.awaits;
         self.awaits += 1;
-        let mut live = uses_in_stmts(&remaining);
-        live.extend(live_out.iter().cloned());
-        let captured = self.capture(scope, &live);
+        let captured = self.capture(scope, &live_before(&remaining, live_out));
         let next = self.alloc_segment();
         self.edges[self.current as usize].0.push(next);
         self.operands[next as usize] = Some(operand.clone());
@@ -713,8 +657,7 @@ impl<'a> Lowerer<'a> {
         };
         let (iter, items) = (iter_var(li), Ident::new(&format!("__flow_items_{li}"), items_span));
 
-        let mut rest_live = uses_in_stmts(&rest);
-        rest_live.extend(live_out.iter().cloned());
+        let rest_live = live_before(&rest, live_out);
         let exit_inputs = self.capture(scope, &rest_live);
         let exit_label = self.join_labels.len();
         self.join_labels.push(None);
@@ -735,10 +678,16 @@ impl<'a> Lowerer<'a> {
         let ids = self.declare_all(&[Binding { ident: iter.clone(), mutable: true }], &mut loop_scope);
         pre.extend(self.binds(&ids));
 
-        let mut head_live = uses_in_stmts(&body.stmts);
-        if let LoopKind::While(cond) = &kind {
-            head_live.extend(uses_in_stmts(&[Stmt::Expr(cond.clone(), None)]));
-        }
+        // Live at the head: what its check and the body read before binding,
+        // and, through `break` or the bound, what the code after the loop does.
+        let mut head_live = live_before(&body.stmts, &rest_live);
+        let (bound, cond) = match &kind {
+            LoopKind::For(pat, _) => (pattern_bindings(pat), None),
+            LoopKind::While(cond) => (cond_bindings(cond), Some(Stmt::Expr(cond.clone(), None))),
+            LoopKind::Loop => (Vec::new(), None),
+        };
+        bound.iter().for_each(|b| _ = head_live.remove(&b.ident.to_string()));
+        let mut head_live = live_before(cond.as_slice(), &head_live);
         head_live.extend(rest_live.iter().cloned());
         head_live.extend(synthetic);
         let head_inputs = self.capture(&loop_scope, &head_live);
@@ -845,8 +794,7 @@ impl<'a> Lowerer<'a> {
         k: &Cont,
         live_out: &BTreeSet<String>,
     ) -> TokenStream {
-        let mut rest_live = uses_in_stmts(&rest);
-        rest_live.extend(live_out.iter().cloned());
+        let rest_live = live_before(&rest, live_out);
 
         let mut join_scope = scope.clone();
         let bind = bind.map(|pat| {
@@ -859,7 +807,15 @@ impl<'a> Lowerer<'a> {
         self.join_labels.push(None);
         let kj = Cont::Join { label, bind, inputs: inputs.clone() };
 
-        let code = self.branches(expr, scope, &kj, &rest_live);
+        // The branches deliver what the pattern binds: its names, live after
+        // the statement, are not live in them.
+        let mut branch_live = rest_live.clone();
+        if let Cont::Join { bind: Some((pat, _)), .. } = &kj {
+            for b in pattern_bindings(pat) {
+                branch_live.remove(&b.ident.to_string());
+            }
+        }
+        let code = self.branches(expr, scope, &kj, &branch_live);
 
         let n = self.alloc_segment();
         self.join_labels[label] = Some(n);

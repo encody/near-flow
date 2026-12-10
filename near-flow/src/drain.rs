@@ -52,7 +52,12 @@ use near_sdk::env;
 pub const DEFAULT_STALE_AFTER_BLOCKS: u64 = 500;
 
 const DRAINING_KEY: &[u8] = b"__nf:draining";
-const INDEX_KEY: &[u8] = b"__nf:in_flight";
+/// The id of the most recently recorded flow in flight: the head of a
+/// doubly linked list through the records, so recording and ending a flow
+/// touch a fixed number of entries however many flows are in flight, and
+/// cost the gas profiling measured. It exists exactly while a flow is in
+/// flight, which every version of near-flow checks the same way.
+const FIRST_KEY: &[u8] = b"__nf:in_flight";
 const RECORD_PREFIX: &[u8] = b"__nf:flow:";
 
 /// A flow that is waiting for a call.
@@ -128,8 +133,8 @@ pub fn assert_drained() {
     if !is_draining() {
         env::panic_str("near-flow: not upgrading: no drain is in progress (call `drain::start()` first)");
     }
-    // The index is removed when its last flow ends.
-    if env::storage_has_key(INDEX_KEY) {
+    // The list's head is removed when its last flow ends.
+    if env::storage_has_key(FIRST_KEY) {
         let flows: Vec<String> = in_flight()
             .iter()
             .map(|r| format!("{} (`{}`, last step at block {})", r.id, r.flow, r.last_step_height))
@@ -140,9 +145,16 @@ pub fn assert_drained() {
     }
 }
 
-/// Every flow recorded as in flight, stuck ones included.
+/// Every flow recorded as in flight, stuck ones included: the list up to
+/// its first record this code can't read.
 pub fn in_flight() -> Vec<InFlight> {
-    read_index().into_iter().filter_map(read_record).collect()
+    let mut flows = Vec::new();
+    let mut next = read_first();
+    while let Some(e) = (next != 0).then(|| read_entry(next)).flatten() {
+        next = e.next;
+        flows.push(e.record);
+    }
+    flows
 }
 
 /// Flows with no progress within `stale_after_blocks`. Almost always a bug;
@@ -155,7 +167,7 @@ pub fn stuck(stale_after_blocks: u64) -> Vec<InFlight> {
 /// A receipt of it that arrives later fails instead of continuing it.
 /// Refuses a flow that made progress within `stale_after_blocks`.
 pub fn abandon(flow_id: u64, stale_after_blocks: u64) -> Result<InFlight, AbandonError> {
-    let record = read_record(flow_id).ok_or(AbandonError::NotFound)?;
+    let record = read_entry(flow_id).ok_or(AbandonError::NotFound)?.record;
     if !record.is_stuck(stale_after_blocks) {
         return Err(AbandonError::StillProgressing(record));
     }
@@ -167,36 +179,54 @@ pub fn abandon(flow_id: u64, stale_after_blocks: u64) -> Result<InFlight, Abando
     Ok(record)
 }
 
+/// A flow's record as stored: with its neighbours in the list (0: none).
+#[doc(hidden)]
+#[derive(BorshSerialize, BorshDeserialize)]
+pub struct Entry {
+    pub record: InFlight,
+    pub prev: u64,
+    pub next: u64,
+}
+
 fn record_key(id: u64) -> Vec<u8> {
     [RECORD_PREFIX, &id.to_le_bytes()].concat()
 }
 
-fn read_record(id: u64) -> Option<InFlight> {
-    env::storage_read(&record_key(id)).and_then(|b| InFlight::try_from_slice(&b).ok())
+fn read_entry(id: u64) -> Option<Entry> {
+    env::storage_read(&record_key(id)).and_then(|b| Entry::try_from_slice(&b).ok())
 }
 
-fn read_index() -> Vec<u64> {
-    env::storage_read(INDEX_KEY).and_then(|b| Vec::<u64>::try_from_slice(&b).ok()).unwrap_or_default()
+fn write_entry(e: &Entry) {
+    env::storage_write(&record_key(e.record.id), &borsh::to_vec(e).unwrap());
 }
 
-fn write_index(index: &[u64]) {
-    if index.is_empty() {
-        env::storage_remove(INDEX_KEY);
-    } else {
-        env::storage_write(INDEX_KEY, &borsh::to_vec(index).unwrap());
+fn read_first() -> u64 {
+    env::storage_read(FIRST_KEY).and_then(|b| u64::try_from_slice(&b).ok()).unwrap_or(0)
+}
+
+/// Points `id`'s `prev` (else `next`) link at `to`.
+fn relink(id: u64, to: u64, prev: bool) {
+    if let Some(mut e) = read_entry(id) {
+        *(if prev { &mut e.prev } else { &mut e.next }) = to;
+        write_entry(&e);
     }
 }
 
 /// Records that flow `id` took a step now and is waiting for a call.
 pub(crate) fn record_step(id: u64, flow: &str) {
-    let key = record_key(id);
-    if !env::storage_has_key(&key) {
-        let mut index = read_index();
-        index.push(id);
-        write_index(&index);
-    }
     let record = InFlight { id, flow: flow.to_owned(), last_step_height: env::block_height() };
-    env::storage_write(&key, &borsh::to_vec(&record).unwrap());
+    let entry = match read_entry(id) {
+        Some(e) => Entry { record, ..e },
+        None => {
+            let first = read_first();
+            if first != 0 {
+                relink(first, id, true);
+            }
+            env::storage_write(FIRST_KEY, &borsh::to_vec(&id).unwrap());
+            Entry { record, prev: 0, next: first }
+        }
+    };
+    write_entry(&entry);
 }
 
 /// Whether flow `id` is still recorded, i.e. hasn't ended or been abandoned.
@@ -209,10 +239,21 @@ pub(crate) fn end_flow(id: u64) {
     if id == 0 {
         return;
     }
-    if env::storage_remove(&record_key(id)) {
-        let mut index = read_index();
-        index.retain(|&i| i != id);
-        write_index(&index);
+    let entry = read_entry(id);
+    env::storage_remove(&record_key(id));
+    if let Some(e) = entry {
+        if e.prev == 0 {
+            if e.next == 0 {
+                env::storage_remove(FIRST_KEY);
+            } else {
+                env::storage_write(FIRST_KEY, &borsh::to_vec(&e.next).unwrap());
+            }
+        } else {
+            relink(e.prev, e.next, false);
+        }
+        if e.next != 0 {
+            relink(e.next, e.prev, true);
+        }
     }
     crate::locks::release_flow(id);
 }

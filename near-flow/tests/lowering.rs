@@ -81,6 +81,22 @@ impl Lab {
         total
     }
 
+    /// A local moved into the call and bound again after the `.await` has no
+    /// value across it, so it isn't carried (nor needs a bound).
+    pub async fn rebind(&mut self, svc: AccountId, key: String) -> String {
+        let n = val(ext_svc::ext_awaitable(svc.clone()).get(key).await);
+        let key = format!("k{n}");
+        key
+    }
+
+    /// Nor is one the branches' value binds again.
+    pub async fn rebind_in_branch(&mut self, svc: AccountId, key: String, call: bool) -> String {
+        let moved = key;
+        let key =
+            if call { val(ext_svc::ext_awaitable(svc.clone()).get(moved).await).to_string() } else { moved };
+        key
+    }
+
     /// An `else if` chain where some branches await, an early `return` after
     /// an await, and a unit result.
     pub async fn ladder(&mut self, svc: AccountId, n: u64) {
@@ -390,6 +406,21 @@ fn two_awaits_in_one_statement() {
     run.resolve(0, Ok(json!(40)));
     t.settle();
     assert_eq!(run.result::<u64>(), Some(42));
+}
+
+#[test]
+fn a_moved_local_bound_again_is_not_carried() {
+    let mut t = tester();
+    let run = t.start(|c| c.rebind(svc(), "a".into()));
+    run.resolve(0, Ok(json!(7)));
+    t.settle();
+    assert_eq!(run.result::<String>().unwrap(), "k7");
+    let run = t.start(|c| c.rebind_in_branch(svc(), "a".into(), true));
+    run.resolve(0, Ok(json!(7)));
+    t.settle();
+    assert_eq!(run.result::<String>().unwrap(), "7");
+    let run = t.start(|c| c.rebind_in_branch(svc(), "a".into(), false));
+    assert_eq!(run.result::<String>().unwrap(), "a");
 }
 
 #[test]
@@ -810,6 +841,26 @@ fn flows_are_recorded_while_in_flight() {
     // A flow that ends in step 0 is never in flight.
     t.start(|c| c.fire(svc()));
     assert!(drain::in_flight().is_empty());
+}
+
+/// Flows end in any order: each leaves the others listed.
+#[test]
+fn flows_in_flight_end_in_any_order() {
+    use near_flow::drain;
+    let mut t = tester();
+    let runs: Vec<_> = (0..4).map(|_| t.start(|c| c.ladder(svc(), 1))).collect();
+    let ids = || drain::in_flight().iter().map(|r| r.id).collect::<Vec<_>>();
+    let all = ids();
+    assert_eq!(all.len(), 4);
+    // Listed newest first. End the middle, the newest, the oldest, the last.
+    for (n, i) in [1, 3, 0, 2].into_iter().enumerate() {
+        runs[i].succeed(0);
+        t.settle();
+        assert!(runs[i].is_done());
+        let left = ids();
+        assert_eq!(left.len(), 3 - n, "{left:?}");
+        assert!(!left.contains(&all[3 - i]), "{left:?}");
+    }
 }
 
 #[test]

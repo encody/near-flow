@@ -55,6 +55,19 @@ impl Loops {
         total
     }
 
+    /// A body may bind a name whose outer local is dead in the loop: the
+    /// outer `key` was moved before it, and nothing after the loop reads it.
+    pub async fn rebinds(&mut self, svc: AccountId, key: Key) -> u64 {
+        self.log.push(key.into_inner());
+        let mut total = 0u64;
+        #[max_iterations(2)]
+        for n in 0..2u8 {
+            let key: Key = format!("k{n}").try_into().unwrap();
+            total += val(ext_svc::ext_awaitable(svc.clone()).get(key).await);
+        }
+        total
+    }
+
     /// The same loop, logging its total afterwards.
     pub async fn first_three(&mut self, svc: AccountId, keys: Vec<Key>) -> u64 {
         let mut total = 0u64;
@@ -197,6 +210,15 @@ fn a_for_loop_awaits_each_item_in_turn() {
     feed(&mut t, &run, &[1, 2]);
     assert_eq!(run.result::<u64>(), Some(3));
     assert_eq!(t.contract().log(), vec!["a=1", "b=2"]);
+}
+
+#[test]
+fn a_loop_body_may_rebind_a_dead_name() {
+    let mut t = tester();
+    let run = t.start(|c| c.rebinds(svc(), "outer".try_into().unwrap()));
+    assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "k0" }));
+    feed(&mut t, &run, &[1, 2]);
+    assert_eq!(run.result::<u64>(), Some(3));
 }
 
 #[test]

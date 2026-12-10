@@ -148,13 +148,15 @@ pub fn combine(errors: Vec<syn::Error>) -> Result<(), syn::Error> {
 /// Finds the first `.await` that is evaluated unconditionally by `stmt`,
 /// replaces it with `placeholder` and returns the awaited operand.
 ///
-/// v1 rule: the only thing evaluated before an `.await` in its statement is
-/// the call builder itself (plus side-effect-free operands such as locals and
-/// literals, whose value is the same either side of the `.await`). Anything
-/// else (`foo(a(), call.await)`) would have to run in the previous step, so it
-/// is reported in `blocked`.
+/// The call builder is moved ahead of the operands written before it: the
+/// lowered code builds the call, awaits it, and only then evaluates them. So
+/// the only operands allowed before an `.await` in its statement are locals,
+/// literals and references to them, which the call builder doesn't name: their
+/// value is then the same either side (`f(n, call(bump(&mut n)).await)` would
+/// see the bumped `n`). Anything else (`foo(a(), call.await)`) would have to
+/// run in the previous step, so it is reported in `blocked`.
 pub fn hoist_stmt(stmt: &mut Stmt, placeholder: &Ident, blocked: &mut Option<syn::Error>) -> Option<Expr> {
-    let mut h = Hoister { ph: placeholder, blocked };
+    let mut h = Hoister { ph: placeholder, blocked, deferred: Uses::default() };
     match stmt {
         Stmt::Local(local) => local.init.as_mut().and_then(|init| h.expr(&mut init.expr)),
         Stmt::Expr(e, _) => h.expr(e),
@@ -178,6 +180,8 @@ fn is_pure(e: &Expr) -> bool {
 struct Hoister<'a> {
     ph: &'a Ident,
     blocked: &'a mut Option<syn::Error>,
+    /// The names in the operands the call builder is moved ahead of.
+    deferred: Uses,
 }
 
 impl Hoister<'_> {
@@ -199,13 +203,9 @@ impl Hoister<'_> {
                 return self.expr(child);
             }
             before_is_pure &= is_pure(child);
+            self.deferred.visit_expr(child);
         }
         None
-    }
-
-    fn opt<'e>(&mut self, e: Option<&'e mut Box<Expr>>) -> Option<&'e mut Expr> {
-        let _ = self;
-        e.map(|b| &mut **b)
     }
 
     fn expr(&mut self, e: &mut Expr) -> Option<Expr> {
@@ -215,6 +215,18 @@ impl Hoister<'_> {
                     return self.expr(&mut a.base);
                 }
                 let base = (*a.base).clone();
+                let mut named = Uses::default();
+                named.visit_expr(&base);
+                if let Some(name) = named.names.intersection(&self.deferred.names).next() {
+                    *self.blocked = Some(syn::Error::new(
+                        base.span(),
+                        format!(
+                            "near-flow: `{name}` is read before this `.await` in its statement, but its call \
+                             runs first, so it must not name `{name}`. Bind the awaited result with `let` first"
+                        ),
+                    ));
+                    return None;
+                }
                 let ph = self.ph;
                 *e = syn::parse_quote_spanned!(base.span()=> #ph);
                 Some(base)
@@ -242,8 +254,7 @@ impl Hoister<'_> {
             Expr::Paren(p) => self.expr(&mut p.expr),
             Expr::Index(i) => self.in_order([&mut *i.expr, &mut *i.index]),
             Expr::Range(r) => {
-                let start = self.opt(r.start.as_mut());
-                let end = self.opt(r.end.as_mut());
+                let (start, end) = (r.start.as_deref_mut(), r.end.as_deref_mut());
                 self.in_order(start.into_iter().chain(end))
             }
             Expr::Reference(r) => self.expr(&mut r.expr),
@@ -328,12 +339,25 @@ impl<'ast> Visit<'ast> for Uses {
     fn visit_item(&mut self, _: &'ast syn::Item) {}
 }
 
-pub fn uses_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
-    let mut u = Uses::default();
-    for s in stmts {
+/// The names live before `stmts`, given those live after them (`live_out`):
+/// a backward pass, `live = uses(s) ∪ (live − bound(s))`. Only a `let` of
+/// `stmts` itself rebinds a name for the rest of them; any use counts, even
+/// one a nested binding shadows, so the result may name more than is live
+/// but never less. A local moved before an `.await` and bound again after
+/// it is not live across it.
+pub fn live_before(stmts: &[Stmt], live_out: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut live = live_out.clone();
+    for s in stmts.iter().rev() {
+        if let Stmt::Local(l) = s {
+            for b in pattern_bindings(&l.pat) {
+                live.remove(&b.ident.to_string());
+            }
+        }
+        let mut u = Uses { names: std::mem::take(&mut live) };
         u.visit_stmt(s);
+        live = u.names;
     }
-    u.names
+    live
 }
 
 // ---------------------------------------------------------------------------

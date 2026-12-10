@@ -92,9 +92,9 @@ pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Bumped whenever a message near-flow encodes (continuations, finalizer and
-/// wrapper arguments, outcomes) changes layout or bounds; part of every
+/// wrapper arguments, outcomes, the drain's records) changes layout or bounds; part of every
 /// `SCHEMA_HASH`, and checked by near-flow's golden test.
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 
 #[doc(hidden)]
 #[proc_macro]
