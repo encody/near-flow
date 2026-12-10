@@ -179,6 +179,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   | Setting | Applies to | Effect |
   | --- | --- | --- |
   | `.gas_hint(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
+  | `#[gas_hint(g)]` | an `ext` interface method | each of its calls starts with `.gas_hint(g)`, for a callee that needs more gas than it uses |
   | `.gas_override(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled |
   | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` |
   | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` |

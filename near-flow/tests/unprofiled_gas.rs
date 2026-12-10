@@ -8,6 +8,10 @@ use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
     fn get(&self, key: String) -> u64;
+
+    /// Needs 15 Tgas, more than it uses.
+    #[gas_hint(Gas::from_tgas(15))]
+    fn demanding(&self) -> u64;
 }
 
 #[near(contract_state)]
@@ -25,6 +29,15 @@ impl Unprofiled {
     pub async fn read(&mut self, svc: AccountId) -> u64 {
         let v = ext_svc::ext_awaitable(svc).get("k".into()).gas_override(Gas::from_tgas(5)).await;
         v.ok().and_then(|r| r.ok()).unwrap_or(0)
+    }
+
+    /// `demanding`, with the interface's hint and `tgas` more (`0`: none),
+    /// or exactly `exact` Tgas.
+    pub async fn demand(&mut self, svc: AccountId, tgas: u64, exact: u64) -> u64 {
+        let call = ext_svc::ext_awaitable(svc).demanding();
+        let call = if tgas > 0 { call.gas_hint(Gas::from_tgas(tgas)) } else { call };
+        let call = if exact > 0 { call.gas_override(Gas::from_tgas(exact)) } else { call };
+        call.await.ok().and_then(|r| r.ok()).unwrap_or(0)
     }
 
     /// Settings are runtime values, written anywhere.
@@ -111,6 +124,19 @@ fn calls_get_their_own_settings() {
     let run = t.start(|c| c.hinted(svc(), 0));
     assert_eq!(run.pending_calls()[0].static_gas, 0, "no setting: the call lives on its share of unused gas");
     assert_eq!(run.pending_calls()[0].gas_weight, 1);
+}
+
+/// An interface method's `#[gas_hint]` starts each call with that hint: it
+/// adds up with the call site's, and an override wins over both.
+#[test]
+fn an_interface_hint_is_a_call_hint() {
+    let mut t = tester(300);
+    let run = t.start(|c| c.demand(svc(), 0, 0));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(15).as_gas());
+    let run = t.start(|c| c.demand(svc(), 5, 0));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(20).as_gas(), "hints add up");
+    let run = t.start(|c| c.demand(svc(), 5, 3));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(3).as_gas(), "an override wins");
 }
 
 /// Without a declared minimum, the entry checks for the defaults (entry 10,

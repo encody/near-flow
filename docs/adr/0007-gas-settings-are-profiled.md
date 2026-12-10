@@ -39,6 +39,7 @@ The first need is a correction at one call or step, inside a profiled flow. The 
 - **An override below what was used** is reported by profiling, against the raw usage, instead of by a compile warning.
 - **`--check` covers settings too.** It fails on a setting above its item's bound, which would panic in production, and on an override the bound no longer equals.
 - **One rule combines settings, on calls and steps alike.** Hints add up as a floor, so each helper a step calls can declare its own part. An override wins over every hint, whatever the order. Of two overrides, the last wins. (A call's last setting used to win and a step's settings all added up; neither was what a reader of the code would guess, and they disagreed.)
+- **An interface can declare a call's floor.** `#[gas_hint(<Gas>)]` on an `ext` trait method starts every call of that method with that `.gas_hint(..)`, as if each call site had written it. It is for a callee that refuses less gas than it uses (the MPC signer's `sign` refuses less than 15 Tgas but yields before using it), which profiling, measuring use, can't see. Nothing else about it is new: it is a run-time setting in the call, so profiling records it, it adds up with the call site's hints, and an override wins over it. A method without one is unchanged: no floor, its measured bound in a profiled flow, its share of unused gas in an unprofiled one. Interfaces get no override: an exact figure fixed for every caller would defeat profiling. (The rejected `#[gas(..)]` below was a planning constant the macro read at each call site; this is not.)
 - **A setting is only accepted where it can act.** `.gas_hint(..)` and `.gas_override(..)` exist only on calls started with `ext_awaitable`; a call built with near-sdk's builder has its gas set there. Written in an unprofiled flow's body (D), `gas_hint!` and `gas_override!` are a compile error. A helper may still contain them: in an unprofiled flow's step, and outside flow code, they do nothing. (Panicking outside flow code was tried and dropped: a plain method two flows share, as ADR 0008 recommends, may also be called by a transaction.)
 
 ### B. A gap is closed by a test, or by opting out
@@ -50,7 +51,7 @@ ADR 0002 B's two fixes for a gap were a test that reaches it or a setting inside
 | Level | What the user writes | For |
 | --- | --- | --- |
 | 0. Automatic | nothing | nearly every flow |
-| 1. Per call | `.gas_hint(..)` (a floor), `.gas_override(..)` (exact) | need 1: callees, profiler bugs |
+| 1. Per call | `.gas_hint(..)` (a floor), `.gas_override(..)` (exact); an interface method's `#[gas_hint(..)]` | need 1: callees, profiler bugs |
 | 2. Per step | `gas_hint!`, `gas_override!` | need 1, rarer: the flow's own code |
 | 3. Per flow | `#[flow(unprofiled)]`, `#[flow(unprofiled, min_prepaid_gas = <Gas>)]` | need 2 |
 | 3. Per impl block | `#[near_flow::flow(unprofiled)]` on the impl block | need 2, for a whole contract |
@@ -109,7 +110,7 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 
 - **Keep parsing settings (ADR 0002 B as is).** It plans unreached calls from their settings, but it can't express settings that depend on data, and it keeps two sources for the plan.
 - **Gas arguments as unit strings (`"200.5 Tgas"`), unit-named keys (`min_prepaid_gas_tgas = 200.5`) or suffixed literals (`200.5Tgas`, which rustc does pass to the macro).** Shorter, with fractions written naturally, but each needs its own parser and none accepts a named constant. G's `Gas` expressions are ordinary Rust.
-- **Gas declared on interface methods**, `#[gas(5)]` on an `ext` trait method, made into a constant that `#[flow]` names by path. It would size unprofiled budgets without profiling. But it brings back the syntactic call analysis A removes, it fails for calls built in helpers, and a callee's cost often depends on arguments.
+- **Gas declared on interface methods as a plan**, `#[gas(5)]` on an `ext` trait method, made into a constant that `#[flow]` names by path. It would size unprofiled budgets without profiling. But it brings back the syntactic call analysis A removes, it fails for calls built in helpers, and a callee's cost often depends on arguments.
 - **A lockfile from native tests**, a "settings only" profiling run over `FlowTester` tests. It keeps one plan source. But native runs can't measure the flow's own code, so every step would need a `gas_hint!`, and every call still needs a test that reaches it. For need 2 that is more work than an unprofiled flow, and it guarantees no more than its hints.
 - **A declared budget without gas weights.** The entry would check the user's figure, but the figure would still have to be split among receipts ahead of time, which needs per-step numbers again: the old manual mode.
 - **Gas weights for finalizers too.** Simpler, but a greedy call could starve the receipt that releases locks. Fixed finalizer reservations are what keep a stuck flow out of the failure modes.
