@@ -1,0 +1,13 @@
+[package]
+name = "near-flow-example-mock-signer"
+description = "A stand-in for NEAR's MPC signer, for near-flow's sandbox tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+near-sdk = { workspace = true, features = ["wee_alloc"] }

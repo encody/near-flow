@@ -46,7 +46,10 @@ fn wasm(package: &str) -> Vec<u8> {
             }
             assert!(cmd.status().expect("cargo build").success(), "building {packages:?} failed");
         };
-        build(&["near-flow-example-exchange", "near-flow-example-mock-ft"], None);
+        build(
+            &["near-flow-example-exchange", "near-flow-example-mock-ft", "near-flow-example-mock-signer"],
+            None,
+        );
         build(&["near-flow-example-probe"], Some("near-flow-example-probe/trace"));
         target.join("wasm32-unknown-unknown/release")
     });
@@ -325,6 +328,61 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     assert!(failure_text(&res).contains("forwarded call reverted"), "{}", failure_text(&res));
     let s: (String, String, u64) = probe.view("state").await?.json()?;
     assert_eq!(s.2, 2);
+    Ok(())
+}
+
+/// A flow awaits the MPC signer's `sign`, which answers through
+/// yield/resume: the request waits in the signer until the network (here,
+/// the test) responds, and the flow resumes with the signature.
+#[tokio::test]
+async fn a_flow_awaits_a_yielded_signature() -> anyhow::Result<()> {
+    let worker = near_workspaces::sandbox().await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let signer = deploy(&worker, "signer", "near-flow-example-mock-signer").await?;
+    probe.call("new").transact().await?.into_result()?;
+    signer.call("new").transact().await?.into_result()?;
+    let user = account(&worker, "user").await?;
+    let sign = || {
+        user.call(probe.id(), "sign_hash")
+            .args_json(json!({ "signer": signer.id(), "hash": vec![7u8; 32] }))
+            .max_gas()
+            .transact_async()
+    };
+    // Waits until the signer holds a request.
+    let requested = || async {
+        for _ in 0..50 {
+            if signer.view("pending").await?.json::<u32>()? > 0 {
+                return anyhow::Ok(());
+            }
+            worker.fast_forward(1).await?;
+        }
+        anyhow::bail!("the signer never got the request")
+    };
+
+    let pending = sign().await?;
+    requested().await?;
+    let scalar = "ee".repeat(32);
+    let signature = json!({
+        "scheme": "Secp256k1",
+        "big_r": { "affine_point": format!("02{}", "ab".repeat(32)) },
+        "s": { "scalar": scalar },
+        "recovery_id": 0,
+    });
+    signer.call("respond").args_json(json!({ "signature": signature })).transact().await?.into_result()?;
+    let res = record(&worker, pending.await?).await;
+    assert!(res.is_success(), "{res:#?}");
+    assert_eq!(res.json::<String>()?, scalar);
+    let s: (String, String, u64) = probe.view("state").await?.json()?;
+    assert_eq!(s.2, 1, "the step after the signature committed");
+
+    // No answer: the request times out (after 200 blocks), `sign` fails,
+    // and so does the flow.
+    let pending = sign().await?;
+    requested().await?;
+    worker.fast_forward(250).await?;
+    let res = record(&worker, pending.await?).await;
+    assert!(res.is_failure(), "{res:#?}");
+    assert!(failure_text(&res).contains("not signed"), "{}", failure_text(&res));
     Ok(())
 }
 

@@ -1,0 +1,158 @@
+//! A `#[near_flow::ext]` interface for the MPC signer: chain signatures, signed by NEAR's MPC network
+//! (`v1.signer` on mainnet, `v1.signer-prod.testnet` on testnet). It has no
+//! NEP, so this follows the contract's source,
+//! <https://github.com/near/mpc> (`crates/contract/src/api`).
+//!
+//! ```ignore
+//! use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
+//!
+//! let request = SignRequest { path: "ethereum-1".try_into().unwrap(), payload: Payload::ecdsa(hash), domain_id: 0 };
+//! let Ok(Ok(SignatureResponse::Secp256k1 { big_r, s, recovery_id })) = ext_mpc_signer::ext_awaitable(signer)
+//!     .sign(request)
+//!     .deposit(mpc::SIGN_DEPOSIT)
+//!     .await
+//! else { /* compensate */ };
+//! ```
+//!
+//! `sign` answers through yield/resume: the result arrives once the network
+//! has signed, some blocks later, or the call fails with "Request has timed
+//! out." if it doesn't. A flow simply awaits it.
+//!
+//! **Bounds.** Like `near-flow-standards`, every argument and result is
+//! bounded, so a flow's budget charges them at their bounds.
+//!
+//! **Gas.** `sign` refuses a call with less than 15 Tgas attached, which is
+//! more than it uses before it yields, so profiling alone would plan too
+//! little. The interface declares it as `sign`'s gas hint, so every call
+//! reserves at least that without a setting at the call site.
+
+use near_flow::{BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong};
+use near_sdk::{near, AccountId, Gas, NearToken};
+
+/// The deposit `sign` needs; more is refunded.
+pub const SIGN_DEPOSIT: NearToken = NearToken::from_yoctonear(1);
+
+/// The longest message an EdDSA payload signs, in bytes.
+pub const EDDSA_PAYLOAD_LEN: usize = 1232;
+
+/// Which of the network's keys signs, as the contract's domain registry
+/// numbers them (`0` is the original secp256k1 key).
+pub type DomainId = u64;
+
+/// The longest derivation path here, in bytes.
+pub const PATH_LEN: usize = 256;
+
+/// A derivation path: with the calling account, it picks the derived key
+/// that signs.
+pub type Path = BoundedString<PATH_LEN>;
+
+/// A public key: `"secp256k1:<base58>"` (64 bytes, without the `0x04`
+/// prefix), `"ed25519:<base58>"` or `"bls12381g2:<base58>"`.
+pub type PublicKey = BoundedString<160>;
+
+/// What to sign: a 32-byte hash for ECDSA, or a message for EdDSA. Hex in
+/// JSON.
+#[near(serializers = [json, borsh])]
+#[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
+pub enum Payload {
+    Ecdsa(BoundedString<64>),
+    Eddsa(BoundedString<{ 2 * EDDSA_PAYLOAD_LEN }>),
+}
+
+impl Payload {
+    /// A 32-byte hash, to sign with an ECDSA domain.
+    pub fn ecdsa(hash: [u8; 32]) -> Self {
+        Payload::Ecdsa(hex(&hash).try_into().expect("64 hex digits"))
+    }
+
+    /// A message of at most [`EDDSA_PAYLOAD_LEN`] bytes, to sign with an
+    /// EdDSA domain.
+    pub fn eddsa(message: &[u8]) -> Result<Self, TooLong> {
+        Ok(Payload::Eddsa(hex(message).try_into()?))
+    }
+}
+
+/// `sign`'s argument.
+#[near(serializers = [json, borsh])]
+#[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
+pub struct SignRequest {
+    pub path: Path,
+    #[serde(rename = "payload_v2")]
+    pub payload: Payload,
+    pub domain_id: DomainId,
+}
+
+/// A signature, by scheme.
+#[near(serializers = [json, borsh])]
+#[serde(tag = "scheme")]
+#[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
+pub enum SignatureResponse {
+    Secp256k1 { big_r: AffinePoint, s: Scalar, recovery_id: u8 },
+    Ed25519 { signature: BoundedVec<u8, 64> },
+}
+
+/// A compressed secp256k1 point, in hex.
+#[near(serializers = [json, borsh])]
+#[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
+pub struct AffinePoint {
+    pub affine_point: BoundedString<66>,
+}
+
+impl AffinePoint {
+    /// Its 33 bytes, or `None` if they aren't hex.
+    pub fn bytes(&self) -> Option<[u8; 33]> {
+        unhex(&self.affine_point)
+    }
+}
+
+/// A secp256k1 scalar, in hex.
+#[near(serializers = [json, borsh])]
+#[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
+pub struct Scalar {
+    pub scalar: BoundedString<64>,
+}
+
+impl Scalar {
+    /// Its 32 bytes, or `None` if they aren't hex.
+    pub fn bytes(&self) -> Option<[u8; 32]> {
+        unhex(&self.scalar)
+    }
+}
+
+#[near_flow::ext(ext_mpc_signer)]
+pub trait MpcSigner {
+    /// Needs [`SIGN_DEPOSIT`]. Signs `request`'s payload with the key
+    /// derived from the caller, `request.path` and `request.domain_id`.
+    ///
+    /// The gas hint is the least gas `sign` accepts (the contract's
+    /// `sign_call_gas_attachment_requirement_tera_gas` default).
+    #[gas_hint(Gas::from_tgas(15))]
+    fn sign(&mut self, request: SignRequest) -> SignatureResponse;
+
+    /// The network's key for `domain_id` (`0` if `None`).
+    fn public_key(&self, domain_id: Option<DomainId>) -> PublicKey;
+
+    /// The key `predecessor` (the caller if `None`) signs with at `path`.
+    fn derived_public_key(
+        &self,
+        path: Path,
+        predecessor: Option<AccountId>,
+        domain_id: Option<DomainId>,
+    ) -> PublicKey;
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let (pairs, []) = s.as_bytes().as_chunks::<2>() else { return None };
+    if pairs.len() != N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (o, pair) in out.iter_mut().zip(pairs) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
