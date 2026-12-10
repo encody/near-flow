@@ -113,7 +113,6 @@ impl Probe {
         let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) = ext_mpc_signer::ext_awaitable(signer)
             .sign(request)
             .deposit(mpc::SIGN_DEPOSIT)
-            .gas_hint(mpc::SIGN_GAS)
             .await
         else {
             return Err("not signed".into());

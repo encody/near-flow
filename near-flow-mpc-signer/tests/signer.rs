@@ -9,7 +9,7 @@ use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, Si
 use near_sdk::serde::{de::DeserializeOwned, Serialize};
 use near_sdk::serde_json::{self, json, Value};
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
+use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
 
 fn round_trips<T: Serialize + DeserializeOwned>(json: Value) -> T {
     let value: T = serde_json::from_value(json.clone()).unwrap();
@@ -95,7 +95,6 @@ impl Wallet {
         let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) = ext_mpc_signer::ext_awaitable(signer)
             .sign(request)
             .deposit(mpc::SIGN_DEPOSIT)
-            .gas_hint(mpc::SIGN_GAS)
             .await
         else {
             return None;
@@ -111,7 +110,7 @@ fn a_flow_signs() {
     let run = t.start(|c| c.sign_hash("v1.signer".parse().unwrap(), [1; 32]));
     let call = &run.pending_calls()[0];
     assert_eq!((call.method.as_str(), call.deposit), ("sign", 1));
-    assert!(call.static_gas >= mpc::SIGN_GAS.as_gas(), "the hint reserves what `sign` requires");
+    assert_eq!(call.static_gas, Gas::from_tgas(15).as_gas(), "the interface's hint reserves what `sign` requires");
     assert_eq!(call.args_json()["request"]["payload_v2"], json!({ "Ecdsa": "01".repeat(32) }));
     run.resolve(
         0,

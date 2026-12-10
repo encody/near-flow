@@ -10,7 +10,6 @@
 //! let Ok(Ok(SignatureResponse::Secp256k1 { big_r, s, recovery_id })) = ext_mpc_signer::ext_awaitable(signer)
 //!     .sign(request)
 //!     .deposit(mpc::SIGN_DEPOSIT)
-//!     .gas_hint(mpc::SIGN_GAS)
 //!     .await
 //! else { /* compensate */ };
 //! ```
@@ -22,19 +21,16 @@
 //! **Bounds.** Like `near-flow-standards`, every argument and result is
 //! bounded, so a flow's budget charges them at their bounds.
 //!
-//! **Gas.** `sign` refuses a call with less than [`SIGN_GAS`] attached, which
-//! is more than it uses before it yields, so profiling alone would plan too
-//! little: always set `.gas_hint(mpc::SIGN_GAS)` on the call.
+//! **Gas.** `sign` refuses a call with less than 15 Tgas attached, which is
+//! more than it uses before it yields, so profiling alone would plan too
+//! little. The interface declares it as `sign`'s gas hint, so every call
+//! reserves at least that without a setting at the call site.
 
 use near_flow::{BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong};
 use near_sdk::{near, AccountId, Gas, NearToken};
 
 /// The deposit `sign` needs; more is refunded.
 pub const SIGN_DEPOSIT: NearToken = NearToken::from_yoctonear(1);
-
-/// The least gas `sign` accepts (the contract's
-/// `sign_call_gas_attachment_requirement_tera_gas` default).
-pub const SIGN_GAS: Gas = Gas::from_tgas(15);
 
 /// The longest message an EdDSA payload signs, in bytes.
 pub const EDDSA_PAYLOAD_LEN: usize = 1232;
@@ -125,9 +121,12 @@ impl Scalar {
 
 #[near_flow::ext(ext_mpc_signer)]
 pub trait MpcSigner {
-    /// Needs [`SIGN_DEPOSIT`] and at least [`SIGN_GAS`]. Signs `request`'s
-    /// payload with the key derived from the caller, `request.path` and
-    /// `request.domain_id`.
+    /// Needs [`SIGN_DEPOSIT`]. Signs `request`'s payload with the key
+    /// derived from the caller, `request.path` and `request.domain_id`.
+    ///
+    /// The gas hint is the least gas `sign` accepts (the contract's
+    /// `sign_call_gas_attachment_requirement_tera_gas` default).
+    #[gas_hint(Gas::from_tgas(15))]
     fn sign(&mut self, request: SignRequest) -> SignatureResponse;
 
     /// The network's key for `domain_id` (`0` if `None`).
