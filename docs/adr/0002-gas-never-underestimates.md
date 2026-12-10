@@ -157,9 +157,9 @@ A finalizer compares and logs directly, since all its code is near-flow's. Step 
 
 This is the only check that sees mainnet's data. It costs one host call per receipt and one log line only when triggered, and it catches growth (state, callee changes, inputs larger than tested) before it becomes an out-of-gas failure.
 
-### F. The margin has a floor
+### F. The margin has a minimum
 
-A bound is the measured worst plus the larger of `--margin` (20% default) and a fixed amount, `--margin-floor` (0.25 Tgas default). A 1 Tgas step gets 0.25 Tgas of slack, not 0.2.
+A bound is the measured worst plus the larger of `--margin` (20% default) and a fixed amount, `--min-margin` (0.25 Tgas default). A 1 Tgas step gets 0.25 Tgas of slack, not 0.2.
 
 *As implemented*, the floor is 0.25 Tgas rather than the 1 Tgas first proposed. Each receipt is measured from its gas profile as its own code, its children's creation charged at exact fees, so the floor no longer stands in for fees. Two identical profiling runs differed by at most 0.25 Ggas per receipt, and account names from 1 to 64 bytes moved a receipt's code by up to 0.1 Tgas.
 
