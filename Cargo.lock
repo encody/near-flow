@@ -1987,10 +1987,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "near-flow-example-mock-signer"
+version = "0.1.0"
+dependencies = [
+ "near-sdk",
+]
+
+[[package]]
 name = "near-flow-example-probe"
 version = "0.1.0"
 dependencies = [
  "near-flow",
+ "near-flow-mpc-signer",
  "near-sdk",
 ]
 
@@ -2002,6 +2010,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "near-flow-mpc-signer"
+version = "0.1.0"
+dependencies = [
+ "near-flow",
+ "near-sdk",
 ]
 
 [[package]]

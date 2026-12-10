@@ -3,6 +3,7 @@
 //! flow's locks are released on every exit.
 
 use near_flow::prelude::*;
+use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
 use near_sdk::json_types::U128;
 use near_sdk::{env, near, AccountId, PanicOnDefault};
 
@@ -97,6 +98,28 @@ impl Probe {
             return Err("read 3 failed".into());
         };
         Ok(U128(a.0 + b.0 + c.0))
+    }
+
+    /// Asks `signer` (the MPC signer, or the sandbox's mock of it) to sign
+    /// `hash`, counts a write, and returns the signature's `s`. The answer
+    /// comes through yield/resume, some blocks after the request.
+    pub async fn sign_hash(
+        &mut self,
+        signer: AccountId,
+        hash: [u8; 32],
+    ) -> Result<BoundedString<64>, String> {
+        let request =
+            SignRequest { path: "probe".try_into().unwrap(), payload: Payload::ecdsa(hash), domain_id: 0 };
+        let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) = ext_mpc_signer::ext_awaitable(signer)
+            .sign(request)
+            .deposit(mpc::SIGN_DEPOSIT)
+            .gas_hint(mpc::SIGN_GAS)
+            .await
+        else {
+            return Err("not signed".into());
+        };
+        self.writes += 1;
+        Ok(s.scalar)
     }
 
     /// Sums the token balances of `accounts`, read one after another.

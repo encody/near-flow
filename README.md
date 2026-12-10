@@ -53,9 +53,10 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 | `near-flow-macros` | `#[flow]` (lowering) and `#[ext]` (typed interfaces) |
 | `near-flow-profile` | The `flow-gas.lock` format, and `record` for sandbox tests (feature `sandbox`) |
 | `near-flow-standards` | Bounded `#[ext]` interfaces for NEP-141 (with NEP-148), NEP-145, NEP-171 (with NEP-177, 178, 181, 199) and NEP-245 |
+| `near-flow-mpc-signer` | A bounded `#[ext]` interface for NEAR's MPC signer (`v1.signer`, chain signatures), which has no NEP |
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
 | `examples/exchange` | The ADR's withdrawal example, plus `join!`, locks, awaiting branches, `.forward()` |
-| `examples/mock-ft`, `examples/probe` | Contracts for the sandbox tests |
+| `examples/mock-ft`, `examples/mock-signer`, `examples/probe` | Contracts for the sandbox tests |
 | `examples/sandbox-tests` | End-to-end tests on a NEAR sandbox node |
 
 ## The API in brief
@@ -68,7 +69,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
   `near-flow-standards` has these interfaces for NEAR's token standards
   (`ft::ext_ft_core`, `nft::ext_nft_core`, `mt::ext_mt_core`,
-  `storage::ext_storage_management`, ..), with every argument and result bounded.
+  `storage::ext_storage_management`, ..), with every argument and result bounded, and
+  `near-flow-mpc-signer` one for the MPC signer (`ext_mpc_signer`).
 - **Untyped promises** become awaitable at the end of the chain: `.returns::<R>()` (JSON),
   `.returns_borsh::<R>()` or `.returns_raw()`. `.raw()` on a typed call skips decoding.
   `Call<R>` converts back into a `Promise` / `PromiseOrValue<R>`.
