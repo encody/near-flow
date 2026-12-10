@@ -399,5 +399,5 @@ if __name__ == "__main__":
             print(f"  N={n:<3} needs {need / TGAS:6.1f} Tgas prepaid; {stats(rt, rid)}; "
                   f"result {final(rt, rid)}; max forwarding hops {rt.max_fwd_hops}")
     n, (rt, rid, need) = last
-    print(f"  N={n:<3} needs {need / TGAS:6.1f} Tgas prepaid (largest N under the 1 PGas cap); "
+    print(f"  N={n:<3} needs {need / TGAS:6.1f} Tgas prepaid (largest N under the 1 Pgas cap); "
           f"{stats(rt, rid)}; result {final(rt, rid)}; problems {common_checks(rt)}")

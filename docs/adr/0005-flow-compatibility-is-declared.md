@@ -1,13 +1,13 @@
 # ADR 0005: Flow compatibility outside the flow is declared, not fingerprinted
 
-- **Status:** Proposed; amended by [ADR 0006](0006-carried-values-carry-their-layout.md)
+- **Status:** Accepted; amended by [ADR 0006](0006-carried-values-carry-their-layout.md)
 - **Date:** 2026-12-04
 - **Supersedes:** [ADR 0004](0004-schema-hash-covers-the-crate.md)
 - **Amends:** [ADR 0001](0001-near-flow.md), section Upgrades (strict detection)
 
 ## Context
 
-A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flow(..)]` arguments and near-flow's `FORMAT_VERSION`. ADR 0004 then extended it to the contract crate's whole source, so that changes outside a flow (a carried type defined elsewhere, a helper, a dependency) would also reject old continuations.
+A continuation may resume only the code that created it (ADR 0001, Upgrades). Its schema hash covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flow(..)]` arguments and near-flow's `FORMAT_VERSION`. ADR 0004 then extended it to the contract crate's whole source, so that changes outside a flow (a carried type defined elsewhere, a helper, a dependency) would also reject old continuations.
 
 Implementing ADR 0004 showed the cost of that extension. To hash "the crate's source" without help from Cargo, the `#[flow]` macro has to work out the build's inputs itself:
 - **Cargo's rules:** the workspace root, `exclude` vs. `members`, which `Cargo.lock` counts, `workspace = true` in another workspace, `[patch]`, target dependencies as features, and `.cargo/config` precedence and search.
@@ -27,9 +27,9 @@ Against those costs, the benefit is narrow. The hash only matters when a deploy 
 
 ## Decision
 
-**`SCHEMA_HASH` covers only what the `#[flow]` macro is given as tokens, plus a version the developer controls.** Nothing is read from files or the build environment.
+**The schema hash covers only what the `#[flow]` macro is given as tokens, plus a version the developer controls.** Nothing is read from files or the build environment.
 
-Each step's `SCHEMA_HASH` is the hash of:
+Each step's schema hash is the hash of:
 - near-flow's `FORMAT_VERSION` (ADR 0003);
 - every `#[flow(..)]` argument on the impl block (ADR 0003), `schema_version` included, as `key = value` pairs sorted by key, with numbers by value: reordering the arguments or writing `01` for `1` changes nothing. An argument given twice is a compile error. ADR 0002's `warn_budget_above` and `report_gas_above` are left out: they set a compile warning and a report threshold, and change nothing a continuation resumes, so tuning them rejects nothing in flight;
 - the flow's name, signature and body, and the step's number (ADR 0001).
@@ -38,7 +38,7 @@ Tokens are hashed canonically: each token's own text, with spacing set only by t
 
 ### `#[flow(schema_version = N)]`
 
-`schema_version = N`, a `u32`, is a new optional `#[flow(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like the other arguments, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
+`schema_version = N`, a `u32`, is a new optional `#[flow(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like the other arguments, it is part of every step's schema hash on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
 
 The developer bumps it when a change outside a flow makes continuations written before unsafe to resume. Examples:
 - a carried type's fields, their order or their meaning change;

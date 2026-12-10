@@ -6,7 +6,7 @@
 
 ## Context
 
-A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flow(..)]` arguments and near-flow's `FORMAT_VERSION`.
+A continuation may resume only the code that created it (ADR 0001, Upgrades). Its schema hash covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flow(..)]` arguments and near-flow's `FORMAT_VERSION`.
 
 That still misses code the flow depends on but doesn't contain. The commonest case is a carried type defined elsewhere:
 
@@ -33,7 +33,7 @@ The hash is a backstop, not the upgrade mechanism: draining before a deploy is (
 
 ## Decision
 
-**`SCHEMA_HASH` includes a hash of the contract crate's whole source.** Any change to it rejects every continuation written before, with the "started by other code" error.
+**The schema hash includes a hash of the contract crate's whole source.** Any change to it rejects every continuation written before, with the "started by other code" error.
 
 The hash is **best-effort**: it covers the source as Cargo's files lay it out, found without parsing any Rust. Code that reaches the build some other way (below) is missed, which takes deliberate effort to arrange and isn't worth parsing every file to catch.
 
@@ -60,9 +60,9 @@ The hash is compiled into the Wasm, so a reproducible build (cargo-near's, verif
 - **Line endings are normalized** to LF before hashing, since git's `autocrlf` checks the same commit out differently per platform. This is the only normalization.
 - **Paths are relative and use `/`**: each file is named relative to its package, and each path dependency relative to the workspace root, so where and on which OS the repository is checked out doesn't matter.
 
-A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked editor backup (`src/lib.rs~`) and `.DS_Store` in `src/`, and asserts the two `SCHEMA_HASH`es are equal.
+A test in near-flow's CI builds the example contract from two copies of the repository, at different absolute paths, one with CRLF line endings and one with an untracked editor backup (`src/lib.rs~`) and `.DS_Store` in `src/`, and asserts the two schema hashes are equal.
 
-Each flow's `SCHEMA_HASH` is then the hash of the crate hash, the `#[flow(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
+Each flow's schema hash is then the hash of the crate hash, the `#[flow(..)]` arguments, `FORMAT_VERSION`, the flow's signature and body, and the step's number. The flow-level parts are already inside the crate hash; they stay so that flows and steps keep distinct hashes.
 
 ### Rebuilding when a file changes
 
@@ -91,7 +91,7 @@ Cargo can only track files the macro already read. Adding a `.rs` file that no `
 
 ### The gas lockfile keeps its own keys
 
-`flow-gas.lock` is hashed into `SCHEMA_HASH`, and its entries are keyed by each step's `layout_hash`, which covers only that step's own code. Writing the lockfile therefore doesn't change the keys it was written under. Keying entries by `SCHEMA_HASH` instead would make every profiling run change the keys it writes, so profiling would never settle.
+`flow-gas.lock` is hashed into the schema hash, and its entries are keyed by each step's `layout_hash`, which covers only that step's own code. Writing the lockfile therefore doesn't change the keys it was written under. Keying entries by schema hash instead would make every profiling run change the keys it writes, so profiling would never settle.
 
 ## Consequences
 
@@ -119,6 +119,6 @@ Cargo can only track files the macro already read. Adding a `.rs` file that no `
 ## Rollout
 
 1. The source-closure walk, the feature hash and the `include_bytes!` tracking in `#[flow]`.
-2. `SCHEMA_HASH` combines them with ADR 0003's parts.
+2. The schema hash combines them with ADR 0003's parts.
 3. A test that changing a file outside the flow, such as a carried type, makes a continuation from the old build fail with "started by other code".
 4. The two-checkout reproducibility test.

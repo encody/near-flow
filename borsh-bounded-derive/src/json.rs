@@ -114,7 +114,9 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             let cx = Ctxt::new();
             let container = Container::from_ast(&cx, &input, Derive::Serialize);
             cx.check()?;
-            let container = container.ok_or_else(|| syn::Error::new(input.ident.span(), "MaxJsonLen"))?;
+            let container = container.ok_or_else(|| {
+                syn::Error::new(input.ident.span(), "MaxJsonLen: serde can't read this type")
+            })?;
             size(&mut ctx, &container)?
         }
     };

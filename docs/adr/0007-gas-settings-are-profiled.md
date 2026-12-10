@@ -2,7 +2,7 @@
 
 - **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (one flow per receipt)
 - **Date:** 2026-12-05
-- **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flow(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in `SCHEMA_HASH`
+- **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flow(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in schema hash
 
 ## Context
 
@@ -81,7 +81,7 @@ near-flow doesn't offer per-receipt control. A contract that needs it writes tho
 
 ### F. Gas options are not in the schema hash
 
-How a flow's gas is planned changes nothing a continuation resumes: a continuation carries its own reservation. Like `warn_prepaid_gas_above` and `report_gas_above_percent`, the impl block's `unprofiled` is left out of `SCHEMA_HASH` (ADR 0005), and so is a flow's own `#[flow(..)]`. Switching a flow between profiled and unprofiled rejects nothing in flight.
+How a flow's gas is planned changes nothing a continuation resumes: a continuation carries its own reservation. Like `warn_prepaid_gas_above` and `report_gas_above_percent`, the impl block's `unprofiled` is left out of schema hash (ADR 0005), and so is a flow's own `#[flow(..)]`. Switching a flow between profiled and unprofiled rejects nothing in flight.
 
 ### G. Gas arguments are `Gas` expressions
 

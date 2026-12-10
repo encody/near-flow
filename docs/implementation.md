@@ -83,7 +83,7 @@ The generated items, for a flow `f`:
 - **`__FLOW_F_META`**, a `FlowMeta` constant: the flow's name, its per-step gas, its schema
   hashes, and the source locations for the trace.
 - Constants and functions for the gas plan, and compile-time checks (for example: the
-  budget is under the protocol's 300 Tgas cap, and the flow has been profiled).
+  budget is under the protocol's 1 Pgas prepaid gas cap, and the flow has been profiled).
 
 The runtime support lives in `near-flow/src/__private.rs`. Locks are in `locks.rs` and
 draining in `drain.rs`.
@@ -100,7 +100,7 @@ single function, wrapped in a loop:
 ```rust
 fn __flow_f_step(this, params, cont: Continuation, results: Vec<RawResult>) -> Exit<R> {
     begin_step(&META, &cont);
-    let __flow_w3 = Witness::new();            // one per captured local (§4.3)
+    let __flow_w3 = Witness::new();            // one per carried local (§4.3)
     ...
     let mut __flow_cont = cont;
     '__flow_loop: loop {
@@ -262,7 +262,7 @@ It never under-approximates. Every way to read a local mentions its name, either
 path or as a token in a macro.
 
 `Scope` maps names to variable ids and models Rust's shadowing: a `let x` creates a new
-id. `capture(scope, live)` looks each live name up in the scope. Shadowing is a hazard
+id. `carry(scope, live)` looks each live name up in the scope. Shadowing is a hazard
 only where two bindings of one name could both be needed after a merge. The lowering
 refuses those cases with a message ("`x` is shadowed inside a branch that awaits…").
 
@@ -270,7 +270,7 @@ refuses those cases with a message ("`x` is shadowed inside a branch that awaits
 
 A continuation stores each local as an untyped Borsh blob, `Vec<u8>`. Decoding it needs
 the local's type, and the user didn't write one. near-flow lets rustc infer it with one
-**phantom witness** per captured local, declared once at the top of the step function:
+**phantom witness** per carried local, declared once at the top of the step function:
 
 ```rust
 let __flow_w3 = Witness::new();          // Witness<T>, T unknown
@@ -289,7 +289,7 @@ That is why all segments live in one function.
 
 The lowering runs **twice** (`lower` → `run_pass`):
 
-1. The first pass discovers which variables are ever captured.
+1. The first pass discovers which locals are ever carried.
 2. The second pass emits `bind` calls for exactly those variables.
 
 Binding every local would extend borrows through the witness and reject code that is

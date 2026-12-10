@@ -137,7 +137,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **Gas.** Every flow has a budget: the prepaid gas its most expensive path needs, including
   finalizers and the execution fee of every receipt it creates. The entry method checks it
   before step 0 runs, so an underfunded transaction fails at once, naming the budget. A flow
-  whose budget exceeds the protocol's 1 PGas limit doesn't compile. Each resume step's static
+  whose budget exceeds the protocol's 1 Pgas limit doesn't compile. Each resume step's static
   gas covers the rest of its path; awaited, forwarded and detached calls get their measured
   gas as static gas. Calls built with near-sdk's builder (`.returns::<R>()` and friends) keep
   the static gas set there, so their measured gas is reserved as a share of the receipt's
@@ -214,7 +214,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   decoding, encoding and writing it at that length plus `#[flow(state_headroom = ..)]` (25%
   by default). The length is the stored state's when the receipt plans: growth after that,
   the flow's own included, must fit the headroom. The entry's budget check fails outright, with
-  the state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the
+  the state's size, past 1 Pgas. `cargo near-flow check-wasm <release.wasm>` fails when the
   release Wasm is larger than the profiled one, since contract loading is charged per byte.
 
   A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
