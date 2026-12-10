@@ -15,5 +15,7 @@ proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
 proc-macro-crate = "3"
+# proc-macro-crate's own manifest reader: it doesn't tell dev-dependencies apart.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 # serde's own reading of `#[serde(..)]`, for `MaxJsonLen`.
 serde_derive_internals = "0.29"

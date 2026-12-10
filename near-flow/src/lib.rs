@@ -5,7 +5,7 @@
 //! for the design.
 //!
 //! A flow is an `async fn` in an `impl` block annotated with
-//! [`#[near_flow::flows]`](macro@flows) (placed *above* `#[near]`). Every
+//! [`#[near_flow::flow]`](macro@flow) (placed *above* `#[near]`). Every
 //! `.await` on a cross-contract call is a receipt boundary: the macro splits
 //! the body into steps, serializes the locals that live across each `.await`
 //! into the callback arguments, and generates `#[private]` resume and
@@ -18,7 +18,7 @@
 //!     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 //! }
 //!
-//! #[near_flow::flows]
+//! #[near_flow::flow]
 //! #[near]
 //! impl Exchange {
 //!     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
@@ -55,7 +55,7 @@ pub use locks::{Locked, Locks};
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
 
-pub use near_flow_macros::{ext, flows};
+pub use near_flow_macros::{ext, flow};
 
 #[doc(hidden)]
 pub use borsh_bounded;
@@ -97,7 +97,9 @@ macro_rules! join {
 /// can't see the worst case of (a loop over stored data, say). A floor: the
 /// step's hints add up, and `cargo near-flow profile` records the larger of
 /// them and the gas the receipt used. Any expression, anywhere in the step's
-/// code (helpers too); outside a flow step it does nothing.
+/// code (helpers too). Outside flow code it does nothing, so a plain method
+/// two flows share may hold one; written in an unprofiled flow, whose steps
+/// share unused gas instead, it is a compile error.
 ///
 /// ```ignore
 /// near_flow::gas_hint!(Gas::from_tgas(self.items.len() as u64 * 2));
@@ -106,7 +108,7 @@ macro_rules! join {
 macro_rules! gas_hint {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
-        if $crate::__private::PROFILE {
+        if $crate::__private::records_step_setting() {
             $crate::__private::step_gas_hint($gas)
         }
     };
@@ -114,13 +116,13 @@ macro_rules! gas_hint {
 
 /// Reserves exactly this much gas for the current step's own receipt,
 /// whatever it used and whatever [`gas_hint!`]s say: for when the profiled
-/// bound is wrong. Several overrides in one step add up. Recorded by
-/// `cargo near-flow profile`, as [`gas_hint!`] is.
+/// bound is wrong. The last override in a step wins. Recorded by
+/// `cargo near-flow profile`, as [`gas_hint!`] is, and checked as it is.
 #[macro_export]
 macro_rules! gas_override {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
-        if $crate::__private::PROFILE {
+        if $crate::__private::records_step_setting() {
             $crate::__private::step_gas_override($gas)
         }
     };
@@ -129,7 +131,7 @@ macro_rules! gas_override {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flows, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
+        ext, flow, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
         CallResult, Join, JoinAtMost, Locked, Locks, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted,
         Unreadable, ONE_YOCTO,
     };
@@ -189,7 +191,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled)]
+/// #[near_flow::flow(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: String) -> String {
@@ -215,7 +217,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled)]
+/// #[near_flow::flow(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, note: BoundedString<32>, #[flow(unbounded)] other: String) -> String {
@@ -240,7 +242,7 @@ mod exports {
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled)]
+/// #[near_flow::flow(unprofiled)]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self, svc: AccountId, big: BoundedVec<u8, 20000>) -> u64 {

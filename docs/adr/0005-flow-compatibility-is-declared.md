@@ -7,9 +7,9 @@
 
 ## Context
 
-A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flows(..)]` arguments and near-flow's `FORMAT_VERSION`. ADR 0004 then extended it to the contract crate's whole source, so that changes outside a flow (a carried type defined elsewhere, a helper, a dependency) would also reject old continuations.
+A continuation may resume only the code that created it (ADR 0001, Upgrades). Its `SCHEMA_HASH` covers the flow's signature and body and the step's number; ADR 0003 adds the `#[flow(..)]` arguments and near-flow's `FORMAT_VERSION`. ADR 0004 then extended it to the contract crate's whole source, so that changes outside a flow (a carried type defined elsewhere, a helper, a dependency) would also reject old continuations.
 
-Implementing ADR 0004 showed the cost of that extension. To hash "the crate's source" without help from Cargo, the `#[flows]` macro has to work out the build's inputs itself:
+Implementing ADR 0004 showed the cost of that extension. To hash "the crate's source" without help from Cargo, the `#[flow]` macro has to work out the build's inputs itself:
 - **Cargo's rules:** the workspace root, `exclude` vs. `members`, which `Cargo.lock` counts, `workspace = true` in another workspace, `[patch]`, target dependencies as features, and `.cargo/config` precedence and search.
 - **rustc's view of the files:** symlinks, directory order, and newly added files, which `include_bytes!` tracking can't see.
 
@@ -27,18 +27,18 @@ Against those costs, the benefit is narrow. The hash only matters when a deploy 
 
 ## Decision
 
-**`SCHEMA_HASH` covers only what the `#[flows]` macro is given as tokens, plus a version the developer controls.** Nothing is read from files or the build environment.
+**`SCHEMA_HASH` covers only what the `#[flow]` macro is given as tokens, plus a version the developer controls.** Nothing is read from files or the build environment.
 
 Each step's `SCHEMA_HASH` is the hash of:
 - near-flow's `FORMAT_VERSION` (ADR 0003);
-- every `#[flows(..)]` argument on the impl block (ADR 0003), `schema_version` included, as `key = value` pairs sorted by key, with numbers by value: reordering the arguments or writing `01` for `1` changes nothing. An argument given twice is a compile error. ADR 0002's `warn_budget_above` and `report_gas_above` are left out: they set a compile warning and a report threshold, and change nothing a continuation resumes, so tuning them rejects nothing in flight;
+- every `#[flow(..)]` argument on the impl block (ADR 0003), `schema_version` included, as `key = value` pairs sorted by key, with numbers by value: reordering the arguments or writing `01` for `1` changes nothing. An argument given twice is a compile error. ADR 0002's `warn_budget_above` and `report_gas_above` are left out: they set a compile warning and a report threshold, and change nothing a continuation resumes, so tuning them rejects nothing in flight;
 - the flow's name, signature and body, and the step's number (ADR 0001).
 
 Tokens are hashed canonically: each token's own text, with spacing set only by the tokens. `TokenStream`'s printed form, whose spacing may change between toolchains, is not used. So a compiler upgrade alone rejects nothing, as ADR 0001 requires.
 
-### `#[flows(schema_version = N)]`
+### `#[flow(schema_version = N)]`
 
-`schema_version = N`, a `u32`, is a new optional `#[flows(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like the other arguments, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
+`schema_version = N`, a `u32`, is a new optional `#[flow(..)]` argument. It is named for what it changes, the schema hash, so it isn't mistaken for the crate's Cargo version or near-flow's `FORMAT_VERSION`. Like the other arguments, it is part of every step's `SCHEMA_HASH` on that impl block, so adding it or changing it rejects every continuation those flows wrote before. It means nothing else.
 
 The developer bumps it when a change outside a flow makes continuations written before unsafe to resume. Examples:
 - a carried type's fields, their order or their meaning change;
@@ -48,7 +48,7 @@ The developer bumps it when a change outside a flow makes continuations written 
 | A change to | Rejects old continuations |
 |---|---|
 | A flow's signature or body | Automatically, that flow's |
-| `#[flows(..)]` arguments | Automatically, the impl block's flows |
+| `#[flow(..)]` arguments | Automatically, the impl block's flows |
 | near-flow's encoding (`FORMAT_VERSION`) | Automatically, every flow |
 | Anything else: types, helpers, dependencies, build settings | Only if the developer bumps `schema_version` |
 
@@ -68,7 +68,7 @@ Only a contract that deploys without `assert_drained`, or whose flows can outlas
 2. **changes what a carried value means without changing its type:** units, the meaning of an index or of an enum variant;
 3. **changes code a flow runs before an `.await` and relies on after it,** such as a helper that now reserves a balance that the code after the `.await` releases.
 
-A change inside a flow, to the `#[flows(..)]` arguments or to near-flow's encoding needs no bump: it changes the hash by itself.
+A change inside a flow, to the `#[flow(..)]` arguments or to near-flow's encoding needs no bump: it changes the hash by itself.
 
 ### Kept from ADR 0004's implementation
 
@@ -94,7 +94,7 @@ A change inside a flow, to the `#[flows(..)]` arguments or to near-flow's encodi
 
 ## Rollout
 
-1. Remove the source walk, the feature hash and source tracking from `#[flows]`.
-2. Add `schema_version = N` to `#[flows(..)]`, with tests that adding or changing it changes every step's hash.
+1. Remove the source walk, the feature hash and source tracking from `#[flow]`.
+2. Add `schema_version = N` to `#[flow(..)]`, with tests that adding or changing it changes every step's hash.
 3. Add `drain::assert_drained()`, with tests (including one with records it can't decode, and a sandbox test that a refused upgrade is undone), and a `migrate` method in the example contract that calls it and then `drain::stop()`.
 4. Mark ADR 0004 superseded, and document the checked deploy and when to bump `schema_version` in the README's Upgrades section.

@@ -85,7 +85,7 @@ pub mod fees {
 /// the margin slower than the probe's (other settings or serde/borsh
 /// versions than near-flow's examples, `opt-level = "z"` with LTO). So can
 /// the contract's state outgrowing its headroom
-/// (`#[flows(state_headroom = ..)]`) while a flow is in flight.
+/// (`#[flow(state_headroom = ..)]`) while a flow is in flight.
 pub mod prices {
     use super::fees::*;
 

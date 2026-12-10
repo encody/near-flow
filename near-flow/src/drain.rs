@@ -31,7 +31,7 @@
 //! in flight: their continuations are then refused when only the flow's own
 //! code changed, but a change outside the flow, such as to a type it carries
 //! across an `.await`, is only caught if the contract bumps
-//! `#[flows(schema_version = N)]` (ADR 0005).
+//! `#[flow(schema_version = N)]` (ADR 0005).
 //!
 //! ## Stuck flows
 //!

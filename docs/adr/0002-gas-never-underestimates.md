@@ -97,14 +97,14 @@ Every cost that grows with a byte count gets a cap that makes it bounded, and th
 
 | Size | Cap | When exceeded |
 | --- | --- | --- |
-| A call's result | The interface method's `#[max_result_len(N)]`, else `#[flows(max_result_len = ..)]`, 16 KiB default | `Unreadable::TooLong` |
-| Continuation | `#[flows(max_continuation_len = ..)]`, 16 KiB default | The flow fails |
-| A call's arguments | `#[flows(max_args_len = ..)]`, 64 KiB default | The flow fails, whether the call is awaited, detached or forwarded |
+| A call's result | The interface method's `#[max_result_len(N)]`, else `#[flow(max_result_len = ..)]`, 16 KiB default | `Unreadable::TooLong` |
+| Continuation | `#[flow(max_continuation_len = ..)]`, 16 KiB default | The flow fails |
+| A call's arguments | `#[flow(max_args_len = ..)]`, 64 KiB default | The flow fails, whether the call is awaited, detached or forwarded |
 | The flow's parameters | `max_args_len` | — (the entry decoded them, on the caller's gas) |
 | The flow's outcome: its result, a forwarded call's, or its error | `max_result_len`; an error is cut to one trace line | The flow fails; a forwarded result is read as a failure |
 | Contract state (`STATE`) | none: see below | — |
 
-*As implemented*, every charge is a ceiling. A run-time setting can only lower it (a call's `.max_result_len(..)`), so a cap is raised only where the budget sees it: on the interface method, or in `#[flows]`. A size over its charge fails the flow where it is found: the step panics, so its changes revert and the finalizer reports the failure. A result is the exception: a longer one is `TooLong`, which the flow handles like any unreadable result.
+*As implemented*, every charge is a ceiling. A run-time setting can only lower it (a call's `.max_result_len(..)`), so a cap is raised only where the budget sees it: on the interface method, or in `#[flow]`. A size over its charge fails the flow where it is found: the step panics, so its changes revert and the finalizer reports the failure. A result is the exception: a longer one is `TooLong`, which the flow handles like any unreadable result.
 
 **Oversized continuations.** A continuation over its cap can't resolve as `Reverted`: it is what the next step needs to run at all. So the macro rules the case out where it can: when every carried local's size is bounded at compile time (fixed-size types, bounded collections), the continuation's bound is checked against the cap then, and the runtime check can't fire. A local marked `#[flow(unbounded)]` ([ADR 0003](0003-bounded-carried-locals.md)) is charged at the cap, and the flow fails at the `.await` if what it carries is longer.
 
@@ -116,7 +116,7 @@ A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byt
 
 The runtime budget check uses the bounds. The types' bounds are known only to the compiler (through inference, and through autoref for interface types that may have none), so every reservation is evaluated at run time from a table the step function computes; the compile-time 1 PGas check and `warn_prepaid_gas_above` count sizes as zero, a lower bound. A resume's reservation uses its continuation's actual size, known when it is scheduled; results, unknown until the calls return, stay at their bounds.
 
-**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. It is one more entry in the table of sizes: each receipt reads its length into a register (without copying it) when it plans the receipts after it, and charges loading it at that length plus a headroom, `#[flows(state_headroom = ..)]`, 25% by default, for each later receipt whose code uses `self`; every receipt is charged reading the length. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
+**Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. It is one more entry in the table of sizes: each receipt reads its length into a register (without copying it) when it plans the receipts after it, and charges loading it at that length plus a headroom, `#[flow(state_headroom = ..)]`, 25% by default, for each later receipt whose code uses `self`; every receipt is charged reading the length. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
 
 **near-flow's own receipts.** `__flow_note`, `__flow_reject` and `__flow_wrap` are charged their code, profiled from any test that creates them or a default otherwise, plus the longest line each is sent, by size. Their code is near-flow's, the same in every contract, so a default isn't a gap.
 
@@ -127,7 +127,7 @@ The runtime budget check uses the bounds. The types' bounds are known only to th
 ### D. Overestimates are checked against the protocol limit
 
 - A flow whose budget exceeds 1 PGas still doesn't compile. With C, that check counts sizes as zero, since their bounds are known only at run time (C); sizes and `STATE` are added at run time: an entry whose runtime budget exceeds 1 PGas fails with a message naming the state size.
-- A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flows(warn_prepaid_gas_above = ..)]`.
+- A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flow(warn_prepaid_gas_above = ..)]`.
 
 ### E. Production reports steps close to their reservation
 

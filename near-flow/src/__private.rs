@@ -1,4 +1,4 @@
-//! Support code for `#[near_flow::flows]`. Not a stable API.
+//! Support code for `#[near_flow::flow]`. Not a stable API.
 
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -192,7 +192,7 @@ pub mod bound {
             assert!(
                 <Continuation<Carried<L>, W, LABELS, NOTES> as MaxBorshSize>::MAX_BORSH_SIZE <= CAP,
                 "near-flow: what this `.await` carries can be longer than the continuation's cap \
-                 (`#[flows(max_continuation_len = ..)]`): carry smaller values, or lower the bounds in their types"
+                 (`#[flow(max_continuation_len = ..)]`): carry smaller values, or lower the bounds in their types"
             )
         };
     }
@@ -564,7 +564,7 @@ pub struct InfallibleReturn;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows]
+/// #[near_flow::flow]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> Res<u64> {
@@ -574,31 +574,7 @@ pub struct InfallibleReturn;
 /// ```
 pub struct ResultReturnMustBeSpelledOut;
 
-/// Doctests of what `#[flows]` refuses, or warns of, at compile time. Gas
-/// statements are runtime values, so any expression works, in nested blocks
-/// too:
-///
-/// ```
-/// use near_sdk::{near, Gas, PanicOnDefault};
-///
-/// #[near(contract_state)]
-/// #[derive(PanicOnDefault)]
-/// pub struct C {
-///     n: u64,
-/// }
-///
-/// #[near_flow::flows(unprofiled)]
-/// #[near]
-/// impl C {
-///     pub async fn f(&mut self) -> u64 {
-///         if self.n > 1 {
-///             near_flow::gas_hint!(Gas::from_tgas(self.n));
-///         }
-///         near_flow::gas_override!(Gas::from_tgas(5));
-///         1
-///     }
-/// }
-/// ```
+/// Doctests of what `#[flow]` refuses, or warns of, at compile time.
 ///
 /// A budget within `warn_prepaid_gas_above` gives no warning:
 ///
@@ -610,7 +586,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1000))]
+/// #[near_flow::flow(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1000))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -629,7 +605,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1))]
+/// #[near_flow::flow(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -648,7 +624,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flows]
+/// #[near_flow::flow]
 /// #[near]
 /// impl C {
 ///     #[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(600))]
@@ -687,19 +663,19 @@ pub struct StepGas {
     pub layout: u64,
 }
 
-/// What every flow of one `#[flows]` block shares.
+/// What every flow of one `#[flow]` block shares.
 pub struct ContractMeta {
     /// The contract crate's package name (`profile` feature only; empty
     /// otherwise).
     pub package: &'static str,
     /// A receipt using more than this percentage of its reservation is
-    /// reported (`#[flows(report_gas_above_percent = ..)]`).
+    /// reported (`#[flow(report_gas_above_percent = ..)]`).
     pub report_gas_above_percent: u8,
     /// The most calls an `.await` labels, and notes a continuation carries
-    /// (`#[flows(trace_labels = .., trace_notes = ..)]`).
+    /// (`#[flow(trace_labels = .., trace_notes = ..)]`).
     pub trace_labels: u8,
     pub trace_notes: u8,
-    /// `#[flows(max_args_len = ..)]`.
+    /// `#[flow(max_args_len = ..)]`.
     pub max_args_len: usize,
     /// The contract-wide receipts: their static gas, and what creating one
     /// costs its creator, that gas included (`__flow_wrap`'s with its wait
@@ -782,14 +758,10 @@ impl FlowMeta {
     }
 
     /// The schema a continuation into `step` carries: the step's code hash,
-    /// mixed with the layout of what it carries. `layout` is 0 when a local
-    /// is carried without a bound, and so without a layout.
+    /// mixed with the layout of what it carries with a bound.
     pub fn schema(&self, step: u16, layout: u64) -> [u8; 8] {
         let code =
             *self.schemas.get(step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
-        if layout == 0 {
-            return code;
-        }
         borsh_bounded::layout("schema", &[u64::from_le_bytes(code), layout]).to_le_bytes()
     }
 
@@ -854,7 +826,7 @@ impl FlowMeta {
         if len > planned.len {
             env::panic_str(&format!(
                 "near-flow: flow `{}`: what it carries into step {step} is {len} bytes, over the {} its budget \
-                 charged (`#[flows(max_continuation_len = ..)]`)",
+                 charged (`#[flow(max_continuation_len = ..)]`)",
                 self.name, planned.len
             ));
         }
@@ -993,15 +965,16 @@ pub fn await_calls<A: Awaitable>(
 ) -> (Vec<Pending>, CallsMeta) {
     let mut calls = Vec::new();
     a.into_pending(&mut calls);
-    let pairs = (planned.len() - 1) / 2;
-    let charged = |i: usize, k: usize| planned[1 + 2 * i.min(pairs - 1) + k].len as usize;
+    // `[arguments, result]` per call; a `join_at_most`'s calls share one.
+    let (pairs, _) = planned[1..].as_chunks::<2>();
+    let charged = |i: usize| pairs[i.min(pairs.len() - 1)].map(|s| s.len as usize);
     for (i, p) in calls.iter().enumerate() {
-        check_args(p, meta, charged(i, 0));
+        check_args(p, meta, charged(i)[0]);
     }
     let caps = calls
         .iter()
         .enumerate()
-        .map(|(i, p)| u32::try_from(p.result_cap(charged(i, 1))).unwrap_or(u32::MAX))
+        .map(|(i, p)| u32::try_from(p.result_cap(charged(i)[1])).unwrap_or(u32::MAX))
         .collect();
     let labels = if TRACE { calls.iter().map(Pending::label).collect() } else { Vec::new() };
     (calls, CallsMeta { caps, labels })
@@ -1076,9 +1049,10 @@ thread_local! {
     // The step that ended last: what its receipt schedules once the
     // generated method has its outcome.
     static ENDED_STEP: std::cell::RefCell<Option<StepState>> = const { std::cell::RefCell::new(None) };
+    // Whether a flow's step has run in this receipt: at most one may.
+    static FLOW_RAN: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Clone)]
 struct StepState {
     meta: &'static FlowMeta,
     step: u16,
@@ -1146,32 +1120,60 @@ pub(crate) fn current_flow_or_allocate() -> u64 {
     next
 }
 
-/// The flow state around a step: a flow's entry method may be called from
-/// another flow's step, whose state must survive it.
-pub struct OuterFlow {
-    flow: Option<u64>,
-    trace: String,
-    step: Option<StepState>,
+/// Forgets the flow state of the receipt before: the tester runs simulated
+/// receipts one after another on one thread, and a native test may go on
+/// after catching a step's panic.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_receipt() {
+    CURRENT_FLOW.with(|c| c.set(None));
+    CURRENT_TRACE.with(|t| t.borrow_mut().clear());
+    FLOW_RAN.with(|r| r.set(false));
+    CURRENT_STEP.with(|s| *s.borrow_mut() = None);
+    ENDED_STEP.with(|s| *s.borrow_mut() = None);
 }
 
-pub fn outer_flow() -> OuterFlow {
-    OuterFlow {
-        flow: CURRENT_FLOW.with(Cell::get),
-        trace: current_trace(),
-        step: CURRENT_STEP.with(|s| s.borrow().clone()),
+/// Held while a step runs. On chain a panic ends the receipt; a native test
+/// outside the tester may catch it and go on, so an unwinding step forgets
+/// its flow state there. (The tester resets it per simulated receipt.)
+pub struct StepGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StepGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !receipts_known() {
+            new_receipt();
+        }
     }
 }
 
-pub(crate) fn restore_flow(outer: OuterFlow) {
-    CURRENT_FLOW.with(|c| c.set(outer.flow));
-    CURRENT_STEP.with(|s| *s.borrow_mut() = outer.step);
+/// Whether receipts are known to end between steps: on chain, and in the
+/// tester's simulated receipts. A native build outside the tester has
+/// neither, so it takes each step as its own receipt.
+fn receipts_known() -> bool {
+    cfg!(target_arch = "wasm32") || tester_active()
+}
+
+fn leave_flow() {
+    if !receipts_known() {
+        FLOW_RAN.with(|r| r.set(false));
+    }
+    CURRENT_FLOW.with(|c| c.set(None));
     if TRACE {
-        CURRENT_TRACE.with(|t| *t.borrow_mut() = outer.trace);
+        CURRENT_TRACE.with(|t| t.borrow_mut().clear());
     }
 }
 
-/// Called at the start of every step with its continuation.
+/// Called at the start of every step with its continuation. A receipt runs
+/// at most one flow: each receipt then holds one flow's calls, and its own
+/// gas plan (ADR 0008).
 pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
+    if FLOW_RAN.with(|r| r.replace(true)) {
+        env::panic_str(&format!(
+            "near-flow: flow `{}` was started where another flow runs; a receipt runs one flow. Start it with \
+             an awaited call to this contract, or move what the flows share into a plain method",
+            meta.name
+        ));
+    }
     CURRENT_FLOW.with(|c| c.set(Some(cont.flow)));
     if TRACE {
         CURRENT_TRACE.with(|t| t.borrow_mut().clone_from(&cont.trace));
@@ -1192,13 +1194,13 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
 
 /// Called after every step: when the flow ends (`Ok`, `Err`, forward), its
 /// locks are released.
-pub fn end_step<T>(outcome: &Outcome<T>, outer: OuterFlow) {
+pub fn end_step<T>(outcome: &Outcome<T>) {
     if outcome.ends_flow() {
         crate::drain::end_flow(current_flow());
     }
     let ended = CURRENT_STEP.with(|s| s.borrow_mut().take());
     ENDED_STEP.with(|s| *s.borrow_mut() = ended);
-    restore_flow(outer);
+    leave_flow();
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,22 +1228,26 @@ fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
     log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
 
-/// `gas_hint!`: adds to the current step's floor, for profiling.
-pub fn step_gas_hint(gas: near_sdk::Gas) {
-    CURRENT_STEP.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.hint = s.hint.saturating_add(gas.as_gas());
-        }
-    });
+/// Whether a step gas setting (`gas_hint!`, `gas_override!`) is recorded:
+/// only profiling reads one, so its value is evaluated only then. Outside
+/// flow code there is no step for it: a plain method two flows share may be
+/// called by a transaction too.
+pub fn records_step_setting() -> bool {
+    PROFILE && CURRENT_STEP.with(|s| s.borrow().is_some())
 }
 
-/// `gas_override!`: adds to the current step's exact gas, for profiling.
+fn with_step(f: impl FnOnce(&mut StepState)) {
+    CURRENT_STEP.with(|s| s.borrow_mut().as_mut().map(f));
+}
+
+/// `gas_hint!`: hints add up as the step's floor.
+pub fn step_gas_hint(gas: near_sdk::Gas) {
+    with_step(|s| s.hint = s.hint.saturating_add(gas.as_gas()));
+}
+
+/// `gas_override!`: the step's last override wins.
 pub fn step_gas_override(gas: near_sdk::Gas) {
-    CURRENT_STEP.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.exact = Some(s.exact.unwrap_or(0).saturating_add(gas.as_gas()));
-        }
-    });
+    with_step(|s| s.exact = Some(gas.as_gas()));
 }
 
 /// Settings as tag fields: what each asks for, and which are overrides.
@@ -1812,10 +1818,9 @@ pub fn check_alive(meta: &FlowMeta, cont: &Continuation) {
     }
 }
 
-/// Refuses to start a flow while the contract drains flows, unless called
-/// from a flow already in flight.
+/// Refuses to start a flow while the contract drains flows.
 pub fn check_drain(meta: &FlowMeta) {
-    if crate::drain::is_draining() && !in_flow() {
+    if crate::drain::is_draining() {
         env::panic_str(&format!(
             "near-flow: not starting flow `{}`: the contract is draining flows for an upgrade; retry shortly",
             meta.name
@@ -1878,7 +1883,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
     if bytes.len() as u64 > charged.len {
         env::panic_str(&format!(
             "near-flow: flow `{}`'s result is {} bytes, over the {} its budget charged (its type's \
-             bound, else `#[flows(max_result_len = ..)]`)",
+             bound, else `#[flow(max_result_len = ..)]`)",
             meta.name,
             bytes.len(),
             charged.len

@@ -10,7 +10,7 @@ trait FungibleToken {
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
-#[near_flow::flows] // above #[near]
+#[near_flow::flow] // above #[near]
 #[near]
 impl Exchange {
     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
@@ -50,7 +50,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 | Path | What |
 | --- | --- |
 | `near-flow` | Runtime: `Call<R>`, `join!`, `join_at_most`, `Reverted` / `Unreadable`, `Locks`, `drain`, `FlowTester` |
-| `near-flow-macros` | `#[flows]` (lowering) and `#[ext]` (typed interfaces) |
+| `near-flow-macros` | `#[flow]` (lowering) and `#[ext]` (typed interfaces) |
 | `near-flow-profile` | The `flow-gas.lock` format, and `record` for sandbox tests (feature `sandbox`) |
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
 | `examples/exchange` | The ADR's withdrawal example, plus `join!`, locks, awaiting branches, `.forward()` |
@@ -74,7 +74,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   compensation on that layer only, typically with `let Ok(_) = call.await else { .. }`.
   A bare `call.await?;` warns (`#[must_use]`); near-flow ships no `From<Unreadable>` impls.
 - **Result length cap.** 16 KiB by default; set it per contract
-  (`#[flows(max_result_len = N)]`) or per interface method (`#[max_result_len(N)]`), and it is
+  (`#[flow(max_result_len = N)]`) or per interface method (`#[max_result_len(N)]`), and it is
   lowered to the result type's bound when it has one (`MaxJsonLen`, or `MaxBorshSize` for
   Borsh results). The flow's budget is charged for it, so a call can only lower it
   (`.max_result_len(N)`). The planner reads a method's cap and bounds from the call as written
@@ -141,7 +141,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   gas covers the rest of its path; awaited, forwarded and detached calls get their measured
   gas as static gas. Calls built with near-sdk's builder (`.returns::<R>()` and friends) keep
   the static gas set there, so their measured gas is reserved as a share of the receipt's
-  unused gas, which near-flow's own receipts don't take.
+  unused gas, which near-flow's own receipts don't take. They have no gas settings: set gas
+  on near-sdk's builder.
 
   The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
   `cargo near-flow profile [--check] [--margin <percent>] [--margin-floor <Tgas>] [-- <cargo test
@@ -173,14 +174,16 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   | Setting | Applies to | Effect |
   | --- | --- | --- |
-  | `.gas_hint(g)` | a call | at least `g`: the larger of `g` and the profiled bound |
-  | `.gas_override(g)` | a call | exactly `g`, whatever was profiled |
-  | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` (hints in a step add up) |
-  | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` (overrides in a step add up) |
+  | `.gas_hint(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
+  | `.gas_override(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled |
+  | `near_flow::gas_hint!(g);` | the step it's in | the step's receipt needs at least `g` |
+  | `near_flow::gas_override!(g);` | the step it's in | the step's receipt gets exactly `g` |
 
-  On a call, the last `.gas_hint(..)` or `.gas_override(..)` wins, as for any builder
-  setting. In a step, `gas_hint!`s and `gas_override!`s add up instead: each helper the
-  step calls can declare its own part.
+  Calls and steps follow one rule: hints add up, as a floor, so each helper can declare its
+  own part; an override wins over every hint, whatever the order; of two overrides, the last
+  wins. Outside flow code, `gas_hint!` and `gas_override!` do nothing, so a plain method two
+  flows share (ADR 0008) may hold one. Written in an unprofiled flow, whose steps share unused
+  gas instead of reserving it, they are a compile error.
 
   Settings are runtime values (ADR 0007): any expression (`Gas::from_tgas(self.n)`, a
   per-item hint inside a join), written anywhere in the step's code, helpers included.
@@ -197,9 +200,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   use can exceed the budget: a call's arguments and result at their types' bounds
   (`MaxJsonLen`, `MaxBorshSize`, from the interface method's signature), the flow's
   parameters and outcome at theirs, the continuation at what it carries' bound. A type
-  without a bound is charged at its cap: `#[flows(max_args_len = ..)]` (64 KiB by default) for
+  without a bound is charged at its cap: `#[flow(max_args_len = ..)]` (64 KiB by default) for
   arguments and parameters, the result cap for results and the outcome,
-  `#[flows(max_continuation_len = ..)]` (16 KiB) for `#[flow(unbounded)]` locals. Each byte is
+  `#[flow(max_continuation_len = ..)]` (16 KiB) for `#[flow(unbounded)]` locals. Each byte is
   priced at the costliest shape per byte near-flow's sandbox tests measure on its probe, plus
   20% for other builds (`near_flow::config::prices`: 0.7 Tgas a KiB to decode JSON); the
   sending receipt reserves encoding and sending, the resume decoding, and a call's static gas
@@ -208,18 +211,18 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   longer arguments (awaited, detached or forwarded), continuation or outcome fail the flow
   where they arise, reverting that step. Each receipt reads the length of the contract's
   `STATE`, and one that runs code using `self` (the entry always does) reserves for reading,
-  decoding, encoding and writing it at that length plus `#[flows(state_headroom = ..)]` (25%
+  decoding, encoding and writing it at that length plus `#[flow(state_headroom = ..)]` (25%
   by default). The length is the stored state's when the receipt plans: growth after that,
   the flow's own included, must fit the headroom. The entry's budget check fails outright, with
   the state's size, past 1 PGas. `cargo near-flow check-wasm <release.wasm>` fails when the
   release Wasm is larger than the profiled one, since contract loading is charged per byte.
 
   A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
-  contract calling the flow needs room for its own receipts (`#[flows(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
+  contract calling the flow needs room for its own receipts (`#[flow(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
   expression the compiler can evaluate). In production, a
   resume receipt or finalizer whose own code uses more than 90% of what its reservation left
   it, past the static gas and fees of the receipts it creates
-  (`#[flows(report_gas_above_percent = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
+  (`#[flow(report_gas_above_percent = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
   the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next
   resume's first line or, when the flow ends there, in a `__flow_note` receipt, whose gas
   every flow reserves on its ending paths. It catches state, inputs or callees outgrowing
@@ -227,7 +230,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 
   A flow that no test reaches, or every flow of a contract without sandbox tests, can opt
   out of profiling: `#[flow(unprofiled)]` on the flow, or
-  `#[near_flow::flows(unprofiled)]` on the impl block (ADR 0007). Its receipts get
+  `#[near_flow::flow(unprofiled)]` on the impl block (ADR 0007). Its receipts get
   `near_flow::config`'s defaults, its calls the gas their own settings ask for, and its
   resume steps share unused gas with the calls, as a hand-written callback does. Its
   finalizers keep fixed reservations, so locks are always released and a failure always
@@ -258,25 +261,24 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   locks and stops it for good.
 
   A deploy that skips this has only the schema hash to protect flows in flight. It covers each
-  flow's own code and step, the `#[flows(..)]` arguments and near-flow's encoding; a change to
+  flow's own code and step, the `#[flow(..)]` arguments and near-flow's encoding; a change to
   them makes the flow's continuations fail (locks released, the caller sees a failure) instead
   of running different code. Each `.await` also mixes in the layout of what it carries
   (`MaxBorshSize::BORSH_LAYOUT`: field and variant names and types, in order), so a carried
   type whose derived encoding changed is refused too, before it is decoded (ADR 0006).
   Anything else outside the flow isn't detected. So a contract that deploys without
-  `assert_drained` must bump `#[near_flow::flows(schema_version = N)]` whenever a change outside its
+  `assert_drained` must bump `#[near_flow::flow(schema_version = N)]` whenever a change outside its
   flows (ADR 0005):
   - changes the encoding of a carried type that the layout doesn't see: a hand-written Borsh
     or `MaxBorshSize` impl, a dependency's type whose impl borsh-bounded writes (near-sdk's
     `AccountId`, `PublicKey` and the like, after a near-sdk upgrade), or a field's
     `serialize_with`;
-  - changes any local carried across an `.await` that also carries a `#[flow(unbounded)]`
-    local: such an `.await` checks none of what it carries;
+  - changes the type of a `#[flow(unbounded)]` local, which has no layout;
   - changes what a carried value means without changing its type;
   - changes code that a flow runs before an `.await` and relies on after it.
 
   Bumping it rejects every continuation the impl block's flows wrote before. It is per impl
-  block: a contract with several `#[flows]` blocks bumps each block whose flows the change
+  block: a contract with several `#[flow]` blocks bumps each block whose flows the change
   affects.
 - **Testing.** `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows
   off-chain step by step: resolve calls, interleave transactions, simulate panics. Pending
@@ -301,11 +303,17 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   own types. A hand-written `MaxBorshSize` impl also gives `BORSH_LAYOUT`, built with
   `near_flow::layout(..)`, and changes it when its encoding changes. `#[flow(unbounded)]` on
   a parameter or `let` carries that local without a bound,
-  at the risk of a continuation over the cap. `#[flows(trace_labels = 8, trace_notes = 4)]`
+  at the risk of a continuation over the cap. `#[flow(trace_labels = 8, trace_notes = 4)]`
   set how many calls an `.await` labels and notes it carries. Borrows cannot cross an
   `.await`.
 - Liveness is syntactic: a local is carried across an `.await` if its name is used
   afterwards.
+- Items a flow declares (`fn`, `struct`, `use`, ..) are visible in all of it, whichever block
+  declares them: two of one name are a compile error.
+- A receipt runs at most one flow: a flow's entry method called from code that already runs a
+  flow (another flow's step, or a second call in one method) panics. To start a flow from a
+  flow, `.await` a call to the contract's own account through an `#[near_flow::ext]`
+  interface; put logic two flows share in a plain method, which costs no receipt (ADR 0008).
 - In a statement with an `.await`, only the call builder may be evaluated before it (plus
   locals and literals, whose value is the same either side). `foo(a(), call.await)` is
   rejected. Postfix operations on the result and the `let ... else` / `match` around it

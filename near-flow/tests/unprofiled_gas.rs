@@ -14,7 +14,7 @@ pub trait Svc {
 #[derive(PanicOnDefault)]
 pub struct Unprofiled {}
 
-#[near_flow::flows(unprofiled)]
+#[near_flow::flow(unprofiled)]
 #[near]
 impl Unprofiled {
     #[init]
@@ -47,7 +47,7 @@ mod mixed {
     #[derive(PanicOnDefault)]
     pub struct Mixed {}
 
-    #[near_flow::flows]
+    #[near_flow::flow]
     #[near]
     impl Mixed {
         #[init]
@@ -138,5 +138,5 @@ fn a_declared_minimum_is_enough() {
     assert_eq!(run.pending_calls().len(), 1);
 }
 
-/// `#[flows(unprofiled)]` covers every flow in the impl block.
+/// `#[flow(unprofiled)]` covers every flow in the impl block.
 const _: () = assert!(Unprofiled::__FLOW_READ_META.unprofiled && Unprofiled::__FLOW_HINTED_META.unprofiled);

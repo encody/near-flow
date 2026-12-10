@@ -55,6 +55,25 @@ fn wasm(package: &str) -> Vec<u8> {
     wasm
 }
 
+/// An account at a fixed name under the sandbox's root account. Random
+/// names (`dev_deploy`) put accounts at different places in the state trie
+/// on each run, which changes the gas a receipt spends reading it: fixed
+/// names make profiled gas reproducible.
+async fn account(worker: &Worker<Sandbox>, name: &str) -> anyhow::Result<Account> {
+    Ok(worker
+        .root_account()?
+        .create_subaccount(name)
+        .initial_balance(NearToken::from_near(100))
+        .transact()
+        .await?
+        .into_result()?)
+}
+
+/// `package` deployed at a fixed name (see [`account`]).
+async fn deploy(worker: &Worker<Sandbox>, name: &str, package: &str) -> anyhow::Result<Contract> {
+    Ok(account(worker, name).await?.deploy(&wasm(package)).await?.into_result()?)
+}
+
 struct Env {
     worker: Worker<Sandbox>,
     exchange: Contract,
@@ -65,13 +84,13 @@ struct Env {
 
 async fn setup() -> anyhow::Result<Env> {
     let worker = near_workspaces::sandbox().await?;
-    let exchange = worker.dev_deploy(&wasm("near-flow-example-exchange")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
-    let ft2 = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let exchange = deploy(&worker, "exchange", "near-flow-example-exchange").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
+    let ft2 = deploy(&worker, "ft2", "near-flow-example-mock-ft").await?;
     for c in [&exchange, &ft, &ft2] {
         c.call("new").transact().await?.into_result()?;
     }
-    let user = worker.dev_create_account().await?;
+    let user = account(&worker, "user").await?;
 
     // The user owns 100 tokens and deposits them into the exchange.
     ft.call("mint")
@@ -196,8 +215,8 @@ async fn on_chain_flows() -> anyhow::Result<()> {
 #[tokio::test]
 async fn failure_semantics_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
     ft.call("mint")
@@ -205,7 +224,7 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
         .transact()
         .await?
         .into_result()?;
-    let user = worker.dev_create_account().await?;
+    let user = account(&worker, "user").await?;
 
     let state = || async {
         let s: (String, String, u64) = probe.view("state").await?.json()?;
@@ -253,8 +272,8 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
 #[tokio::test]
 async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
     ft.call("mint")
@@ -262,7 +281,7 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
         .transact()
         .await?
         .into_result()?;
-    let user = worker.dev_create_account().await?;
+    let user = account(&worker, "user").await?;
 
     // Depth 3: the value comes back through three nested finalizers.
     let res = record(
@@ -312,8 +331,8 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
 #[tokio::test]
 async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
     let run =
@@ -351,8 +370,8 @@ async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
 #[tokio::test]
 async fn nothing_is_reported_within_the_default_threshold() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
     let res = record(
@@ -377,7 +396,7 @@ async fn decoding_ceilings_cover_costly_shapes() -> anyhow::Result<()> {
         JSON_DECODE_BYTE as JSON_DECODE, JSON_ENCODE_BYTE as JSON_ENCODE,
     };
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
     probe.call("new").transact().await?.into_result()?;
     let gas = |res: &ExecutionFinalResult| res.receipt_outcomes()[0].gas_burnt.as_gas();
     let json = |v: Value| serde_json::to_vec(&json!({ "v": v })).unwrap();
@@ -452,8 +471,8 @@ fn logs(res: &ExecutionFinalResult) -> Vec<String> {
 #[tokio::test]
 async fn debug_tracing_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
     ft.call("mint")
@@ -461,7 +480,7 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
         .transact()
         .await?
         .into_result()?;
-    let user = worker.dev_create_account().await?;
+    let user = account(&worker, "user").await?;
     let run = |end: &'static str| {
         user.call(probe.id(), "reserve_and_check")
             .args_json(json!({ "token": ft.id(), "amount": "1", "end": end }))
@@ -568,7 +587,7 @@ async fn budget(user: &Account, contract: &Contract, method: &str, args: &Value)
 #[tokio::test]
 async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
     let env = setup().await?;
-    let probe = env.worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
+    let probe = deploy(&env.worker, "probe", "near-flow-example-probe").await?;
     probe.call("new").transact().await?.into_result()?;
     env.ft
         .call("mint")
@@ -650,8 +669,8 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
 #[tokio::test]
 async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
-    let probe = worker.dev_deploy(&wasm("near-flow-example-probe")).await?;
-    let ft = worker.dev_deploy(&wasm("near-flow-example-mock-ft")).await?;
+    let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
+    let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
     probe.call("new").transact().await?.into_result()?;
     ft.call("new").transact().await?.into_result()?;
     ft.call("mint")
@@ -659,7 +678,7 @@ async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
         .transact()
         .await?
         .into_result()?;
-    let user = worker.dev_create_account().await?;
+    let user = account(&worker, "user").await?;
     let run = |method: &'static str, accounts: usize| {
         user.call(probe.id(), method)
             .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); accounts] }))

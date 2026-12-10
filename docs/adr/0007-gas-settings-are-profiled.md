@@ -1,19 +1,19 @@
 # ADR 0007: Gas settings are recorded by profiling, and a flow can opt out of profiling
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (one flow per receipt)
 - **Date:** 2026-12-05
-- **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flows(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in `SCHEMA_HASH`
+- **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flow(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in `SCHEMA_HASH`
 
 ## Context
 
-ADR 0002 B lets a gas setting stand in for a measurement. The `#[flows]` macro reads the settings from the flow's code: `.gas(..)`, `.gas_hint(..)` and `.gas_override(..)` on an awaited, forwarded or detached expression, and `gas_hint!`/`gas_override!` statements. It adds them to the plan. For that to work, a setting must be a constant written where the macro can see it. `gas_hint!` must be a top-level statement in the flow, and a call's setting must be written in the awaited expression itself.
+ADR 0002 B lets a gas setting stand in for a measurement. The `#[flow]` macro reads the settings from the flow's code: `.gas(..)`, `.gas_hint(..)` and `.gas_override(..)` on an awaited, forwarded or detached expression, and `gas_hint!`/`gas_override!` statements. It adds them to the plan. For that to work, a setting must be a constant written where the macro can see it. `gas_hint!` must be a top-level statement in the flow, and a call's setting must be written in the awaited expression itself.
 
 Those rules turned out to be the costly part:
 
 - **Settings that depend on data can't be written.** A per-item hint in a join, `ks.map(|k| svc.get(k).gas_hint(f(k)))`, a hint from state, `gas_hint!(Gas::from_tgas(self.n))`, and a setting inside an `if` or a helper are all compile errors. These are the cases where profiling is most likely to miss the worst case, so they are the ones that most need a hint.
 - **The plan has two sources.** The parser, the planner and the gap rules each have to agree on which method names count as settings, how `.gas(..)`, hints and overrides combine, and which settings close a gap. Four of the review findings on #20 were cases where they disagreed.
 
-`#[flows(gas = "manual")]` builds on the same parsing. With no lockfile, a flow's budget is `near_flow::config`'s defaults plus every setting the macro read. That is right only while every call carries a constant setting in its awaited expression.
+`#[flow(gas = "manual")]` builds on the same parsing. With no lockfile, a flow's budget is `near_flow::config`'s defaults plus every setting the macro read. That is right only while every call carries a constant setting in its awaited expression.
 
 ### Who sets gas by hand
 
@@ -38,6 +38,8 @@ The first need is a correction at one call or step, inside a profiled flow. The 
 - **A setting that grows can need a second pass.** The budget comes only from the lockfile, so the first run after a setting grows can fail a test that runs a flow at exactly its budget. `cargo near-flow profile` keeps what failed tests observed and runs again. A failed run may stop before an item's worst path, so what it observed only raises bounds.
 - **An override below what was used** is reported by profiling, against the raw usage, instead of by a compile warning.
 - **`--check` covers settings too.** It fails on a setting above its item's bound, which would panic in production, and on an override the bound no longer equals.
+- **One rule combines settings, on calls and steps alike.** Hints add up as a floor, so each helper a step calls can declare its own part. An override wins over every hint, whatever the order. Of two overrides, the last wins. (A call's last setting used to win and a step's settings all added up; neither was what a reader of the code would guess, and they disagreed.)
+- **A setting is only accepted where it can act.** `.gas_hint(..)` and `.gas_override(..)` exist only on calls started with `ext_awaitable`; a call built with near-sdk's builder has its gas set there. Written in an unprofiled flow's body (D), `gas_hint!` and `gas_override!` are a compile error. A helper may still contain them: in an unprofiled flow's step, and outside flow code, they do nothing. (Panicking outside flow code was tried and dropped: a plain method two flows share, as ADR 0008 recommends, may also be called by a transaction.)
 
 ### B. A gap is closed by a test, or by opting out
 
@@ -51,14 +53,14 @@ ADR 0002 B's two fixes for a gap were a test that reaches it or a setting inside
 | 1. Per call | `.gas_hint(..)` (a floor), `.gas_override(..)` (exact) | need 1: callees, profiler bugs |
 | 2. Per step | `gas_hint!`, `gas_override!` | need 1, rarer: the flow's own code |
 | 3. Per flow | `#[flow(unprofiled)]`, `#[flow(unprofiled, min_prepaid_gas = <Gas>)]` | need 2 |
-| 3. Per impl block | `#[flows(unprofiled)]` | need 2, for a whole contract |
+| 3. Per impl block | `#[near_flow::flow(unprofiled)]` on the impl block | need 2, for a whole contract |
 | 4. None | a plain `#[near]` method with near-sdk promises | need 3 |
 
 Levels 1 and 2 work through profiling (A). Level 1 also works in unprofiled flows, where a call's setting is simply its static gas.
 
 ### D. Unprofiled flows
 
-`#[flow(unprofiled)]` on a flow, or `#[flows(unprofiled)]` for every flow in an impl block, plans the flow without lockfile bounds. The two are one flag, spelled the same way: the impl block's is a default for its flows.
+`#[flow(unprofiled)]` on a flow, or `#[near_flow::flow(unprofiled)]` on the impl block for every flow in it, plans the flow without lockfile bounds. The two are one flag, spelled the same way: the impl block's is a default for its flows. (The impl block's attribute was named `#[flows]` until the two were given one name.)
 
 - **Every receipt gets `near_flow::config`'s defaults.** That covers the entry, each resume step, each finalizer, `__flow_reject`, `__flow_wrap` and `__flow_note`.
 - **Calls get what their own settings ask for**, unchecked, and share unused gas by their NEP-264 weight (1 by default), as near-sdk calls do.
@@ -66,24 +68,24 @@ Levels 1 and 2 work through profiling (A). Level 1 also works in unprofiled flow
 - **Finalizers, `__flow_reject` and `__flow_note` keep fixed reservations and no weight.** They are near-flow's own small code, and they are what releases locks and reports failure.
 - **The entry checks for the defaults' path, a minimum.** `min_prepaid_gas = <Gas>` raises it: the entry rejects a transaction with less prepaid gas than that, before anything happens. It is a floor the flow may spend past, not a cap: resume steps and calls share whatever more the caller attaches. It never lowers the computed budget, and it counts toward `warn_prepaid_gas_above` (ADR 0002 D). It is only for unprofiled flows: a profiled flow needs what its lockfile measured.
 - **Nothing is profiled.** An unprofiled flow logs no profiling tags, so `cargo near-flow profile` writes no bounds for it and `--check` doesn't fail on it. A contract whose flows are all unprofiled needs no `flow-gas.lock`.
-- **`gas_hint!` and `gas_override!` have no effect** in an unprofiled flow. Nothing records them, and a resume receipt's reservation is fixed by the receipt before it, before the step's code runs.
+- **`gas_hint!` and `gas_override!` have no effect** in an unprofiled flow. Nothing records them, and a resume receipt's reservation is fixed by the receipt before it, before the step's code runs. Written in the flow's own body, they are a compile error (A).
 - **Production reports (ADR 0002 E) compare against the receipt's actual gas**, its reservation plus its share, since that is what it can run out of.
 
-`#[flows(gas = "manual")]` is removed. Using it is a compile error that names its replacement.
+`#[flow(gas = "manual")]` is removed. Using it is a compile error that names its replacement.
 
 **What an unprofiled flow keeps, and what it gives up.** Finalizers always run, so locks are always released and a failed flow is always reported to its caller. A resume step, though, can run out of gas. Its changes revert after the calls before it committed, so compensation written in that step doesn't run. That is the failure ADR 0002 exists to prevent. Its invariant, "no underestimate is hidden", still holds because the opt-out is written on the flow: an unprofiled flow states the risk instead of hiding it. The flow behaves as a hand-written contract would.
 
 ### E. Full control is plain near-sdk
 
-near-flow doesn't offer per-receipt control. A contract that needs it writes those methods without `async`, in a `#[near]` impl block with or without `#[flows]`. An `ext` interface's `Call` converts into a near-sdk `Promise`, so hand-written chains can still use the typed interfaces. Plain methods don't take near-flow's locks, so a plain method that touches state a flow locks checks `locks.is_locked(&k)` itself. Drains (ADR 0001, Upgrades) don't affect plain methods.
+near-flow doesn't offer per-receipt control. A contract that needs it writes those methods without `async`, in a `#[near]` impl block with or without `#[flow]`. An `ext` interface's `Call` converts into a near-sdk `Promise`, so hand-written chains can still use the typed interfaces. Plain methods don't take near-flow's locks, so a plain method that touches state a flow locks checks `locks.is_locked(&k)` itself. Drains (ADR 0001, Upgrades) don't affect plain methods.
 
 ### F. Gas options are not in the schema hash
 
-How a flow's gas is planned changes nothing a continuation resumes: a continuation carries its own reservation. Like `warn_prepaid_gas_above` and `report_gas_above_percent`, `#[flows(unprofiled)]` is left out of `SCHEMA_HASH` (ADR 0005), and so is `#[flow(..)]`. Switching a flow between profiled and unprofiled rejects nothing in flight.
+How a flow's gas is planned changes nothing a continuation resumes: a continuation carries its own reservation. Like `warn_prepaid_gas_above` and `report_gas_above_percent`, the impl block's `unprofiled` is left out of `SCHEMA_HASH` (ADR 0005), and so is a flow's own `#[flow(..)]`. Switching a flow between profiled and unprofiled rejects nothing in flight.
 
 ### G. Gas arguments are `Gas` expressions
 
-`min_prepaid_gas` and `#[flows(warn_prepaid_gas_above = ..)]` take an expression of type `Gas`, which the compiler evaluates: `Gas::from_tgas(200)`, `Gas::from_ggas(200_500)` for a fraction of a Tgas, or a named constant shared with tests. The macro passes the expression into the flow's constants, so it needs no parser of its own. A bare number, which would leave its unit unsaid, is a compile error that shows the `Gas::from_tgas(..)` form. This replaces ADR 0002 D's `warn_budget_above = <Tgas>`.
+`min_prepaid_gas` and `#[flow(warn_prepaid_gas_above = ..)]` take an expression of type `Gas`, which the compiler evaluates: `Gas::from_tgas(200)`, `Gas::from_ggas(200_500)` for a fraction of a Tgas, or a named constant shared with tests. The macro passes the expression into the flow's constants, so it needs no parser of its own. A bare number, which would leave its unit unsaid, is a compile error that shows the `Gas::from_tgas(..)` form. This replaces ADR 0002 D's `warn_budget_above = <Tgas>`.
 
 The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attaches, and says it is a floor. `budget` alone could be read as a NEAR amount or as a cap.
 
@@ -91,7 +93,7 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 
 - **"Prepaid gas"** is the one name for the gas a flow's entry requires, as in NEAR's documentation and near-sdk's `env::prepaid_gas()`: `min_prepaid_gas`, and `warn_prepaid_gas_above`, which replaces ADR 0002 D's `warn_budget_above`.
 - **A unit the value doesn't show is in the name:** ADR 0002 E's `report_gas_above` is `report_gas_above_percent`, an integer percentage of a receipt's reservation. An absolute `Gas` can't work, since reservations differ per receipt.
-- **The same opt-out at both levels:** `#[flow(unprofiled)]` and `#[flows(unprofiled)]`. `#[flows(gas = "..")]` is a compile error naming it.
+- **The same opt-out at both levels:** `#[flow(unprofiled)]` on a flow and on the impl block. `#[flow(gas = "..")]` is a compile error naming it.
 - **Settings and overrides:** profiling's records and tags call what a hint or override asked for its `setting`, and mark overrides `overridden`. `weak_settings` lists those below the gas used.
 
 ## Consequences
@@ -107,7 +109,7 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 
 - **Keep parsing settings (ADR 0002 B as is).** It plans unreached calls from their settings, but it can't express settings that depend on data, and it keeps two sources for the plan.
 - **Gas arguments as unit strings (`"200.5 Tgas"`), unit-named keys (`min_prepaid_gas_tgas = 200.5`) or suffixed literals (`200.5Tgas`, which rustc does pass to the macro).** Shorter, with fractions written naturally, but each needs its own parser and none accepts a named constant. G's `Gas` expressions are ordinary Rust.
-- **Gas declared on interface methods**, `#[gas(5)]` on an `ext` trait method, made into a constant that `#[flows]` names by path. It would size unprofiled budgets without profiling. But it brings back the syntactic call analysis A removes, it fails for calls built in helpers, and a callee's cost often depends on arguments.
+- **Gas declared on interface methods**, `#[gas(5)]` on an `ext` trait method, made into a constant that `#[flow]` names by path. It would size unprofiled budgets without profiling. But it brings back the syntactic call analysis A removes, it fails for calls built in helpers, and a callee's cost often depends on arguments.
 - **A lockfile from native tests**, a "settings only" profiling run over `FlowTester` tests. It keeps one plan source. But native runs can't measure the flow's own code, so every step would need a `gas_hint!`, and every call still needs a test that reaches it. For need 2 that is more work than an unprofiled flow, and it guarantees no more than its hints.
 - **A declared budget without gas weights.** The entry would check the user's figure, but the figure would still have to be split among receipts ahead of time, which needs per-step numbers again: the old manual mode.
 - **Gas weights for finalizers too.** Simpler, but a greedy call could starve the receipt that releases locks. Fixed finalizer reservations are what keep a stuck flow out of the failure modes.
@@ -123,7 +125,7 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 All shipped in #20:
 
 1. A and B: runtime settings, recorded settings in the profiler and the second pass; re-profile the examples.
-2. D, F and G: `#[flow(unprofiled, min_prepaid_gas = ..)]`, `#[flows(unprofiled)]`, the unprofiled resume weight, and removing `gas = "manual"`, with tests.
+2. D, F and G: `#[flow(unprofiled, min_prepaid_gas = ..)]`, `#[flow(unprofiled)]`, the unprofiled resume weight, and removing `gas = "manual"`, with tests.
 3. C, D and E documented in the README.
 4. H: the renames, and removing `Call::gas(..)`.
 

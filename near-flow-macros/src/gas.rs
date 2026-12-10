@@ -96,7 +96,7 @@ impl Shared {
 }
 
 /// The contract's size caps (ADR 0002, C), in bytes, for sizes whose types
-/// have no bound: `#[flows(max_result_len = .., max_args_len = ..,
+/// have no bound: `#[flow(max_result_len = .., max_args_len = ..,
 /// max_continuation_len = ..)]`.
 #[derive(Clone)]
 pub struct SizeCaps {

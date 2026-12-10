@@ -316,14 +316,13 @@ impl<'a> Lowerer<'a> {
 
     /// The compile-time check that what an `.await` carries fits the
     /// continuation's cap, binding its types for the gas plan; and the
-    /// continuation's size, which the plan charges. Without a check when a
-    /// local is unbounded: the size is then the cap.
+    /// continuation's size, which the plan charges. Its carried witness gets
+    /// the bounded locals, whose layout the continuation's schema checks; a
+    /// `#[flow(unbounded)]` local has none, so with one there is no check
+    /// and the size is the cap.
     fn fits(&mut self, inputs: &[usize], at: Span, aw: usize) -> (TokenStream, TokenStream) {
-        if inputs.iter().any(|&id| self.vars[id].unbounded) {
-            let cap = self.opts.max_continuation_len;
-            return (TokenStream::new(), quote!(::near_flow::__private::bound::unbounded_continuation(#cap)));
-        }
-        let list = inputs.iter().rev().fold(quote!(()), |rest, &id| {
+        let bounded: Vec<usize> = inputs.iter().copied().filter(|&id| !self.vars[id].unbounded).collect();
+        let list = bounded.iter().rev().fold(quote!(()), |rest, &id| {
             let name = &self.vars[id].ident;
             quote!((&#name, #rest))
         });
@@ -331,10 +330,14 @@ impl<'a> Lowerer<'a> {
             (self.opts.trace_labels as usize, self.opts.trace_notes as usize, self.opts.max_continuation_len);
         let (w, c) = (await_witness(aw), carried_witness(aw));
         self.carried.push(c.clone());
+        let bind = quote_spanned!(at=> #c.bind(&#list););
+        if bounded.len() < inputs.len() {
+            return (bind, quote!(::near_flow::__private::bound::unbounded_continuation(#cap)));
+        }
         (
             quote_spanned! {at=>
                 ::near_flow::__private::bound::fits::<_, _, #labels, #notes, #cap>(&__flow_call, &#list);
-                #c.bind(&#list);
+                #bind
             },
             quote!(::near_flow::__private::bound::continuation::<_, _, #labels, #notes>(&#w, &#c)),
         )
@@ -619,14 +622,10 @@ impl<'a> Lowerer<'a> {
         let w = await_witness(aw);
         let stash = self.stash_carried(&captured);
         let (fits, continuation) = self.fits(&captured, operand_span, aw);
-        // The layout of what this `.await` carries, mixed into the
-        // continuation's schema; none when a local is carried unbounded.
-        let layout = if captured.iter().any(|&id| self.vars[id].unbounded) {
-            quote!(0u64)
-        } else {
-            let c = carried_witness(aw);
-            quote!(#c.layout())
-        };
+        // The layout of what this `.await` carries with a bound, mixed into
+        // the continuation's schema.
+        let c = carried_witness(aw);
+        let layout = quote!(#c.layout());
         self.continuations[next as usize] = Some(continuation);
         let meta = self.opts.meta;
         let pre = quote_spanned! {operand_span=>

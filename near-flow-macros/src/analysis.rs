@@ -490,7 +490,7 @@ impl Rewriter {
 
     fn forward_target(&self, value: &Expr) -> Option<TokenStream> {
         let Expr::MethodCall(m) = value else { return None };
-        if m.method != "forward" || !m.args.is_empty() {
+        if !is_forward(m) {
             return None;
         }
         let call = crate::hints::call_site(&m.receiver);
@@ -535,10 +535,41 @@ impl Rewriter {
     }
 }
 
+/// `<call>.forward()`: the flow's own syntax for a tail call.
+fn is_forward(m: &syn::ExprMethodCall) -> bool {
+    m.method == "forward" && m.args.is_empty()
+}
+
+/// Replaces each `.forward()` in what it visits, none of which is a flow's
+/// tail, with a compile error: a forward elsewhere would build a call that
+/// nothing schedules.
+struct StrayForwards;
+
+impl VisitMut for StrayForwards {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        match e {
+            Expr::MethodCall(m) if is_forward(m) => {
+                *e = Expr::Verbatim(quote_spanned! {m.method.span()=>
+                    ::core::compile_error!(
+                        "near-flow: `.forward()` ends the flow, so it must be returned: `return call.forward()`. \
+                         A `forward` method of another type is called as `Type::forward(x)` in a flow"
+                    )
+                });
+            }
+            _ => visit_mut::visit_expr_mut(self, e),
+        }
+    }
+
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+}
+
 impl VisitMut for Rewriter {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         match e {
-            Expr::Closure(_) | Expr::Async(_) => {}
+            // A tail `.forward()` was taken before its value is visited.
+            Expr::MethodCall(m) if is_forward(m) => StrayForwards.visit_expr_mut(e),
+            Expr::Closure(c) => StrayForwards.visit_expr_mut(&mut c.body),
+            Expr::Async(_) => {}
             Expr::Return(r) => {
                 let span = r.span();
                 if let Some(v) = &r.expr {

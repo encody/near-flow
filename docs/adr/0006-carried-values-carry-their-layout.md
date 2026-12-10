@@ -6,7 +6,7 @@
 
 ## Context
 
-ADR 0005 limits `SCHEMA_HASH` to the tokens the `#[flows]` macro sees, and leaves changes outside a flow to the developer. `drain::assert_drained()` makes that matter only for deploys that skip it. For those, the first case ADR 0005 asks the developer to catch is the commonest: a type that a flow carries across an `.await` changes its encoding. ADR 0004's `Order` example is one: it gains `fee: u128`. Relying on reviewers to remember a `schema_version` bump for it is fragile.
+ADR 0005 limits `SCHEMA_HASH` to the tokens the `#[flow]` macro sees, and leaves changes outside a flow to the developer. `drain::assert_drained()` makes that matter only for deploys that skip it. For those, the first case ADR 0005 asks the developer to catch is the commonest: a type that a flow carries across an `.await` changes its encoding. ADR 0004's `Order` example is one: it gains `fee: u128`. Relying on reviewers to remember a `schema_version` bump for it is fragile.
 
 The macro can't see those types. Carried locals' types are inferred, and `Order` is defined elsewhere. rustc can see them, though. Since ADR 0003, every bounded carried local implements `MaxBorshSize`, and each `.await` binds the list of its carried types (`CarriedWitness`/`CarriedList`) to check its continuation's size at compile time.
 
@@ -20,7 +20,7 @@ The macro can't see those types. Carried locals' types are inferred, and `Order`
   - A hand-written impl writes it with `borsh_bounded::layout(name, parts)` (re-exported as `near_flow::layout`), and must change it when its encoding changes. A missing constant is a compile error, so no existing impl silently gets a default.
 - **`CarriedTypes::LAYOUT`** composes the layouts of an `.await`'s carried locals, in order.
 - **The schema:** `FlowMeta::schema(step, layout)` is the step's code hash mixed with that layout. `await_exit` writes it into the continuation, and `check_layout` computes the same from the resuming code's carried types and compares, before any local is restored. A mismatch fails the step with "started by other code, or carries values of other types", as a code change does.
-- **Unbounded locals:** an `.await` that carries a `#[flow(unbounded)]` local has no carried-type list, so it passes layout 0 and its schema is the code hash alone, as before. None of what it carries is checked, its bounded locals included.
+- **Unbounded locals:** a `#[flow(unbounded)]` local has no layout, so an `.await`'s layout covers only the locals it carries with a bound. Their positions among the unbounded ones are fixed by the flow's code, which the code hash covers. (The first version passed no layout at all for an `.await` carrying an unbounded local, leaving its bounded locals unchecked.)
 
 The continuation's encoding doesn't change: no byte is added, and `FORMAT_VERSION` stays. The schema of every `.await` that carries only bounded locals does change, though, so continuations written by an earlier near-flow fail after the upgrade: adopting this version, like any near-flow upgrade, needs `drain::assert_drained`. Field names are hashed, so swapping two fields of the same type is refused, and so is a rename. The rename is a needless rejection, but it happens only on a deploy that skipped the drain.
 

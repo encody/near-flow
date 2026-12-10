@@ -1,4 +1,4 @@
-//! `#[near_flow::flows]`: code generation for one impl block.
+//! `#[near_flow::flow]`: code generation for one impl block.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned, ToTokens};
@@ -42,7 +42,7 @@ const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `ma
                              `trace_labels = <n>`, `trace_notes = <n>`, `state_headroom = <percent>` \
                              or `schema_version = <n>`";
 
-/// The `#[flows(..)]` arguments named in [`ARGS_EXPECTED`], all optional,
+/// The `#[flow(..)]` arguments named in [`ARGS_EXPECTED`], all optional,
 /// each at most once.
 fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     let mut args = Args {
@@ -110,7 +110,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             // `gas = "manual"`, and `gas = "unprofiled"` before it was a flag.
             return Err(syn::Error::new(
                 nv.span(),
-                "near-flow: `gas = ..` is now `unprofiled`: `#[flows(unprofiled)]` (ADR 0007)",
+                "near-flow: `gas = ..` is now `unprofiled`: `#[flow(unprofiled)]` (ADR 0007)",
             ));
         } else if key == "warn_prepaid_gas_above" {
             let gas = gas_expr(&key, &nv.value)?;
@@ -135,7 +135,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
     Ok(args)
 }
 
-/// `#[flows(..)]` arguments that change nothing a continuation resumes, so
+/// `#[flow(..)]` arguments that change nothing a continuation resumes, so
 /// they stay out of the schema hash (ADR 0005): thresholds for diagnostics,
 /// and how gas and sizes are planned, which a continuation carries as its
 /// reservation and its results' caps (ADR 0007).
@@ -261,13 +261,13 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     // one it can't read, stale or of another version, is as good as none.
     let lockfile = if args.unprofiled { load_lockfile().unwrap_or(None) } else { load_lockfile()? };
     // What every step's `SCHEMA_HASH` shares: near-flow's format and the
-    // `#[flows(..)]` arguments, `schema_version` included (ADR 0005).
+    // `#[flow(..)]` arguments, `schema_version` included (ADR 0005).
     let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);
     let mut item: ItemImpl = syn::parse2(item)?;
     if item.trait_.is_some() {
         return Err(syn::Error::new(
             item.span(),
-            "near-flow: `#[flows]` goes on an inherent `impl` block, above `#[near]`",
+            "near-flow: `#[flow]` goes on an inherent `impl` block, above `#[near]`",
         ));
     }
     let has_near = item
@@ -277,7 +277,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     if !has_near {
         return Err(syn::Error::new(
             item.span(),
-            "near-flow: `#[near_flow::flows]` must be placed directly above `#[near]` on the impl block",
+            "near-flow: `#[near_flow::flow]` must be placed directly above `#[near]` on the impl block",
         ));
     }
 
@@ -341,7 +341,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             const _: () = ::core::assert!(
                 ::near_flow::__private::PROFILE,
                 "near-flow: this contract has no flow-gas.lock beside its Cargo.toml. Run `cargo near-flow profile`, \
-                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flows(unprofiled)]`."
+                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flow(unprofiled)]`."
             );
         },
     };
@@ -481,6 +481,33 @@ fn is_unbounded(a: &syn::Attribute) -> syn::Result<bool> {
     }
 }
 
+/// An unprofiled flow's steps share unused gas rather than reserving it, so
+/// `gas_hint!` and `gas_override!` written in its body would do nothing
+/// (ADR 0007). A helper it shares with a profiled flow may still use them,
+/// and so may an item declared in the body.
+fn check_no_step_settings(block: &syn::Block) -> syn::Result<()> {
+    struct Find(Vec<syn::Error>);
+    impl<'ast> syn::visit::Visit<'ast> for Find {
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            if let Some(name) = m.path.segments.last().map(|s| &s.ident) {
+                if name == "gas_hint" || name == "gas_override" {
+                    self.0.push(syn::Error::new(
+                        name.span(),
+                        format!(
+                            "near-flow: `{name}!` does nothing in an unprofiled flow, whose steps share unused \
+                             gas (ADR 0007): remove it, or profile the flow"
+                        ),
+                    ));
+                }
+            }
+        }
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut find = Find(Vec::new());
+    syn::visit::Visit::visit_block(&mut find, block);
+    crate::analysis::combine(find.0)
+}
+
 /// `#[flow(unbounded)]` applies to a name: one bound more than once in the
 /// flow (shadowed, or in another branch) would opt out every binding of it,
 /// so it is refused.
@@ -522,6 +549,77 @@ fn check_unbounded_names(
         ));
     }
     crate::analysis::combine(errors)
+}
+
+/// Removes the items (`fn`, `struct`, `impl`, `use`, ..) declared in the
+/// body, for the step function to declare before its segments. An item is
+/// visible in its whole block, but each segment of a block split at an
+/// `.await` is its own code; and an item's `self` is its own, not the
+/// contract the segments rename `self` to. Declared together, items of
+/// different blocks share one scope, so two of one name are refused.
+fn take_items(block: &mut syn::Block) -> syn::Result<Vec<syn::Item>> {
+    struct Take(Vec<syn::Item>);
+    impl syn::visit_mut::VisitMut for Take {
+        fn visit_block_mut(&mut self, b: &mut syn::Block) {
+            b.stmts.retain_mut(|s| match s {
+                syn::Stmt::Item(item) => {
+                    self.0.push(std::mem::replace(item, syn::Item::Verbatim(TokenStream::new())));
+                    false
+                }
+                _ => true,
+            });
+            syn::visit_mut::visit_block_mut(self, b);
+        }
+        fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+    }
+    let mut take = Take(Vec::new());
+    syn::visit_mut::VisitMut::visit_block_mut(&mut take, block);
+    let mut seen = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    for name in take.0.iter().flat_map(item_names) {
+        if !seen.insert(name.to_string()) {
+            errors.push(syn::Error::new(
+                name.span(),
+                format!(
+                    "near-flow: `{name}` is declared twice in this flow; the items a flow declares share one \
+                     scope, so give each its own name"
+                ),
+            ));
+        }
+    }
+    crate::analysis::combine(errors).map(|()| take.0)
+}
+
+/// The names an item declares (none for an `impl` or a glob import).
+fn item_names(item: &syn::Item) -> Vec<syn::Ident> {
+    fn use_names(tree: &syn::UseTree, out: &mut Vec<syn::Ident>) {
+        match tree {
+            syn::UseTree::Path(p) => use_names(&p.tree, out),
+            syn::UseTree::Name(n) if n.ident != "self" => out.push(n.ident.clone()),
+            syn::UseTree::Rename(r) if r.rename != "_" => out.push(r.rename.clone()),
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_names(t, out)),
+            _ => {}
+        }
+    }
+    let ident = match item {
+        syn::Item::Const(i) => &i.ident,
+        syn::Item::Enum(i) => &i.ident,
+        syn::Item::Fn(i) => &i.sig.ident,
+        syn::Item::Mod(i) => &i.ident,
+        syn::Item::Static(i) => &i.ident,
+        syn::Item::Struct(i) => &i.ident,
+        syn::Item::Trait(i) => &i.ident,
+        syn::Item::Type(i) => &i.ident,
+        syn::Item::Union(i) => &i.ident,
+        syn::Item::Macro(syn::ItemMacro { ident: Some(ident), .. }) => ident,
+        syn::Item::Use(u) => {
+            let mut out = Vec::new();
+            use_names(&u.tree, &mut out);
+            return out;
+        }
+        _ => return Vec::new(),
+    };
+    vec![ident.clone()]
 }
 
 /// Removes `#[flow(unbounded)]` from the body's `let`s, returning the names
@@ -675,7 +773,7 @@ pub(crate) fn fnv64(s: &str) -> [u8; 8] {
     h.to_le_bytes()
 }
 
-/// What the flows of one `#[flows]` block share.
+/// What the flows of one `#[flow]` block share.
 struct Contract<'a> {
     args: Args,
     lockfile: Option<&'a near_flow_profile::Lockfile>,
@@ -705,6 +803,9 @@ fn expand_flow(
         }
     }
     check_forbidden(&f.block)?;
+    if unprofiled {
+        check_no_step_settings(&f.block)?;
+    }
     // A captured local's type may be inferred in any step, so a continuation
     // is only safe to resume on exactly the flow that created it.
     let flow_code =
@@ -727,6 +828,7 @@ fn expand_flow(
     let mut unbounded: std::collections::HashSet<String> = unbounded.into_iter().collect();
     let mut block = f.block.clone();
     unbounded.extend(take_unbounded_lets(&mut block)?);
+    let items = take_items(&mut block)?;
     check_unbounded_names(&params, &block, &unbounded)?;
     let opts = crate::lower::Options {
         meta: &meta_path,
@@ -978,6 +1080,7 @@ fn expand_flow(
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Exit<#ret> {
             ::near_flow::__private::begin_step(&Self::#meta_const, &__flow_cont);
+            #(#items)*
             let _ = Self::#budget_const;
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #(let #carried = ::near_flow::__private::bound::CarriedWitness::new();)*
@@ -1018,11 +1121,11 @@ fn expand_flow(
             __flow_cont: ::near_flow::__private::Continuation,
             __flow_results: ::std::vec::Vec<::near_flow::__private::RawResult>,
         ) -> ::near_flow::__private::Outcome<#ok_ty> {
-            let __flow_outer = ::near_flow::__private::outer_flow();
+            let __flow_guard = ::near_flow::__private::StepGuard;
             let __flow_outcome =
                 Self::#step_fn(__flow_this, __flow_params, __flow_cont, __flow_results).into_outcome(#convert);
             // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
-            ::near_flow::__private::end_step(&__flow_outcome, __flow_outer);
+            ::near_flow::__private::end_step(&__flow_outcome);
             __flow_outcome
         }
 
@@ -1294,8 +1397,8 @@ mod tests {
         assert!(out.contains("There is no flow-gas.lock") && out.contains("#[flow(unprofiled)]"), "{out}");
     }
 
-    /// An `.await` carrying only bounded locals writes and checks their
-    /// layout; one carrying an unbounded local has none to give.
+    /// An `.await` writes and checks the layout of the locals it carries
+    /// with a bound, beside any it carries unbounded.
     #[test]
     fn carried_layouts_reach_the_schema() {
         let out = |body: proc_macro2::TokenStream| {
@@ -1315,11 +1418,11 @@ mod tests {
             bounded.contains("check_layout (& Self :: __FLOW_F_META , 1u16 , __flow_cw0 . layout ()"),
             "{bounded}"
         );
-        let unbounded = out(
-            quote! { #[flow(unbounded)] let s = String::new(); let _ = X::at(&t).go().await; s.len() as u64 },
-        );
-        assert!(unbounded.contains("await_exit (1u16 , 0u64"), "{unbounded}");
-        assert!(unbounded.contains("1u16 , 0u64 , & __flow_schema"), "{unbounded}");
+        let mixed = out(quote! {
+            #[flow(unbounded)] let s = String::new(); let n = 1u64; let _ = X::at(&t).go().await; s.len() as u64 + n
+        });
+        assert!(mixed.contains("__flow_cw0 . bind (& (& n , ())"), "only the bounded local: {mixed}");
+        assert!(mixed.contains("await_exit (1u16 , __flow_cw0 . layout ()"), "{mixed}");
     }
 
     #[test]
@@ -1340,6 +1443,66 @@ mod tests {
         match super::expand(proc_macro2::TokenStream::new(), item) {
             Ok(_) => String::new(),
             Err(e) => e.to_string(),
+        }
+    }
+
+    /// A `.forward()` anywhere but the flow's tail is a compile error.
+    #[test]
+    fn a_forward_must_be_returned() {
+        let expanded = |body: proc_macro2::TokenStream| {
+            let item = quote! {
+                #[near]
+                impl C {
+                    #[flow(unprofiled)]
+                    pub async fn f(&mut self, t: AccountId) -> u64 { #body }
+                }
+            };
+            super::expand(proc_macro2::TokenStream::new(), item).unwrap().to_string()
+        };
+        let stray = "must be returned";
+        for body in [
+            quote! { let f = X::at(&t).get().forward(); 1 },
+            quote! { if self.n > 1 { let _ = X::at(&t).get().forward(); } 1 },
+            quote! { let v = X::at(&t).get().await; let _ = || X::at(&t).get().forward(); 1 },
+            quote! { let v = X::at(&t).get().await; drop(X::at(&t).get().forward()); 1 },
+        ] {
+            assert!(expanded(body.clone()).contains(stray), "{body}");
+        }
+        for body in [
+            quote! { X::at(&t).get().forward() },
+            quote! { if self.n > 1 { return X::at(&t).get().forward(); } 1 },
+            quote! { let v = X::at(&t).get().await; return X::at(&t).get().forward(); },
+        ] {
+            assert!(!expanded(body.clone()).contains(stray), "{body}");
+        }
+    }
+
+    /// The items a flow declares share one scope.
+    #[test]
+    fn items_of_one_name_in_two_blocks_are_refused() {
+        let err = expand_err(quote! {
+            if a > 1 { const LIMIT: u64 = 1; } else { const LIMIT: u64 = 2; }
+            { use std::fmt::Write; } { use std::io::Write; }
+            Ok(a)
+        });
+        assert!(err.contains("`LIMIT` is declared twice"), "{err}");
+        assert!(expand_err(quote! { { use std::fmt::Write as _; } { use std::io::Write as _; } Ok(a) })
+            .is_empty());
+    }
+
+    /// A step gas setting written in an unprofiled flow would do nothing.
+    #[test]
+    fn step_gas_settings_need_a_profiled_flow() {
+        for setting in [quote!(gas_hint), quote!(gas_override)] {
+            let item = quote! {
+                #[near]
+                impl C {
+                    #[flow(unprofiled)]
+                    pub async fn f(&mut self) -> u64 { if self.n > 1 { near_flow::#setting!(Gas::from_tgas(1)); } 1 }
+                }
+            };
+            let err = super::expand(proc_macro2::TokenStream::new(), item).unwrap_err().to_string();
+            assert!(err.contains("does nothing in an unprofiled flow"), "{err}");
         }
     }
 

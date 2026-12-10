@@ -1,6 +1,6 @@
 //! Gas profiling for near-flow.
 //!
-//! * [`Lockfile`]: the `flow-gas.lock` format. `#[near_flow::flows]` reads it
+//! * [`Lockfile`]: the `flow-gas.lock` format. `#[near_flow::flow]` reads it
 //!   at compile time; `cargo near-flow profile` writes it.
 //! * [`record`] (feature `sandbox`): called by sandbox tests on each
 //!   transaction result, it turns the receipts of contracts built with
@@ -534,27 +534,6 @@ impl Receipt {
     }
 }
 
-/// Pairs each entry or resume tag with the schedule tag its step ends with,
-/// by index into `tags`. A flow entered from another flow's step runs inside
-/// it, so its tags nest: a schedule tag ends the innermost open step of the
-/// same flow and step, even one entered twice.
-fn schedule_tags(tags: &[Tag]) -> HashMap<usize, usize> {
-    let (mut open, mut ends) = (Vec::new(), HashMap::new());
-    for (i, t) in tags.iter().enumerate() {
-        let key = (&t.package, &t.flow, t.step);
-        match t.kind {
-            TagKind::Entry | TagKind::Resume => open.push((i, key)),
-            TagKind::Schedule => {
-                if let Some(at) = open.iter().rposition(|&(_, k)| k == key) {
-                    ends.insert(open.remove(at).0, i);
-                }
-            }
-            _ => {}
-        }
-    }
-    ends
-}
-
 /// Measures every generated receipt among one transaction's receipts. The
 /// contract-wide ones are their creator's contract's.
 pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
@@ -584,8 +563,10 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
     let mut out = Vec::new();
     for r in receipts {
         let tags: Vec<Tag> = r.logs.iter().filter_map(|l| Tag::parse(l)).collect();
-        let ends = schedule_tags(&tags);
-        for (i, tag) in tags.iter().enumerate() {
+        // A receipt runs at most one flow: its step's own schedule tag, if
+        // it got that far.
+        let end = tags.iter().find(|t| t.kind == TagKind::Schedule);
+        for tag in &tags {
             let observation = |step: u16, measured: Measured, gas: u64| Observation {
                 package: tag.package.clone(),
                 flow: tag.flow.clone(),
@@ -603,7 +584,6 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     // The receipt's own settings are known when it ends, on
                     // its own schedule tag. A receipt that panicked first has
                     // none: its settings are unknown, not absent.
-                    let end = ends.get(&i).map(|&j| &tags[j]);
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
                         setting: end.and_then(|t| setting(t.number("setting"))),
@@ -1088,25 +1068,6 @@ mod tests {
         assert_eq!(lock.step("f", 1).unwrap().receipt, Some(3));
     }
 
-    /// A flow entered twice in one receipt: each entry takes the schedule tag
-    /// its own run ended with, the inner one's first.
-    #[test]
-    fn a_flow_entered_twice_pairs_its_tags_by_nesting() {
-        let receipts = vec![receipt(
-            1,
-            &[
-                "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
-                "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
-                "near-flow-profile: pkg f schedule 0 setting=2 overridden=1 detached=0 forward=0",
-                "near-flow-profile: pkg f schedule 0 setting=9 overridden=0 detached=0 forward=0",
-            ],
-            &[],
-            10,
-        )];
-        let got: Vec<_> = observe(&receipts).into_iter().map(|o| (o.setting, o.overridden)).collect();
-        assert_eq!(got, vec![(Some(9), false), (Some(2), true)], "outer first, as logged");
-    }
-
     /// A failed run may stop before an item's worst path: its observations
     /// raise bounds, never lower them.
     #[test]
@@ -1135,30 +1096,6 @@ mod tests {
         lowered.overridden = true;
         let v = lock.violations(&[lowered]);
         assert!(v.len() == 1 && v[0].contains("gas override of 8 gas"), "{v:?}");
-    }
-
-    /// A flow entered from another flow's step logs its own schedule tag in
-    /// the same receipt: each receipt observation takes its own flow's.
-    #[test]
-    fn a_nested_flows_settings_stay_its_own() {
-        let receipts = vec![receipt(
-            1,
-            &[
-                "near-flow-profile: pkg outer entry 0 layout=00000000000000aa",
-                "near-flow-profile: pkg inner entry 0 layout=00000000000000bb",
-                "near-flow-profile: pkg inner schedule 0 setting=2 overridden=1 detached=0 forward=0",
-                "near-flow-profile: pkg outer schedule 0 setting=9 overridden=0 detached=0 forward=0",
-            ],
-            &[],
-            10,
-        )];
-        let got = observe(&receipts);
-        let setting = |flow: &str| {
-            let o = got.iter().find(|o| o.flow == flow && o.measured == Measured::Receipt).unwrap();
-            (o.setting, o.overridden)
-        };
-        assert_eq!(setting("outer"), (Some(9), false));
-        assert_eq!(setting("inner"), (Some(2), true));
     }
 
     #[test]

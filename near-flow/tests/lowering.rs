@@ -34,7 +34,7 @@ fn add(a: u64, r: CallResult<u64>) -> u64 {
     a + val(r)
 }
 
-#[near_flow::flows(max_result_len = 64)]
+#[near_flow::flow(max_result_len = 64)]
 #[near]
 impl Lab {
     #[init]
@@ -227,11 +227,24 @@ impl Lab {
         Ok(v + 1)
     }
 
+    /// An item nested in a flow keeps its own `self`.
+    pub async fn nested_item(&mut self, svc: AccountId) -> u64 {
+        struct Doubled(u64);
+        impl Doubled {
+            fn get(&self) -> u64 {
+                self.0 * 2
+            }
+        }
+        let got = ext_svc::ext_awaitable(svc).get("i".into()).await;
+        Doubled(self.held + got.ok().and_then(Result::ok).unwrap_or(0)).get()
+    }
+
     pub async fn no_await(&mut self) -> u64 {
         1
     }
 
-    /// Calls another flow's entry method while holding a lock.
+    /// Calls another flow's entry method, which a receipt running a flow
+    /// refuses.
     pub async fn nested(&mut self, svc: AccountId) -> Result<(), String> {
         self.locks.acquire(&"n".to_string()).map_err(|e| e.to_string())?;
         let _ = self.no_await();
@@ -272,7 +285,7 @@ impl Lab {
         v + 1
     }
 
-    /// A flow compiled out: everything `#[flows]` generates for it goes too.
+    /// A flow compiled out: everything `#[flow]` generates for it goes too.
     #[cfg(any())]
     pub async fn compiled_out(&mut self, svc: AccountId) -> u64 {
         near_flow::gas_override!(Gas::from_tgas(1));
@@ -298,6 +311,10 @@ impl Lab {
 
     pub fn acquire_outside_flow(&mut self) {
         let _ = self.locks.acquire(&"o".to_string());
+    }
+
+    pub fn hint_outside_flow(&mut self) {
+        near_flow::gas_hint!(Gas::from_tgas(1));
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -496,7 +513,7 @@ fn locks_are_released_on_every_exit() {
         let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), end));
         assert!(t.contract().is_locked("k".into()));
         let (_, busy) = t.interleave(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
-        assert_eq!(busy[0].error().unwrap(), "locked since 0");
+        assert_eq!(busy.unwrap().error().unwrap(), "locked since 0");
         run.succeed(0);
         t.settle();
         assert_eq!(run.is_done(), end == 0, "end {end}");
@@ -590,7 +607,7 @@ fn raw_results_skip_decoding() {
 
 #[test]
 fn contract_result_cap_applies() {
-    // `#[flows(max_result_len = 64)]` on this impl block.
+    // `#[flow(max_result_len = 64)]` on this impl block.
     let mut t = tester();
     let run = t.start(|c| c.raw_len(svc()));
     run.resolve_raw(0, near_flow::RawResult::Successful(vec![0; 65]));
@@ -658,20 +675,54 @@ fn branch_that_returns_early_joins_with_one_that_awaits() {
 }
 
 #[test]
-fn nested_flow_entry_keeps_the_outer_flows_locks() {
-    let mut t = tester();
-    let (_, runs) = t.interleave(|c| c.nested(svc()));
-    let run = runs.into_iter().find(|r| r.is_pending()).unwrap();
-    run.succeed(0);
-    t.settle();
-    assert!(run.is_done());
-    assert!(!t.contract().is_locked("n".into()));
+#[should_panic(expected = "flow `no_await` was started where another flow runs; a receipt runs one flow")]
+fn a_receipt_runs_one_flow() {
+    tester().start(|c| c.nested(svc()));
 }
 
 #[test]
 #[should_panic(expected = "`Locks::acquire` called outside flow code")]
 fn acquire_outside_flow_code_panics() {
     tester().contract_mut().acquire_outside_flow();
+}
+
+/// After a tester receipt, code on the same thread runs in another.
+#[test]
+fn a_flow_called_after_a_tester_receipt_runs() {
+    let mut t = tester();
+    t.start(|c| c.no_await());
+    let _ = t.contract_mut().no_await();
+}
+
+#[test]
+fn a_nested_item_keeps_its_own_self() {
+    let mut t = tester();
+    let run = t.start(|c| c.nested_item(svc()));
+    run.resolve(0, Ok(json!(3)));
+    t.settle();
+    assert_eq!(run.result::<u64>(), Some(6));
+}
+
+/// Outside the tester, a native test has no receipts: each entry method
+/// call is its own, and only a flow started inside another is refused.
+#[test]
+fn outside_the_tester_each_flow_call_is_its_own_receipt() {
+    testing_env!(VMContextBuilder::new().current_account_id("lab.near".parse().unwrap()).build());
+    let mut lab = Lab::new();
+    let _ = lab.no_await();
+    let _ = lab.no_await();
+    let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(lab.nested(svc()))));
+    let message = nested.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
+    assert!(message.contains("a receipt runs one flow"), "{message}");
+    // The caught panic ended that receipt.
+    let _ = lab.no_await();
+}
+
+/// A plain method two flows share may hold a step setting, and also be
+/// called by a transaction: there it does nothing.
+#[test]
+fn a_step_gas_setting_outside_flow_code_does_nothing() {
+    tester().contract_mut().hint_outside_flow();
 }
 
 #[test]
@@ -682,19 +733,6 @@ fn panicking_step_releases_locks_it_took() {
     t.settle();
     assert!(run.error().unwrap().contains("after acquiring"));
     assert!(!t.contract().is_locked("p".into()));
-}
-
-#[test]
-fn reverted_transaction_starts_no_flows() {
-    let mut t = tester();
-    let (out, runs) = t.interleave(|c| {
-        let _ = c.locked(svc(), "r".try_into().unwrap(), 0);
-        let _ = c.fail_early(1);
-    });
-    assert!(out.is_none());
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].error().unwrap(), "early");
-    assert!(!t.contract().is_locked("r".into()));
 }
 
 #[test]
@@ -908,5 +946,4 @@ fn what_an_await_carries_sets_its_layout() {
     let b = <(u128, (u64, ())) as CarriedTypes>::LAYOUT;
     assert_ne!(a, b, "the order of carried locals counts");
     assert_ne!(a, <(u64, ()) as CarriedTypes>::LAYOUT, "so does their number");
-    assert_ne!(a, 0, "0 means no layout (an unbounded local)");
 }

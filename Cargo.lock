@@ -272,6 +272,7 @@ dependencies = [
  "quote",
  "serde_derive_internals",
  "syn 2.0.119",
+ "toml_edit 0.25.19+spec-1.1.0",
 ]
 
 [[package]]

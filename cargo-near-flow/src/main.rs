@@ -72,6 +72,13 @@ struct Metadata {
 struct Package {
     name: String,
     manifest_path: PathBuf,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    name: String,
+    kind: Vec<String>,
 }
 
 fn cargo() -> Command {
@@ -249,8 +256,12 @@ fn wasm_violations(meta: &Metadata, wasm: &[PathBuf]) -> Result<Vec<String>, Str
     let mut violations = Vec::new();
     for wasm in wasm {
         let stem = wasm.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(package) = meta.packages.iter().find(|p| p.name.replace('-', "_") == stem) else {
-            return Err(format!("{}: no workspace member is named after it", wasm.display()));
+        // Named after the crate's cdylib target (`[lib] name`, else the package's).
+        let builds = |p: &&Package| {
+            p.targets.iter().any(|t| t.kind.iter().any(|k| k == "cdylib") && t.name.replace('-', "_") == stem)
+        };
+        let Some(package) = meta.packages.iter().find(builds) else {
+            return Err(format!("{}: no workspace member's cdylib is named after it", wasm.display()));
         };
         let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
         let bytes = std::fs::metadata(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?.len();

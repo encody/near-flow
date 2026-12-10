@@ -17,7 +17,7 @@ pub trait Svc {
 #[derive(PanicOnDefault)]
 pub struct Caps {}
 
-#[near_flow::flows(unprofiled, max_args_len = 32, max_continuation_len = 4096)]
+#[near_flow::flow(unprofiled, max_args_len = 32, max_continuation_len = 4096)]
 #[near]
 impl Caps {
     #[init]
@@ -61,9 +61,7 @@ impl Caps {
 
     /// Bounded argument and result types: charged at their bounds.
     pub async fn bounded(&mut self, svc: AccountId, key: BoundedString<16>) -> u64 {
-        near_flow::gas_override!(Gas::from_tgas(2));
         let r = ext_svc::ext_awaitable(svc).get_bounded(key).gas_override(Gas::from_tgas(5)).await;
-        near_flow::gas_override!(Gas::from_tgas(3));
         r.ok().and_then(Result::ok).unwrap_or(0)
     }
 }
