@@ -92,10 +92,8 @@ impl Wallet {
             payload: Payload::ecdsa(hash),
             domain_id: 0,
         };
-        let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) = ext_mpc_signer::ext_awaitable(signer)
-            .sign(request)
-            .deposit(mpc::SIGN_DEPOSIT)
-            .await
+        let Ok(Ok(SignatureResponse::Secp256k1 { s, .. })) =
+            ext_mpc_signer::ext_awaitable(signer).sign(request).deposit(mpc::SIGN_DEPOSIT).await
         else {
             return None;
         };
@@ -110,7 +108,11 @@ fn a_flow_signs() {
     let run = t.start(|c| c.sign_hash("v1.signer".parse().unwrap(), [1; 32]));
     let call = &run.pending_calls()[0];
     assert_eq!((call.method.as_str(), call.deposit), ("sign", 1));
-    assert_eq!(call.static_gas, Gas::from_tgas(15).as_gas(), "the interface's hint reserves what `sign` requires");
+    assert_eq!(
+        call.static_gas,
+        Gas::from_tgas(15).as_gas(),
+        "the interface's floor reserves what `sign` requires"
+    );
     assert_eq!(call.args_json()["request"]["payload_v2"], json!({ "Ecdsa": "01".repeat(32) }));
     run.resolve(
         0,

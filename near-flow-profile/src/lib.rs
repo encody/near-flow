@@ -165,7 +165,7 @@ impl Lockfile {
 
     /// Replaces the bounds of every measured item with the worst
     /// observation plus `margin`, raised to the largest gas setting observed
-    /// for it, or exactly its override. Items not observed keep their
+    /// for it, or exactly its `exact_gas`. Items not observed keep their
     /// bounds, unless their step's layout changed: then the step's old bounds
     /// are dropped.
     pub fn apply(&mut self, observations: &[Observation], margin: Margin) {
@@ -273,10 +273,10 @@ impl Lockfile {
                 (None, _) => out.push(format!("{key}: used {gas} gas, and {FILE_NAME} has no bound for it")),
                 (Some(b), _) if gas > b => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
                 // A run would panic asking for more than its plan, or a
-                // changed override would be reserved at its old value.
-                (Some(b), Some(h)) if h > b || (worst.overridden && h != b) => {
-                    let what = if worst.overridden { "gas override" } else { "gas setting" };
-                    out.push(format!("{key}: {what} of {h} gas, but its bound is {b}"))
+                // changed exact setting would be reserved at its old value.
+                (Some(b), Some(setting)) if setting > b || (worst.exact && setting != b) => {
+                    let what = if worst.exact { "exact_gas" } else { "reserve_gas" };
+                    out.push(format!("{key}: `{what}` of {setting} gas, but its bound is {b}"))
                 }
                 _ => {}
             }
@@ -285,24 +285,24 @@ impl Lockfile {
     }
 }
 
-/// Gas settings below the gas actually used: a hint there has no effect, and
-/// an override leaves the item short of what it used.
+/// Gas settings below the gas actually used: a floor there has no effect, and
+/// an exact setting leaves the item short of what it used.
 pub fn weak_settings(observations: &[Observation]) -> Vec<String> {
     worst(observations)
         .into_iter()
         .filter_map(|(key, worst)| {
-            let hint = worst.setting?;
-            (hint < worst.gas).then(|| {
-                if worst.overridden {
-                    format!("{key}: gas override of {hint} is below the {} gas it used", worst.gas)
-                } else if worst.any_overridden {
+            let setting = worst.setting?;
+            (setting < worst.gas).then(|| {
+                if worst.exact {
+                    format!("{key}: `exact_gas` of {setting} is below the {} gas it used", worst.gas)
+                } else if worst.any_exact {
                     format!(
-                        "{key}: gas override of {hint}, on some runs, is below the {} gas a run used",
+                        "{key}: `exact_gas` of {setting}, on some runs, is below the {} gas a run used",
                         worst.gas
                     )
                 } else {
                     format!(
-                        "{key}: gas hint of {hint} is below the {} gas it used, so it has no effect",
+                        "{key}: `reserve_gas` of {setting} is below the {} gas it used, so it has no effect",
                         worst.gas
                     )
                 }
@@ -346,22 +346,22 @@ impl fmt::Display for Key {
 struct Worst {
     gas: u64,
     setting: Option<u64>,
-    /// Every observation whose settings are known was an override. One that
-    /// wasn't, a path where the override isn't written, keeps its usage in
+    /// Every observation whose settings are known was exact. One that
+    /// wasn't, a path where the `exact_gas` isn't written, keeps its usage in
     /// the bound.
-    overridden: bool,
-    /// Some observation was an override.
-    any_overridden: bool,
+    exact: bool,
+    /// Some observation was exact.
+    any_exact: bool,
     prebuilt: bool,
 }
 
 impl Worst {
-    /// An override exactly, when every observation had one; otherwise the
+    /// An exact setting exactly, when every observation had one; otherwise the
     /// worst usage plus `margin`, at least the largest setting.
     fn bound(&self, margin: Margin) -> u64 {
         match self.setting {
-            Some(h) if self.overridden => h,
-            hint => margin.bound(self.gas).max(hint.unwrap_or(0)),
+            Some(h) if self.exact => h,
+            reserved => margin.bound(self.gas).max(reserved.unwrap_or(0)),
         }
     }
 }
@@ -373,16 +373,16 @@ fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
         let w = out.entry(key).or_insert(Worst {
             gas: 0,
             setting: None,
-            overridden: true,
-            any_overridden: false,
+            exact: true,
+            any_exact: false,
             prebuilt: false,
         });
         w.gas = w.gas.max(o.gas);
         w.setting = w.setting.max(o.setting);
         if !o.settings_unknown {
-            w.overridden &= o.overridden;
+            w.exact &= o.exact;
         }
-        w.any_overridden |= o.overridden;
+        w.any_exact |= o.exact;
         w.prebuilt |= o.prebuilt;
     }
     out
@@ -401,17 +401,17 @@ pub struct Observation {
     /// The step's layout hash (on [`Measured::Receipt`] only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
-    /// The gas its settings asked for, if any: a hint or an override.
+    /// The gas its settings asked for, if any: a floor or an exact setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setting: Option<u64>,
-    /// `setting` is an override: the bound is exactly it.
+    /// `setting` is exact: the bound is exactly it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub overridden: bool,
+    pub exact: bool,
     /// A call built with near-sdk's builder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prebuilt: bool,
     /// A receipt that panicked before logging what its settings asked for:
-    /// it neither has nor lacks an override.
+    /// it neither has nor lacks an exact setting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_unknown: bool,
 }
@@ -457,10 +457,10 @@ pub enum TagKind {
     /// What a step's receipt created, in order: `detached` calls, then either
     /// `calls` awaited calls (resuming into step `next`) or a `forward`ed
     /// call. Also `prebuilt` (indices into the calls), `forward_prebuilt`,
-    /// what the receipt's own `gas_hint!`s or `gas_override!`s ask (`setting`,
-    /// `overridden`), and per item what its settings ask, `call_settings`,
+    /// what the receipt's own `reserve_gas!`s or `exact_gas!`s ask (`setting`,
+    /// `exact`), and per item what its settings ask, `call_settings`,
     /// `detached_settings`, `forward_setting` (0: nothing), and which are
-    /// overrides, `call_overridden`, `detached_overridden` (indices), `forward_overridden`.
+    /// exact settings, `call_exact`, `detached_exact` (indices), `forward_exact`.
     Schedule,
     Note,
     Reject,
@@ -575,7 +575,7 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                 gas,
                 layout: None,
                 setting: None,
-                overridden: false,
+                exact: false,
                 prebuilt: false,
                 settings_unknown: false,
             };
@@ -587,7 +587,7 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
                         setting: end.and_then(|t| setting(t.number("setting"))),
-                        overridden: end.is_some_and(|t| t.number("overridden") == 1),
+                        exact: end.is_some_and(|t| t.number("exact") == 1),
                         settings_unknown: end.is_none(),
                         ..observation(tag.step, Measured::Receipt, r.code())
                     })
@@ -610,12 +610,12 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     let mut children =
                         r.children.iter().filter(|c| by_id.get(c.as_str()).is_some_and(|c| !c.refund));
                     let detached_settings = tag.numbers("detached_settings");
-                    let detached_overridden = tag.numbers("detached_overridden");
+                    let detached_exact = tag.numbers("detached_exact");
                     for index in 0..tag.number("detached") as usize {
                         let Some(child) = children.next() else { break };
                         out.push(Observation {
                             setting: setting(detached_settings.get(index).copied().unwrap_or(0)),
-                            overridden: detached_overridden.contains(&(index as u64)),
+                            exact: detached_exact.contains(&(index as u64)),
                             ..observation(tag.step, Measured::Detached { index }, subtree(child))
                         });
                     }
@@ -623,7 +623,7 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                         if let Some(child) = children.next() {
                             out.push(Observation {
                                 setting: setting(tag.number("forward_setting")),
-                                overridden: tag.number("forward_overridden") == 1,
+                                exact: tag.number("forward_exact") == 1,
                                 prebuilt: tag.number("forward_prebuilt") == 1,
                                 ..observation(tag.step, Measured::Forward, subtree(child))
                             });
@@ -633,12 +633,12 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     let next = tag.number("next") as u16;
                     let prebuilt = tag.numbers("prebuilt");
                     let call_settings = tag.numbers("call_settings");
-                    let call_overridden = tag.numbers("call_overridden");
+                    let call_exact = tag.numbers("call_exact");
                     for index in 0..tag.number("calls") as usize {
                         let Some(child) = children.next() else { break };
                         out.push(Observation {
                             setting: setting(call_settings.get(index).copied().unwrap_or(0)),
-                            overridden: call_overridden.contains(&(index as u64)),
+                            exact: call_exact.contains(&(index as u64)),
                             prebuilt: prebuilt.contains(&(index as u64)),
                             ..observation(next, Measured::Call { index }, subtree(child))
                         });
@@ -807,7 +807,7 @@ pub fn record_code(package: &str, wasm: &[u8]) {
         gas: wasm.len() as u64,
         layout: None,
         setting: None,
-        overridden: false,
+        exact: false,
         prebuilt: false,
         settings_unknown: false,
     };
@@ -865,7 +865,7 @@ mod tests {
             gas,
             layout: None,
             setting: None,
-            overridden: false,
+            exact: false,
             prebuilt: false,
             settings_unknown: false,
         }
@@ -880,7 +880,7 @@ mod tests {
                 1,
                 &[
                     "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
-                    "near-flow-profile: pkg f schedule 0 setting=7 overridden=0 next=1 calls=2 prebuilt=1 detached=1 forward=0 call_settings=0,9 call_overridden=1 detached_settings=0 detached_overridden=",
+                    "near-flow-profile: pkg f schedule 0 setting=7 exact=0 next=1 calls=2 prebuilt=1 detached=1 forward=0 call_settings=0,9 call_exact=1 detached_settings=0 detached_exact=",
                 ],
                 &[2, 3, 5, 6, 7],
                 10,
@@ -911,7 +911,7 @@ mod tests {
         resume.layout = Some("00000000000000bb".into());
         let mut call_b = obs("f", 1, Measured::Call { index: 1 }, 30);
         call_b.setting = Some(9);
-        call_b.overridden = true;
+        call_b.exact = true;
         call_b.prebuilt = true;
         let mut forward = obs("f", 1, Measured::Forward, 60);
         forward.setting = Some(70);
@@ -1014,49 +1014,46 @@ mod tests {
         assert_eq!((step.layout.as_deref(), step.receipt), (Some("02"), Some(7)));
     }
 
-    /// Settings observed at run time are part of the bound: a hint or
-    /// near-sdk's static gas raises it, an override sets it.
+    /// Settings observed at run time are part of the bound: a floor or
+    /// near-sdk's static gas raises it, an exact setting sets it.
     #[test]
     fn settings_raise_or_set_bounds() {
         let mut lock = Lockfile::new();
-        let mut hinted = obs("f", 1, Measured::Call { index: 0 }, 10);
-        hinted.setting = Some(50);
-        let mut overridden = obs("f", 1, Measured::Call { index: 1 }, 10);
-        overridden.setting = Some(5);
-        overridden.overridden = true;
-        let mut low_hint = obs("f", 1, Measured::Call { index: 2 }, 10);
-        low_hint.setting = Some(3);
-        lock.apply(&[hinted, overridden.clone(), low_hint], Margin { percent: 20, floor: 0 });
+        let mut reserved = obs("f", 1, Measured::Call { index: 0 }, 10);
+        reserved.setting = Some(50);
+        let mut exact = obs("f", 1, Measured::Call { index: 1 }, 10);
+        exact.setting = Some(5);
+        exact.exact = true;
+        let mut low_reserve = obs("f", 1, Measured::Call { index: 2 }, 10);
+        low_reserve.setting = Some(3);
+        lock.apply(&[reserved, exact.clone(), low_reserve], Margin { percent: 20, floor: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![50, 5, 12]);
-        let weak = weak_settings(&[overridden]);
-        assert!(weak[0].contains("gas override of 5 is below the 10 gas it used"), "{weak:?}");
+        let weak = weak_settings(&[exact]);
+        assert!(weak[0].contains("`exact_gas` of 5 is below the 10 gas it used"), "{weak:?}");
     }
 
-    /// An override sets a bound only when every run had it: a run without
+    /// An exact setting sets a bound only when every run had it: a run without
     /// one, on a path where it isn't written, keeps its usage in the bound.
     #[test]
-    fn an_override_on_some_runs_is_a_floor() {
-        let mut overridden = obs("f", 1, Measured::Call { index: 0 }, 4);
-        overridden.setting = Some(5);
-        overridden.overridden = true;
+    fn an_exact_setting_on_some_runs_is_a_floor() {
+        let mut exact = obs("f", 1, Measured::Call { index: 0 }, 4);
+        exact.setting = Some(5);
+        exact.exact = true;
         let mut lock = Lockfile::new();
-        lock.apply(
-            &[overridden, obs("f", 1, Measured::Call { index: 0 }, 20)],
-            Margin { percent: 0, floor: 0 },
-        );
+        lock.apply(&[exact, obs("f", 1, Measured::Call { index: 0 }, 20)], Margin { percent: 0, floor: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![20]);
     }
 
     /// A receipt that panicked before logging its settings neither has nor
-    /// lacks its step's `gas_override!`: the override stays exact.
+    /// lacks its step's `exact_gas!`: the setting stays exact.
     #[test]
-    fn a_panicked_receipt_keeps_its_steps_override() {
+    fn a_panicked_receipt_keeps_its_steps_exact_gas() {
         let receipts = vec![
             receipt(
                 1,
                 &[
                     "near-flow-profile: pkg f resume 1 layout=00000000000000aa",
-                    "near-flow-profile: pkg f schedule 1 setting=3 overridden=1 detached=0 forward=0",
+                    "near-flow-profile: pkg f schedule 1 setting=3 exact=1 detached=0 forward=0",
                 ],
                 &[],
                 2,
@@ -1081,7 +1078,7 @@ mod tests {
     }
 
     /// `--check` fails on a setting its bound doesn't cover, which would
-    /// panic in production, and on an override the bound no longer matches.
+    /// panic in production, and on an exact setting the bound no longer matches.
     #[test]
     fn violations_report_settings_over_their_bound() {
         let margin = Margin { percent: 0, floor: 0 };
@@ -1090,12 +1087,12 @@ mod tests {
         let mut raised = obs("f", 1, Measured::Call { index: 0 }, 10);
         raised.setting = Some(50);
         let v = lock.violations(&[raised]);
-        assert!(v.len() == 1 && v[0].contains("gas setting of 50 gas, but its bound is 10"), "{v:?}");
+        assert!(v.len() == 1 && v[0].contains("`reserve_gas` of 50 gas, but its bound is 10"), "{v:?}");
         let mut lowered = obs("f", 1, Measured::Call { index: 0 }, 5);
         lowered.setting = Some(8);
-        lowered.overridden = true;
+        lowered.exact = true;
         let v = lock.violations(&[lowered]);
-        assert!(v.len() == 1 && v[0].contains("gas override of 8 gas"), "{v:?}");
+        assert!(v.len() == 1 && v[0].contains("`exact_gas` of 8 gas"), "{v:?}");
     }
 
     #[test]
@@ -1130,14 +1127,18 @@ mod tests {
     }
 
     #[test]
-    fn weak_hints_are_those_below_measured_usage() {
+    fn weak_floors_are_those_below_measured_usage() {
         let mut low = obs("f", 1, Measured::Call { index: 0 }, 50);
         low.setting = Some(40);
         let mut high = obs("f", 2, Measured::Receipt, 50);
         high.setting = Some(60);
         let weak = weak_settings(&[low, high]);
         assert_eq!(weak.len(), 1, "{weak:?}");
-        assert!(weak[0].contains("step 1 call 0: gas hint of 40 is below the 50 gas it used"), "{}", weak[0]);
+        assert!(
+            weak[0].contains("step 1 call 0: `reserve_gas` of 40 is below the 50 gas it used"),
+            "{}",
+            weak[0]
+        );
     }
 
     #[test]

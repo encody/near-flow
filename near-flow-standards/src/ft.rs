@@ -17,6 +17,13 @@ pub trait FungibleTokenCore {
     /// Needs 1 yoctoNEAR. Transfers `amount`, calls the receiver's
     /// `ft_on_transfer` with `msg`, and refunds what it returns as unused.
     /// Resolves to the amount the receiver kept.
+    ///
+    /// **Gas.** Tokens built on near-contract-standards 4.x or older (wNEAR among them)
+    /// refuse this call with 30 Tgas or less, and keep 30 Tgas for themselves
+    /// whatever the receiver uses. Calling one, reserve for it at the call
+    /// site (`.reserve_gas(..)`), or profile against its own code. Newer
+    /// tokens share their unused gas with the receiver instead, so the
+    /// interface declares no floor.
     fn ft_transfer_call(
         &mut self,
         receiver_id: AccountId,

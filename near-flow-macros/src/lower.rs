@@ -25,8 +25,8 @@ use syn::{Expr, Pat, Stmt};
 use crate::analysis::{
     cond_bindings, contains_await, hoist_stmt, live_before, pattern_bindings, Binding, LoopTarget, Rewriter,
 };
+use crate::call_sites::CallSite;
 use crate::gas::Count;
-use crate::hints::CallSite;
 
 pub struct Param {
     pub ident: Ident,
@@ -449,7 +449,7 @@ impl<'a> Lowerer<'a> {
 
     fn plain_stmt(&mut self, stmt: Stmt, scope: &mut Scope) -> TokenStream {
         let cur = self.current as usize;
-        let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
+        let detached = crate::call_sites::detached_calls(|f| syn::visit::Visit::visit_stmt(f, &stmt));
         self.detaches[cur].extend(detached);
         let stmt = self.rw.rewrite_stmt(stmt);
         let mut out = stmt.to_token_stream();
@@ -469,7 +469,7 @@ impl<'a> Lowerer<'a> {
     /// Applies continuation `k` to `value` (the block's tail, or `()`).
     fn apply(&mut self, value: Option<Expr>, scope: &Scope, k: &Cont) -> TokenStream {
         if let Some(v) = &value {
-            let detached = crate::hints::detached_calls(|f| syn::visit::Visit::visit_expr(f, v));
+            let detached = crate::call_sites::detached_calls(|f| syn::visit::Visit::visit_expr(f, v));
             self.detaches[self.current as usize].extend(detached);
         }
         match k {
@@ -532,7 +532,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         let meta = self.opts.meta;
-        let calls_check = match crate::hints::join_at_most_bound(&operand) {
+        let calls_check = match crate::call_sites::join_at_most_bound(&operand) {
             Some(Err(e)) => {
                 self.errors.push(e);
                 TokenStream::new()
@@ -548,7 +548,7 @@ impl<'a> Lowerer<'a> {
                 quote!(::near_flow::__private::trace_join_bound(&#meta, #at, &__flow_call);)
             }
             None => {
-                let planned = crate::hints::awaited_calls(&operand).len();
+                let planned = crate::call_sites::awaited_calls(&operand).len();
                 quote!(::near_flow::__private::check_calls::<#planned, _>(&__flow_call);)
             }
         };
@@ -945,7 +945,7 @@ fn take_bound(attrs: &mut Vec<syn::Attribute>, loop_span: Span) -> syn::Result<B
 fn is_join(e: &Expr) -> bool {
     match e {
         Expr::Macro(m) => m.mac.path.segments.last().is_some_and(|s| s.ident == "join"),
-        e => crate::hints::join_at_most_bound(e).is_some(),
+        e => crate::call_sites::join_at_most_bound(e).is_some(),
     }
 }
 
@@ -1217,7 +1217,7 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
         .map(|(n, (awaits, labels))| {
             let operand = l.operands[n].as_ref();
             let join_at_most = operand
-                .and_then(crate::hints::join_at_most_bound)
+                .and_then(crate::call_sites::join_at_most_bound)
                 .and_then(Result::ok)
                 .map(|e| Count::new(&e));
             let jumped = jumps.iter().filter(|(seg, _)| *seg as usize == n).map(|(_, label)| label);
@@ -1231,12 +1231,12 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
                 forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
                 calls: match (operand, &join_at_most) {
                     (Some(o), None) => {
-                        crate::hints::awaited_calls(o).iter().map(crate::hints::call_site).collect()
+                        crate::call_sites::awaited_calls(o).iter().map(crate::call_sites::call_site).collect()
                     }
                     _ => Vec::new(),
                 },
                 join_call: match (operand, &join_at_most) {
-                    (Some(o), Some(_)) => crate::hints::join_call(o),
+                    (Some(o), Some(_)) => crate::call_sites::join_call(o),
                     _ => CallSite::default(),
                 },
                 join_at_most,

@@ -1057,9 +1057,9 @@ struct StepState {
     meta: &'static FlowMeta,
     step: u16,
     trace: String,
-    /// The step's own `gas_hint!`s, summed, and `gas_override!`s, for
+    /// The step's own `reserve_gas!`s, summed, and `exact_gas!`s, for
     /// profiling.
-    hint: u64,
+    reserve: u64,
     exact: Option<u64>,
     /// How many calls the step detached so far.
     detached: usize,
@@ -1183,7 +1183,7 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
             meta,
             step: cont.step,
             trace: cont.trace.clone(),
-            hint: 0,
+            reserve: 0,
             exact: None,
             detached: 0,
             detached_settings: Vec::new(),
@@ -1228,7 +1228,7 @@ fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
     log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
 
-/// Whether a step gas setting (`gas_hint!`, `gas_override!`) is recorded:
+/// Whether a step gas setting (`reserve_gas!`, `exact_gas!`) is recorded:
 /// only profiling reads one, so its value is evaluated only then. Outside
 /// flow code there is no step for it: a plain method two flows share may be
 /// called by a transaction too.
@@ -1240,20 +1240,20 @@ fn with_step(f: impl FnOnce(&mut StepState)) {
     CURRENT_STEP.with(|s| s.borrow_mut().as_mut().map(f));
 }
 
-/// `gas_hint!`: hints add up as the step's floor.
-pub fn step_gas_hint(gas: near_sdk::Gas) {
-    with_step(|s| s.hint = s.hint.saturating_add(gas.as_gas()));
+/// `reserve_gas!`: floors add up.
+pub fn step_reserve_gas(gas: near_sdk::Gas) {
+    with_step(|s| s.reserve = s.reserve.saturating_add(gas.as_gas()));
 }
 
-/// `gas_override!`: the step's last override wins.
-pub fn step_gas_override(gas: near_sdk::Gas) {
+/// `exact_gas!`: the step's last one wins.
+pub fn step_exact_gas(gas: near_sdk::Gas) {
     with_step(|s| s.exact = Some(gas.as_gas()));
 }
 
-/// Settings as tag fields: what each asks for, and which are overrides.
+/// Settings as tag fields: what each asks for, and which are exact.
 fn settings_fields(name: &str, settings: &[(u64, bool)]) -> String {
     format!(
-        " {name}_settings={} {name}_overridden={}",
+        " {name}_settings={} {name}_exact={}",
         joined(settings.iter().map(|s| s.0)),
         joined(settings.iter().enumerate().filter(|(_, s)| s.1).map(|(i, _)| i))
     )
@@ -1271,8 +1271,8 @@ fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward:
         return;
     }
     let mut fields = format!(
-        " setting={} overridden={} detached={}{}",
-        step.exact.unwrap_or(step.hint),
+        " setting={} exact={} detached={}{}",
+        step.exact.unwrap_or(step.reserve),
         u8::from(step.exact.is_some()),
         step.detached,
         settings_fields("detached", &step.detached_settings)
@@ -1289,7 +1289,7 @@ fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward:
     if let Some(p) = forward {
         let (ask, exact) = p.setting();
         fields.push_str(&format!(
-            " forward=1 forward_prebuilt={} forward_setting={ask} forward_overridden={}",
+            " forward=1 forward_prebuilt={} forward_setting={ask} forward_exact={}",
             u8::from(p.prebuilt()),
             u8::from(exact)
         ));

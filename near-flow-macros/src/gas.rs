@@ -34,7 +34,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use syn::Expr;
 
-use crate::hints::CallSite;
+use crate::call_sites::CallSite;
 use crate::lower::{Edges, LoopInfo};
 
 use near_flow_profile::costs::defaults::{

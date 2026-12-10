@@ -114,7 +114,7 @@ impl Exchange {
         let Ok(_) = ext_ft::ext_awaitable(token.clone()) // typed sibling of near-sdk's ext()
             .ft_transfer(user.clone(), amount, None) // pick the method
             .deposit(ONE_YOCTO) // then configure the call
-            .gas_hint(Gas::from_tgas(5)) // at least this: `token` is user-supplied, so tests can't see its worst case
+            .reserve_gas(Gas::from_tgas(5)) // at least this: `token` is user-supplied, so tests can't see its worst case
             .await
         // receipt boundary; Ok(_): committed, return value ignored
         else {

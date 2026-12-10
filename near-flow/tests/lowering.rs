@@ -279,13 +279,16 @@ impl Lab {
     /// written: each may ask for its own plan.
     pub async fn detach_either(&mut self, svc: AccountId, small: bool) -> u8 {
         if small {
-            ext_svc::ext_awaitable(svc.clone()).put("s".into(), 1).gas_hint(Gas::from_tgas(5)).detach();
+            ext_svc::ext_awaitable(svc.clone()).put("s".into(), 1).reserve_gas(Gas::from_tgas(5)).detach();
         } else {
-            ext_svc::ext_awaitable(svc.clone()).put("l".into(), 1).gas_hint(Gas::from_tgas(50)).detach();
+            ext_svc::ext_awaitable(svc.clone()).put("l".into(), 1).reserve_gas(Gas::from_tgas(50)).detach();
         }
         let n = val(ext_svc::ext_awaitable(svc.clone()).get("n".into()).await);
         for i in 0..n {
-            ext_svc::ext_awaitable(svc.clone()).put(format!("{i}"), i).gas_hint(Gas::from_tgas(5)).detach();
+            ext_svc::ext_awaitable(svc.clone())
+                .put(format!("{i}"), i)
+                .reserve_gas(Gas::from_tgas(5))
+                .detach();
         }
         1
     }
@@ -304,17 +307,17 @@ impl Lab {
     /// A flow compiled out: everything `#[flow]` generates for it goes too.
     #[cfg(any())]
     pub async fn compiled_out(&mut self, svc: AccountId) -> u64 {
-        near_flow::gas_override!(Gas::from_tgas(1));
-        val(ext_svc::ext_awaitable(svc).get("x".into()).gas_hint(Gas::from_tgas(3)).await)
+        near_flow::exact_gas!(Gas::from_tgas(1));
+        val(ext_svc::ext_awaitable(svc).get("x".into()).reserve_gas(Gas::from_tgas(3)).await)
     }
 
     /// Gas settings at the cost site.
-    pub async fn hinted(&mut self, svc: AccountId) -> u64 {
-        near_flow::gas_hint!(Gas::from_tgas(40));
-        ext_svc::ext_awaitable(svc.clone()).put("d".into(), 1).gas_hint(Gas::from_tgas(7)).detach();
+    pub async fn reserved(&mut self, svc: AccountId) -> u64 {
+        near_flow::reserve_gas!(Gas::from_tgas(40));
+        ext_svc::ext_awaitable(svc.clone()).put("d".into(), 1).reserve_gas(Gas::from_tgas(7)).detach();
         let (a, b) = join!(
-            ext_svc::ext_awaitable(svc.clone()).get("a".into()).gas_hint(Gas::from_tgas(30)),
-            ext_svc::ext_awaitable(svc.clone()).get("b".into()).gas_override(Gas::from_tgas(4)),
+            ext_svc::ext_awaitable(svc.clone()).get("a".into()).reserve_gas(Gas::from_tgas(30)),
+            ext_svc::ext_awaitable(svc.clone()).get("b".into()).exact_gas(Gas::from_tgas(4)),
         )
         .await;
         val(a) + val(b)
@@ -329,8 +332,8 @@ impl Lab {
         let _ = self.locks.acquire(&"o".to_string());
     }
 
-    pub fn hint_outside_flow(&mut self) {
-        near_flow::gas_hint!(Gas::from_tgas(1));
+    pub fn reserve_outside_flow(&mut self) {
+        near_flow::reserve_gas!(Gas::from_tgas(1));
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -339,7 +342,7 @@ impl Lab {
 }
 
 fn hidden(svc: AccountId) -> near_flow::Call<u64> {
-    ext_svc::ext_awaitable(svc).get("h".into()).gas_hint(Gas::from_tgas(200))
+    ext_svc::ext_awaitable(svc).get("h".into()).reserve_gas(Gas::from_tgas(200))
 }
 
 fn svc() -> AccountId {
@@ -753,7 +756,7 @@ fn outside_the_tester_each_flow_call_is_its_own_receipt() {
 /// called by a transaction: there it does nothing.
 #[test]
 fn a_step_gas_setting_outside_flow_code_does_nothing() {
-    tester().contract_mut().hint_outside_flow();
+    tester().contract_mut().reserve_outside_flow();
 }
 
 #[test]
@@ -798,7 +801,7 @@ fn the_budget_covers_reloading_the_state_with_headroom() {
 #[test]
 fn gas_settings_reserve_gas_for_calls() {
     let mut t = tester();
-    let run = t.start(|c| c.hinted(svc()));
+    let run = t.start(|c| c.reserved(svc()));
     let static_gas: Vec<u64> = run.pending_calls().iter().map(|c| c.static_gas).collect();
     // Not yet profiled: each goes out with its setting as written (ADR 0007).
     assert_eq!(static_gas, vec![Gas::from_tgas(30).as_gas(), Gas::from_tgas(4).as_gas()]);

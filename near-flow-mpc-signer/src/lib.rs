@@ -23,7 +23,7 @@
 //!
 //! **Gas.** `sign` refuses a call with less than 15 Tgas attached, which is
 //! more than it uses before it yields, so profiling alone would plan too
-//! little. The interface declares it as `sign`'s gas hint, so every call
+//! little. The interface declares it as `sign`'s `reserve_gas`, so every call
 //! reserves at least that without a setting at the call site.
 
 use near_flow::{BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong};
@@ -124,9 +124,9 @@ pub trait MpcSigner {
     /// Needs [`SIGN_DEPOSIT`]. Signs `request`'s payload with the key
     /// derived from the caller, `request.path` and `request.domain_id`.
     ///
-    /// The gas hint is the least gas `sign` accepts (the contract's
+    /// The floor is the least gas `sign` accepts (the contract's
     /// `sign_call_gas_attachment_requirement_tera_gas` default).
-    #[gas_hint(Gas::from_tgas(15))]
+    #[reserve_gas(Gas::from_tgas(15))]
     fn sign(&mut self, request: SignRequest) -> SignatureResponse;
 
     /// The network's key for `domain_id` (`0` if `None`).
