@@ -1524,7 +1524,11 @@ mod tests {
         let err = expand_err(quote! { let v = foo(a(), X::at(&t).get().await); Ok(v) });
         assert!(err.contains("only the call builder may be evaluated before an `.await`"), "{err}");
         let err = expand_err(quote! { let v = self.x + X::at(&t).get().await; Ok(v) });
-        assert!(err.contains("only the call builder"), "{err}");
+        assert!(err.contains("only the call builder"), "{err}"); // The call is built before `n` is read, so it must not change `n`.
+        let err = expand_err(quote! { let v = add(n, X::at(&t).get(bump(&mut n)).await); Ok(v) });
+        assert!(err.contains("`n` is read before this `.await`"), "{err}");
+        let err = expand_err(quote! { let v = [n, X::at(&t).get(m!(n)).await]; Ok(v) });
+        assert!(err.contains("`n` is read before"), "{err}");
     }
 
     #[test]
