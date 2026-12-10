@@ -1,7 +1,7 @@
 //! Lowering a flow body into steps.
 //!
 //! The body is split at every `.await` into *segments*. A segment is a match
-//! arm of one generated step function; it starts by restoring its captured
+//! arm of one generated step function; it starts by restoring its carried
 //! locals and ends with a terminator:
 //!
 //! * `.await`: evaluate the awaited operand, stash the locals that live across
@@ -10,7 +10,7 @@
 //!   same receipt, so code after an `if`/`match` is never duplicated);
 //! * `Exit::Return` / `Exit::Forward` for the flow's result.
 //!
-//! All segments live in one function body, so a captured local's type,
+//! All segments live in one function body, so a carried local's type,
 //! inferred where it is bound, flows to the segments that restore it through
 //! a per-local `Witness`. Segments are numbered so that every binding site
 //! precedes, in source order, every segment that restores it.
@@ -142,7 +142,7 @@ pub struct Lowered {
     pub segments: Vec<Segment>,
     /// Per segment.
     pub edges: Vec<Edges>,
-    /// Witness idents for captured locals and for awaited operands.
+    /// Witness idents for carried locals and for awaited operands.
     pub witnesses: Vec<Ident>,
     /// Per `.await`: a witness of the types it carries.
     pub carried: Vec<Ident>,
@@ -156,8 +156,8 @@ pub struct Lowered {
 
 struct Lowerer<'a> {
     vars: Vec<Var>,
-    captured: HashSet<usize>,
-    known_captured: Option<HashSet<usize>>,
+    carried_vars: HashSet<usize>,
+    known_carried: Option<HashSet<usize>>,
     segments: Vec<Option<Segment>>,
     join_labels: Vec<Option<u16>>,
     /// Per segment: awaited successors and join labels jumped to.
@@ -223,9 +223,9 @@ impl<'a> Lowerer<'a> {
         bs.iter().map(|b| self.declare(b, scope)).collect()
     }
 
-    /// `__flow_wN.bind(&x);` for the given vars that are captured somewhere.
+    /// `__flow_wN.bind(&x);` for the given vars that are carried somewhere.
     fn binds(&self, ids: &[usize]) -> TokenStream {
-        let Some(known) = &self.known_captured else { return TokenStream::new() };
+        let Some(known) = &self.known_carried else { return TokenStream::new() };
         let mut out = TokenStream::new();
         for &id in ids {
             if known.contains(&id) {
@@ -238,11 +238,11 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Variables in `scope` that are used by code in `live`.
-    fn capture(&mut self, scope: &Scope, live: &BTreeSet<String>) -> Vec<usize> {
+    fn carry(&mut self, scope: &Scope, live: &BTreeSet<String>) -> Vec<usize> {
         let mut ids: Vec<usize> = live.iter().filter_map(|n| scope.lookup(&self.vars, n)).collect();
         ids.sort_unstable();
         ids.dedup();
-        self.captured.extend(ids.iter().copied());
+        self.carried_vars.extend(ids.iter().copied());
         ids
     }
 
@@ -514,7 +514,7 @@ impl<'a> Lowerer<'a> {
     ) -> TokenStream {
         let aw = self.awaits;
         self.awaits += 1;
-        let captured = self.capture(scope, &live_before(&remaining, live_out));
+        let carried = self.carry(scope, &live_before(&remaining, live_out));
         let next = self.alloc_segment();
         self.edges[self.current as usize].0.push(next);
         self.operands[next as usize] = Some(operand.clone());
@@ -564,8 +564,8 @@ impl<'a> Lowerer<'a> {
         let reserve = quote!(__flow_costs[Self::#step_cost] #(#loop_terms)*);
         let (sizes_at, sizes_end) = (names.sizes_at(next), names.sizes_end(next));
         let w = await_witness(aw);
-        let stash = self.stash_carried(&captured);
-        let (fits, continuation) = self.fits(&captured, operand_span, aw);
+        let stash = self.stash_carried(&carried);
+        let (fits, continuation) = self.fits(&carried, operand_span, aw);
         // The layout of what this `.await` carries with a bound, mixed into
         // the continuation's schema.
         let c = carried_witness(aw);
@@ -584,12 +584,12 @@ impl<'a> Lowerer<'a> {
         };
 
         let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, #layout, &__flow_schema););
-        body.extend(self.restore(&captured));
+        body.extend(self.restore(&carried));
         let ph = placeholder(aw);
         body.extend(quote! {
             let #ph = ::near_flow::__private::resume_awaitable(&#w, &mut __flow_results);
         });
-        let mut next_scope = Scope { vars: captured.clone() };
+        let mut next_scope = Scope { vars: carried.clone() };
         // The awaited value is an ordinary local from here on: a later
         // `.await` in the same statement may need to carry it.
         let ph_id = self.declare(&Binding { ident: ph, mutable: false }, &mut next_scope);
@@ -658,7 +658,7 @@ impl<'a> Lowerer<'a> {
         let (iter, items) = (iter_var(li), Ident::new(&format!("__flow_items_{li}"), items_span));
 
         let rest_live = live_before(&rest, live_out);
-        let exit_inputs = self.capture(scope, &rest_live);
+        let exit_inputs = self.carry(scope, &rest_live);
         let exit_label = self.join_labels.len();
         self.join_labels.push(None);
 
@@ -690,7 +690,7 @@ impl<'a> Lowerer<'a> {
         let mut head_live = live_before(cond.as_slice(), &head_live);
         head_live.extend(rest_live.iter().cloned());
         head_live.extend(synthetic);
-        let head_inputs = self.capture(&loop_scope, &head_live);
+        let head_inputs = self.carry(&loop_scope, &head_live);
         let head_label = self.join_labels.len();
         self.join_labels.push(None);
         let into_head = Cont::Join { label: head_label, bind: None, inputs: head_inputs.clone() };
@@ -802,7 +802,7 @@ impl<'a> Lowerer<'a> {
             let ids = self.declare_all(&bs, &mut join_scope);
             (pat, ids)
         });
-        let inputs = self.capture(&join_scope, &rest_live);
+        let inputs = self.carry(&join_scope, &rest_live);
         let label = self.join_labels.len();
         self.join_labels.push(None);
         let kj = Cont::Join { label, bind, inputs: inputs.clone() };
@@ -876,7 +876,7 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-const UNSUPPORTED: &str = "near-flow: this `.await` is not in a supported position. v0.1 supports \
+const UNSUPPORTED: &str = "near-flow: this `.await` is not in a supported position. near-flow supports \
      `.await` in statements, `let` and `let ... else` initializers, `match` scrutinees, the tail \
      expression, and inside the branches of a statement-level `if`/`match`/block (including \
      `let x = if .. { .. }`)";
@@ -1129,8 +1129,8 @@ fn run_pass<'a>(
 ) -> (Lowerer<'a>, Vec<Segment>) {
     let mut l = Lowerer {
         vars: Vec::new(),
-        captured: HashSet::new(),
-        known_captured: known,
+        carried_vars: HashSet::new(),
+        known_carried: known,
         segments: Vec::new(),
         join_labels: Vec::new(),
         edges: Vec::new(),
@@ -1173,14 +1173,14 @@ fn run_pass<'a>(
 }
 
 pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options) -> syn::Result<Lowered> {
-    // Pass 1 finds which locals are captured; pass 2 emits witness bindings
+    // Pass 1 finds which locals are carried; pass 2 emits witness bindings
     // for exactly those (binding every local would tie unrelated borrows to
     // the witnesses' lifetimes).
     let (pass1, _) = run_pass(params, body, rw, opts, None);
     crate::analysis::combine(pass1.errors)?;
     rw.forwards.borrow_mut().clear();
     rw.jumps.borrow_mut().clear();
-    let (l, segments) = run_pass(params, body, rw, opts, Some(pass1.captured));
+    let (l, segments) = run_pass(params, body, rw, opts, Some(pass1.carried_vars));
     crate::analysis::combine(l.errors.clone())?;
     let (segments, uses_self): (Vec<Segment>, Vec<bool>) = segments
         .into_iter()
@@ -1192,8 +1192,7 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
         })
         .unzip();
 
-    let mut witnesses: Vec<Ident> =
-        l.known_captured.as_ref().unwrap().iter().map(|&id| witness(id)).collect();
+    let mut witnesses: Vec<Ident> = l.known_carried.as_ref().unwrap().iter().map(|&id| witness(id)).collect();
     witnesses.sort();
     witnesses.extend((0..l.awaits).map(await_witness));
     let carried = l.carried.clone();

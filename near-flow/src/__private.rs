@@ -34,7 +34,7 @@ pub struct ContinuationOf<Vars, Caps, Trace, Labels, Notes> {
     /// flow first acquires a lock or awaits).
     pub flow: u64,
     pub step: u16,
-    /// `SCHEMA_HASH`: the flow's code and this step's number.
+    /// The schema hash: the flow's code and this step's number.
     pub schema: [u8; 8],
     /// Static gas of this step's resume receipt: the step and the most
     /// expensive path after it, given the iterations its loops have left.
@@ -696,7 +696,7 @@ pub struct FlowMeta {
     pub gas: &'static [StepGas],
     pub resume_method: &'static str,
     pub finalize_method: &'static str,
-    /// `SCHEMA_HASH` per step.
+    /// The schema hash of each step.
     pub schemas: &'static [[u8; 8]],
     /// Where the flow is declared (`file:line`).
     pub entry: &'static str,
@@ -886,10 +886,10 @@ impl<C> Clone for FlowHandle<C> {
 impl<C> Copy for FlowHandle<C> {}
 
 // ---------------------------------------------------------------------------
-// Captured locals
+// Carried locals
 // ---------------------------------------------------------------------------
 
-/// Carries the (inferred) type of a captured local from the step where it is
+/// Carries the (inferred) type of a carried local from the step where it is
 /// bound to the steps where it is restored, all within one function body.
 pub struct Witness<T>(PhantomData<fn() -> T>);
 
@@ -905,18 +905,18 @@ impl<T> Witness<T> {
 
 impl<T: BorshDeserialize> Witness<T> {
     pub fn restore(&self, bytes: Option<Vec<u8>>) -> T {
-        let bytes = bytes.unwrap_or_else(|| env::panic_str("near-flow: missing captured local"));
+        let bytes = bytes.unwrap_or_else(|| env::panic_str("near-flow: missing carried local"));
         T::try_from_slice(&bytes)
-            .unwrap_or_else(|_| env::panic_str("near-flow: failed to decode captured local"))
+            .unwrap_or_else(|_| env::panic_str("near-flow: failed to decode carried local"))
     }
 }
 
-/// Serializes a captured local and forgets it: it continues to exist only in
+/// Serializes a carried local and forgets it: it continues to exist only in
 /// the continuation (and is dropped when the next step restores and ends it).
 /// Also a local marked `#[flow(unbounded)]`.
 pub fn stash<T: BorshSerialize>(value: T) -> Vec<u8> {
     let bytes = borsh::to_vec(&value)
-        .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize captured local"));
+        .unwrap_or_else(|_| env::panic_str("near-flow: failed to serialize carried local"));
     std::mem::forget(value);
     bytes
 }

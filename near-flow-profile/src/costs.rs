@@ -13,7 +13,7 @@ pub fn tgas(gas: u64) -> String {
 /// 88. `cargo near-flow profile` fails when the sandbox charges others.
 pub mod fees {
     pub const TGAS: u64 = 1_000_000_000_000;
-    /// The protocol's `max_total_prepaid_gas` (1 PGas since protocol
+    /// The protocol's `max_total_prepaid_gas` (1 Pgas since protocol
     /// version 83).
     pub const MAX_PREPAID_GAS: u64 = 1000 * TGAS;
     /// An action receipt: sending it (either way) and its execution, each.

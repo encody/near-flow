@@ -31,7 +31,7 @@ struct Args {
     /// flight.
     state_headroom: u8,
     /// Every argument but [`UNHASHED_ARGS`], as `key = value` sorted by
-    /// key: they are part of `SCHEMA_HASH`, but not their order or how a
+    /// key: they are part of the schema hash, but not their order or how a
     /// number is written.
     text: String,
 }
@@ -118,7 +118,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
                 (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
         } else if key == "schema_version" {
             // Only checked here: like the other arguments, it reaches
-            // `SCHEMA_HASH` through `text`.
+            // the schema hash through `text`.
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
             lit.base10_parse::<u32>()?;
         } else {
@@ -260,7 +260,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     // A contract with only unprofiled flows needs no lockfile (ADR 0007 D):
     // one it can't read, stale or of another version, is as good as none.
     let lockfile = if args.unprofiled { load_lockfile().unwrap_or(None) } else { load_lockfile()? };
-    // What every step's `SCHEMA_HASH` shares: near-flow's format and the
+    // What every step's schema hash shares: near-flow's format and the
     // `#[flow(..)]` arguments, `schema_version` included (ADR 0005).
     let schema_base = format!("near-flow/{}/{}", crate::FORMAT_VERSION, args.text);
     let mut item: ItemImpl = syn::parse2(item)?;
@@ -806,7 +806,7 @@ fn expand_flow(
     if unprofiled {
         check_no_step_settings(&f.block)?;
     }
-    // A captured local's type may be inferred in any step, so a continuation
+    // A carried local's type may be inferred in any step, so a continuation
     // is only safe to resume on exactly the flow that created it.
     let flow_code =
         format!("{} {}", canonical(f.sig.to_token_stream()), canonical(f.block.to_token_stream()));
@@ -1633,7 +1633,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// Every step's `SCHEMA_HASH`, for a flow with `body` in an impl block
+    /// Every step's schema hash, for a flow with `body` in an impl block
     /// with `attr`.
     fn schemas(attr: proc_macro2::TokenStream, body: proc_macro2::TokenStream) -> String {
         let item = quote! {

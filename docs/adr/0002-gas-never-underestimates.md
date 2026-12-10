@@ -1,6 +1,6 @@
 # ADR 0002: Gas estimates never silently underestimate
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-17
 - **Amends:** [ADR 0001](0001-near-flow.md), sections Gas and Debug tracing (Notes)
 
@@ -8,7 +8,7 @@
 
 near-flow attaches gas to every receipt a flow creates and checks the whole budget before step 0 runs (ADR 0001, Gas). The two ways to get this wrong are not equally bad:
 
-- **Overestimating** costs the caller prepaid gas that is refunded at the end. The user can lower any figure with `gas_override`. It only becomes a problem near the protocol's 1 PGas prepaid gas limit, where callers, contracts in particular, run out of room to call the flow.
+- **Overestimating** costs the caller prepaid gas that is refunded at the end. The user can lower any figure with `gas_override`. It only becomes a problem near the protocol's 1 Pgas prepaid gas limit, where callers, contracts in particular, run out of room to call the flow.
 - **Underestimating** is a hidden bug. A resume step that runs out of gas reverts after earlier calls have committed, so its compensation never runs. Nothing in the build shows it; it surfaces in production on inputs the tests didn't use.
 
 So near-flow must attach the least gas that still **guarantees** no receipt it creates runs out, with protocol changes (gas limits, operation costs) as the only exception.
@@ -114,7 +114,7 @@ The cost of a size is its per-byte protocol fees and host costs, from the protoc
 
 A single per-byte ratio would overshoot badly: a 0.5 Tgas fixed cost on a 10-byte result is 0.05 Tgas per byte, about 800 Tgas at the 16 KiB cap. Decoders like Borsh and JSON are linear in their input, so the line is an upper bound at any size up to the cap.
 
-The runtime budget check uses the bounds. The types' bounds are known only to the compiler (through inference, and through autoref for interface types that may have none), so every reservation is evaluated at run time from a table the step function computes; the compile-time 1 PGas check and `warn_prepaid_gas_above` count sizes as zero, a lower bound. A resume's reservation uses its continuation's actual size, known when it is scheduled; results, unknown until the calls return, stay at their bounds.
+The runtime budget check uses the bounds. The types' bounds are known only to the compiler (through inference, and through autoref for interface types that may have none), so every reservation is evaluated at run time from a table the step function computes; the compile-time 1 Pgas check and `warn_prepaid_gas_above` count sizes as zero, a lower bound. A resume's reservation uses its continuation's actual size, known when it is scheduled; results, unknown until the calls return, stay at their bounds.
 
 **Contract state.** `STATE` can't be capped by near-flow, and it can grow between scheduling a step and running it. It is one more entry in the table of sizes: each receipt reads its length into a register (without copying it) when it plans the receipts after it, and charges loading it at that length plus a headroom, `#[flow(state_headroom = ..)]`, 25% by default, for each later receipt whose code uses `self`; every receipt is charged reading the length. A contract with large non-lazy state should move it into near-sdk's lazy collections. E reports a step that comes close to its reservation.
 
@@ -126,7 +126,7 @@ The runtime budget check uses the bounds. The types' bounds are known only to th
 
 ### D. Overestimates are checked against the protocol limit
 
-- A flow whose budget exceeds 1 PGas still doesn't compile. With C, that check counts sizes as zero, since their bounds are known only at run time (C); sizes and `STATE` are added at run time: an entry whose runtime budget exceeds 1 PGas fails with a message naming the state size.
+- A flow whose budget exceeds 1 Pgas still doesn't compile. With C, that check counts sizes as zero, since their bounds are known only at run time (C); sizes and `STATE` are added at run time: an entry whose runtime budget exceeds 1 Pgas fails with a message naming the state size.
 - A budget above a threshold gives a compile warning, because a contract calling the flow needs room for its own receipts. The default is 500 Tgas, configurable with `#[flow(warn_prepaid_gas_above = ..)]`.
 
 ### E. Production reports steps close to their reservation

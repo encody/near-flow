@@ -54,7 +54,7 @@ impl AwaitVisitable for syn::Block {
     }
 }
 
-/// Reports `.await`s in positions that v0.1 cannot lower, with a targeted
+/// Reports `.await`s in positions the lowering doesn't support, with a targeted
 /// message.
 struct ForbiddenAwaits {
     errors: Vec<syn::Error>,

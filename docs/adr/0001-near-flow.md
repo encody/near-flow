@@ -1,6 +1,6 @@
 # ADR 0001: near-flow — async/await cross-contract calls for NEAR
 
-- **Status:** Proposed; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (a receipt runs one flow)
+- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (a receipt runs one flow)
 - **Date:** 2026-11-17
 
 ## Status and context
@@ -111,7 +111,7 @@ for order in orders {
 - **A bounded loop has no value.** `let x = loop { .. break v; }` would have nothing to give when the bound stops it, so `break value` doesn't compile in one; the loop assigns a variable declared before it instead.
 - **`#[max_iterations(0)]`** doesn't compile: that loop never runs. A constant bound that happens to be 0 is allowed.
 - **Nested loops** are supported; their bounds multiply.
-- **Cost.** Each iteration's `.await`s leave finalizers pending until the flow ends, and each takes about three blocks. A loop of N calls costs about N times a single call in gas and latency, so the 1 PGas cap allows about 100 iterations of one call with measured bounds (see Gas, Depth). Independent calls belong in `join_at_most`, not a loop.
+- **Cost.** Each iteration's `.await`s leave finalizers pending until the flow ends, and each takes about three blocks. A loop of N calls costs about N times a single call in gas and latency, so the 1 Pgas cap allows about 100 iterations of one call with measured bounds (see Gas, Depth). Independent calls belong in `join_at_most`, not a loop.
 
 **`join_at_most::<N, _>(calls)`** runs the first `N` calls in parallel: one resume step and one finalizer for all of them, about three blocks in total. Calls past `N` are never created or sent, as with `.take(N)`, and nothing afterwards can tell they existed, so a flow that must not drop any checks the count first:
 
@@ -151,7 +151,7 @@ near-flow is a companion crate, not a new SDK: it rewrites flows into ordinary m
 | Method | Visibility | Role |
 | --- | --- | --- |
 | `<name>` | Public, as written | Runs step 0 up to the first `.await`, then schedules the call, resume and finalizer |
-| `__flow_<name>_resume` | `#[private]`, Borsh arguments | Restores captured locals, reads typed results, runs the next step. Then either schedules the next call with its own resume and finalizer and returns that promise, or returns a `FlowOutcome` |
+| `__flow_<name>_resume` | `#[private]`, Borsh arguments | Restores carried locals, reads typed results, runs the next step. Then either schedules the next call with its own resume and finalizer and returns that promise, or returns a `FlowOutcome` |
 | `__flow_<name>_finalize` | `#[private]` | Catches a panic in its resume step and releases the flow's locks. An inner finalizer passes the `FlowOutcome` up; the outermost returns the value or schedules `__flow_reject` |
 | `__flow_wrap` | `#[private]`, one per contract | Follows a `.forward()` call and turns its result into a `FlowOutcome` |
 | `__flow_reject` | `#[private]`, one per contract | Panics with the flow's error so upstream callers see a failure |
@@ -248,9 +248,9 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 
 1. **Parse and validate** the body: `.await` only in the positions v1 allows; reject `select!`-like patterns. `syn` 2 parses `let ... else` natively (`LocalInit::diverge`).
 2. **Build the CFG.** Branches that rejoin after an `.await` share their continuation, so code after an `if` is never duplicated.
-3. **Liveness analysis** (syntactic) decides which locals cross each `.await`. Those locals make up the step's captured set.
+3. **Liveness analysis** (syntactic) decides which locals cross each `.await`. Those locals make up the step's carried set.
 4. **Emit step code.** Step 0 goes into the public entry method; every other step becomes a `match` arm in `__flow_<name>_resume`. The arm starts by reading the call result into the user's `let ... else` or `match`.
-5. **Hash the flow's code** (its signature and body) with each step's number into a `SCHEMA_HASH`, so a continuation can only resume the exact code that created it. Hashing only the step's own code isn't enough: a captured local's type may be inferred in an earlier step.
+5. **Hash the flow's code** (its signature and body) with each step's number into a schema hash, so a continuation can only resume the exact code that created it. Hashing only the step's own code isn't enough: a carried local's type may be inferred in an earlier step.
 
 ### Continuation encoding
 
@@ -258,12 +258,12 @@ The macro lowers each flow body to a control-flow graph of basic blocks, much as
 #[derive(BorshSerialize, BorshDeserialize)]
 pub struct Continuation {
     pub step: u16,
-    pub schema: [u8; 8],      // SCHEMA_HASH: the flow's code and this step's number
-    pub vars: Vec<Vec<u8>>,   // one Borsh blob per captured local
+    pub schema: [u8; 8],      // schema hash: the flow's code and this step's number
+    pub vars: Vec<Vec<u8>>,   // one Borsh blob per carried local
 }
 ```
 
-Each captured variable is a separate Borsh blob, deserialized in the same function body where it is used. rustc therefore infers its type from later use, so flows need **no extra type annotations** except where inference is genuinely ambiguous.
+Each carried local is a separate Borsh blob, deserialized in the same function body where it is used. rustc therefore infers its type from later use, so flows need **no extra type annotations** except where inference is genuinely ambiguous.
 
 By default the continuation travels in the callback arguments: no storage staking, no cleanup. `#[flow(stored)]` keeps it in contract state keyed by flow id instead, which allows inspection, cancellation and large captured state.
 
@@ -273,9 +273,9 @@ After every `.await`, `self` is freshly loaded by `#[near]` and may have been ch
 
 ### Feasibility checks
 
-- **Hand-expanded prototype.** A std-only expansion of `withdraw` and a value-returning `deposit` (stand-ins for Borsh, contract state and promise results; receipts modelled as commit-or-revert) compiled on stable Rust and behaved as designed: captured locals deserialized with no type annotations, `let ... else` worked on the resumed result, the refund committed with its step, and a panic after a successful call kept the debit without refunding.
+- **Hand-expanded prototype.** A std-only expansion of `withdraw` and a value-returning `deposit` (stand-ins for Borsh, contract state and promise results; receipts modelled as commit-or-revert) compiled on stable Rust and behaved as designed: carried locals deserialized with no type annotations, `let ... else` worked on the resumed result, the refund committed with its step, and a panic after a successful call kept the debit without refunding.
 - **near-sdk.** `#[handle_result]` methods panic on `Err`, and a panic reverts the receipt, which is why generated resume methods report failure in a `FlowOutcome` value instead. `env::promise_yield_create` / `promise_yield_resume` exist in near-sdk 5, with a 200-block timeout ([docs](https://docs.near.org/smart-contracts/anatomy/yield-resume)). NEAR's own guidance is to settle failed cross-contract calls rather than panic in callbacks ([docs](https://docs.near.org/smart-contracts/security/cross-contract-calls/callback-panics)), which is the model this design generates.
-- **Receipt topology simulation.** A model of NEAR receipt execution (atomic receipts, `promise_then` / `promise_and`, `promise_return` re-routing, static gas plus NEP-264 weights, the protocol's 1 PGas prepaid gas cap) ran the topology below in 19 scenarios ([`0001-sim/`](0001-sim/)): sequential calls, a revert with refund, a panic after a successful call, a panic inside the `else` branch (the refund is lost, as documented), `.forward()` committing and reverting, `join!` with one revert, a step-0 `Err`, an underfunded transaction, a resume step over its gas bound, a callee out of gas, a callee returning its own promise chain, `.detach()`, a flow awaiting another contract's flow, a plain contract awaiting a flow, two flows racing for one lock, and an injected finalizer failure. Every case gave the caller the expected result, settled every receipt and left no lock held. Re-routed results never needed more than one hop, at any depth.
+- **Receipt topology simulation.** A model of NEAR receipt execution (atomic receipts, `promise_then` / `promise_and`, `promise_return` re-routing, static gas plus NEP-264 weights, the protocol's 1 Pgas prepaid gas cap) ran the topology below in 19 scenarios ([`0001-sim/`](0001-sim/)): sequential calls, a revert with refund, a panic after a successful call, a panic inside the `else` branch (the refund is lost, as documented), `.forward()` committing and reverting, `join!` with one revert, a step-0 `Err`, an underfunded transaction, a resume step over its gas bound, a callee out of gas, a callee returning its own promise chain, `.detach()`, a flow awaiting another contract's flow, a plain contract awaiting a flow, two flows racing for one lock, and an injected finalizer failure. Every case gave the caller the expected result, settled every receipt and left no lock held. Re-routed results never needed more than one hop, at any depth.
 - **Not yet verified:** real gas costs per host function (the simulation assumes 6 Tgas per finalizer), whether nested `promise_return` behaves the same on a real node at depth N (a near-workspaces test), a real `syn`-based expansion, Borsh round-trips of continuations on wasm, gas figures, the name of the builder type near-sdk generates for an ext trait, whether near-sdk's `#[ext_contract]` accepts `#[result_serializer]` on trait methods, and re-exporting near-sdk's generated module under the user's chosen name (`ext_awaitable` delegates to that builder through its public `with_*` methods and generated methods, so its private fields are never touched). These are the first prototype milestones.
 
 ## Receipt topology and failure semantics
@@ -418,7 +418,7 @@ The refund in a `let ... else` runs in the same receipt as the resume step and r
 | Transfer succeeds, later code panics | The step reverts; the debit stands, which is correct because the tokens really left |
 | A call commits but its result is `Unreadable` (including an unexpected value from a call declared to return nothing) | Treated like success for compensation: the flow matches `Ok(_)` on the outer layer, and the effect stands |
 
-The remaining exposure is a panic inside the `else` branch itself, or in the generated prologue that restores captured locals. Reserved gas and the upfront budget check cover the prologue; the branch should stay small.
+The remaining exposure is a panic inside the `else` branch itself, or in the generated prologue that restores carried locals. Reserved gas and the upfront budget check cover the prologue; the branch should stay small.
 
 **Placement matters.** Code placed between an `.await` and the branch that handles its result reopens the window: if it panics after a revert, the refund never runs. Handle the result first. (A lint for this is an open question.)
 
@@ -446,7 +446,7 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 **Finalizer gas is reserved, not weighted.** Each finalizer gets a fixed amount counted on every path, so it can never be starved by a greedy step.
 
-**Depth.** Every finalizer stays pending until the flow ends, and each holds its reserved gas, so the prepaid gas a flow needs grows linearly with its number of sequential awaits. In the simulation, with 5 Tgas per call and a 1 Tgas resume bound, a flow needs about 3.5 + 16·N Tgas, which allows N = 62 under the protocol's 1 PGas `max_total_prepaid_gas` (raised from 300 Tgas, which allowed N = 18, in protocol version 83). Lockfile-measured bounds are lower: in the examples, a call, its resume and its finalizer each take about 2 Tgas with margin, plus 1 Tgas for each of the three receipts, about 9 Tgas per await, so about 100 sequential awaits fit. The macro rejects at compile time any flow whose most expensive path exceeds that limit, rather than leaving every call to it to fail the upfront check.
+**Depth.** Every finalizer stays pending until the flow ends, and each holds its reserved gas, so the prepaid gas a flow needs grows linearly with its number of sequential awaits. In the simulation, with 5 Tgas per call and a 1 Tgas resume bound, a flow needs about 3.5 + 16·N Tgas, which allows N = 62 under the protocol's 1 Pgas `max_total_prepaid_gas` (raised from 300 Tgas, which allowed N = 18, in protocol version 83). Lockfile-measured bounds are lower: in the examples, a call, its resume and its finalizer each take about 2 Tgas with margin, plus 1 Tgas for each of the three receipts, about 9 Tgas per await, so about 100 sequential awaits fit. The macro rejects at compile time any flow whose most expensive path exceeds that limit, rather than leaving every call to it to fail the upfront check.
 
 **Loops.** A loop containing `.await` has no computable budget without a bound, so it requires `#[max_iterations(N)]` or it won't compile, and the budget covers `N` iterations. A step's reservation must then depend on how many iterations remain: a fixed reservation assuming `N` at every step would reserve the remaining iterations again at each one, growing quadratically. Each loop carries an iteration counter in the continuation, and a step inside a loop reserves the rest of its iteration, plus the remaining iterations times one iteration's cost, plus what follows the loop; nested loops apply this per enclosing loop, an outer iteration's cost including `N` inner iterations. The macro emits the constant parts; the runtime multiplies.
 
@@ -463,7 +463,7 @@ A flow checks up front that it has enough gas for its most expensive path, befor
 
 A NEAR account runs one version of its code at a time, so a flow in flight during an upgrade would resume on code it didn't start on. Durable-execution systems avoid this by keeping each run on the code it started with and retiring old code once its runs finish (Temporal's pinned workflows, Restate's immutable deployments, Azure Durable Functions' side-by-side deployments); migrating or patching in-flight runs is the costly fallback, kept for long-running workflows. On NEAR, keeping a run on its code means draining before the deploy. Flows wait only a few blocks between steps, so a drain takes seconds.
 
-- **Strict detection.** Each continuation carries its step's `SCHEMA_HASH`, a hash of the whole flow's code and the step's number (a captured local's type may be inferred in an earlier step, so the step's own code isn't enough). A resume with any other hash panics; the finalizer releases the flow's locks and the caller sees a failure. A continuation therefore never runs code other than the code that created it. Any compensation in that step doesn't run either, which is why upgrades drain first. The hash doesn't include `type_name`s, so upgrading the compiler alone rejects nothing.
+- **Strict detection.** Each continuation carries its step's schema hash, a hash of the whole flow's code and the step's number (a carried local's type may be inferred in an earlier step, so the step's own code isn't enough). A resume with any other hash panics; the finalizer releases the flow's locks and the caller sees a failure. A continuation therefore never runs code other than the code that created it. Any compensation in that step doesn't run either, which is why upgrades drain first. The hash doesn't include `type_name`s, so upgrading the compiler alone rejects nothing.
 - **Draining.** near-flow records each flow in flight in contract storage, with the block height of its latest step, and removes it when the outermost finalizer runs. `near_flow::drain::start()` stops new flows from starting: entry methods reject before doing anything, and methods that aren't flows are unaffected. `near_flow::drain::is_complete(stale_after_blocks)` says whether no flow has made progress within `stale_after_blocks`; `near_flow::drain::in_flight()` lists what is still recorded; `near_flow::drain::stop()` lets flows start again. The threshold must exceed the longest wait between two steps; yield waits up to 200 blocks, so the default is 500. near-flow doesn't decide who may drain: the contract exposes these in its own admin methods.
 - **Stuck flows.** Every step is followed by a finalizer that removes the flow's record when the flow ends, so a flow with no progress within the threshold means a receipt near-flow scheduled never ran. That is almost always a bug: in near-flow (a finalizer reservation too small) or in the contract (hand-edited gas bounds, say); extreme network congestion is the rare exception. Such a flow ages out of `is_complete` rather than blocking every future drain, but it may still hold locks. `near_flow::drain::stuck(stale_after_blocks)` lists these flows, and `near_flow::drain::abandon(flow_id, stale_after_blocks)` removes one's record and releases its locks, logging the flow and its last step's block height. It refuses a flow that made progress within the threshold. Each resume step checks that its flow's record still exists, so a receipt arriving after its flow was abandoned can't continue it. Abandoning is recovery after investigating the bug, not a routine step.
 - **The upgrade procedure** is: start a drain, poll until it is complete, deploy, stop the drain. Requests that arrive meanwhile fail with a message to retry.
@@ -523,7 +523,7 @@ near-flow: withdraw 4XqTm2…9bFz: failed: Err at src/lib.rs:64
 
 The note receipt's gas is reserved on every path that ends a flow with bounded loops, in **every** build, as tracing is profiled: whether a deployment traces never changes whether a flow fits its budget. Plain builds never create the receipt for trace notes, and the gas is refunded; [ADR 0002](0002-gas-never-underestimates.md) amends this for its near-reservation reports (E). `__flow_note` is general: any later trace output known only after user code goes the same way.
 
-**Not logged:** captured locals, call results and error values. They are unbounded in size and would need `Debug` on every type. `FlowTester` prints a full trace off-chain instead, with values, at no gas cost; the rejection message carries the error as before, capped in length.
+**Not logged:** carried locals, call results and error values. They are unbounded in size and would need `Debug` on every type. `FlowTester` prints a full trace off-chain instead, with values, at no gas cost; the rejection message carries the error as before, capped in length.
 
 **Cost.** Logging is charged per line and per byte, including UTF-8 decoding: about 0.04 Tgas for a 120-byte line, or 1–4% of a typical step. A three-step flow writes about seven lines, roughly 0.3 Tgas.
 
@@ -590,7 +590,7 @@ A per-impl `#[near_flow::flow(trace = false)]` can be added later without breaki
 | Keeping old steps with `#[flow(legacy = "<hash>")]` | The developer maintains a copy of every changed flow until its old continuations are gone, for windows of seconds that a drain covers |
 | Migrating in-flight continuations to new code | Migrations are hard to write and test, and only needed when a contract can't drain for a few seconds, which anyone able to upgrade it can do |
 | Recording deployed hashes in the lockfile | near-flow never sees deployments; with strict detection and draining, nothing needs to know which hashes were deployed |
-| Hashing captured locals and the step number (the original design) | Adding or removing an `.await` renumbers later steps; an old continuation could then resume a different step that captures the same locals |
+| Hashing carried locals and the step number (the original design) | Adding or removing an `.await` renumbers later steps; an old continuation could then resume a different step that captures the same locals |
 | An in-flight counter for drains | One finalizer that never runs leaves it above zero forever, blocking every later drain; per-flow records with block heights age out |
 | Queueing requests during a drain behind a yield | The resumed callback is a receipt from the contract to itself, so flow code would see the contract rather than the caller as predecessor; it would run the new code with arguments encoded for the old method; a deposit needs refunding on timeout |
 | `#[flow(max_iterations = N)]` on the flow (the original design) | Ambiguous as soon as a flow has two loops, or one inside another |
@@ -617,8 +617,8 @@ A per-impl `#[near_flow::flow(trace = false)]` can be added later without breaki
 
 - **Finalizer after every step; each step schedules its own next call; finalizers unwind.** Only the outermost finalizer reports to the caller, through a two-variant `FlowOutcome`. `.forward()` goes through `__flow_wrap`. The extra receipts are accepted; most flows make three or fewer cross-contract calls.
 - **A failing finalizer is not handled specially.** The finalizer above treats it as a panic, which is safe (locks are released) but may report a succeeded flow as failed. It can only happen through a bug in near-flow.
-- **Flows over the protocol's prepaid gas limit (1 PGas) don't compile.**
-- **Implicit message passing; compensation is ordinary code.** Captured locals carry messages between steps. Undo work goes in a `let ... else` or `match` directly on the `.await`; near-flow has no compensation primitive.
+- **Flows over the protocol's prepaid gas limit (1 Pgas) don't compile.**
+- **Implicit message passing; compensation is ordinary code.** Carried locals carry messages between steps. Undo work goes in a `let ... else` or `match` directly on the `.await`; near-flow has no compensation primitive.
 - **One gas lockfile per contract crate**, beside its `Cargo.toml` (see Gas).
 - **Typed calls.** `#[near_flow::ext(..)]` wraps `#[ext_contract]`; `ext_<module>::ext_awaitable(..)` is the typed entry point, following near-sdk's `ext_*` naming; deposit and gas are set after the method. Untyped promises use `.returns::<R>()` (JSON), `.returns_borsh::<R>()` or `.returns_raw()`; `.raw()` skips decoding on typed calls.
 - **Result length cap.** A static 16 KiB default, overridable per contract, per interface method and per call.
