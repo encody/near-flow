@@ -7,12 +7,10 @@ use near_flow::prelude::*;
 use near_sdk::json_types::U128;
 use near_sdk::{env, near, AccountId, Gas, PanicOnDefault, PromiseOrValue};
 
-#[near_flow::ext(ext_ft)] // wraps near-sdk's #[ext_contract(ext_ft)]
-pub trait FungibleToken {
-    // Bounded argument and result types keep the budget to their bounds.
-    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
-    fn ft_balance_of(&self, account_id: AccountId) -> U128;
-}
+// NEP-141's interface, from near-flow-standards: a `#[near_flow::ext]` trait
+// with bounded argument and result types, which keep the budget to their
+// bounds.
+use near_flow_standards::ft::ext_ft_core as ext_ft;
 
 #[near(serializers = [json])]
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,16 @@
+[package]
+name = "near-flow-standards"
+description = "near-flow interfaces for NEAR standards: NEP-141, NEP-145, NEP-171 and NEP-245"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+near-sdk.workspace = true
+near-flow.workspace = true
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["unit-testing"] }
+near-flow = { workspace = true, features = ["tester"] }

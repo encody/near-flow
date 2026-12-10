@@ -6,6 +6,7 @@ members = [
     "near-flow",
     "near-flow-macros",
     "near-flow-profile",
+    "near-flow-standards",
     "cargo-near-flow",
     "examples/exchange",
     "examples/mock-ft",
@@ -20,8 +21,7 @@ default-members = [
     "near-flow",
     "near-flow-macros",
     "near-flow-profile",
-    "cargo-near-flow",
-    "near-flow-profile",
+    "near-flow-standards",
     "cargo-near-flow",
     "examples/exchange",
     "examples/mock-ft",
@@ -41,6 +41,7 @@ borsh-bounded = { path = "borsh-bounded", version = "0.1.0" }
 near-flow = { path = "near-flow", version = "0.1.0" }
 near-flow-macros = { path = "near-flow-macros", version = "=0.1.0" }
 near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }
+near-flow-standards = { path = "near-flow-standards", version = "0.1.0" }
 
 [profile.release]
 codegen-units = 1
