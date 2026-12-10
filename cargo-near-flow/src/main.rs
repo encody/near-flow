@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
 use near_flow_profile::{
-    Lockfile, Margin, Observation, DEFAULT_MARGIN_FLOOR, DEFAULT_MARGIN_PERCENT, FILE_NAME, OUT_ENV,
+    Lockfile, Margin, Observation, DEFAULT_MARGIN_PERCENT, DEFAULT_MIN_MARGIN, FILE_NAME, OUT_ENV,
 };
 
 const TGAS: f64 = 1e12;
@@ -55,8 +55,8 @@ struct Args {
     #[arg(long, value_name = "PERCENT", default_value_t = DEFAULT_MARGIN_PERCENT)]
     margin: u64,
     /// The least margin added to any bound, in Tgas.
-    #[arg(long, value_name = "TGAS", default_value_t = DEFAULT_MARGIN_FLOOR as f64 / TGAS)]
-    margin_floor: f64,
+    #[arg(long, value_name = "TGAS", default_value_t = DEFAULT_MIN_MARGIN as f64 / TGAS)]
+    min_margin: f64,
     /// Arguments for `cargo test`, after `--`.
     #[arg(last = true, value_name = "CARGO_TEST_ARGS")]
     test_args: Vec<String>,
@@ -218,8 +218,8 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         }
         let created = existing.is_none();
         let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
-        let floor = (args.margin_floor * TGAS).round() as u64;
-        let margin = Margin { percent: args.margin, floor };
+        let min = (args.min_margin * TGAS).round() as u64;
+        let margin = Margin { percent: args.margin, min };
         if tests_ok {
             lock.apply(&observations, margin);
         } else {

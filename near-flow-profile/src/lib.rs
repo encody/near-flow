@@ -21,20 +21,20 @@ pub const VERSION: u32 = 3;
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
 
 /// The least margin added to any bound, in gas: 0.25 Tgas.
-pub const DEFAULT_MARGIN_FLOOR: u64 = 250_000_000_000;
+pub const DEFAULT_MIN_MARGIN: u64 = 250_000_000_000;
 
 /// What a bound adds to the worst observation: `percent` of it, but at least
-/// `floor` gas, so small receipts get real slack.
+/// `min` gas, so small receipts get real slack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Margin {
     pub percent: u64,
-    pub floor: u64,
+    pub min: u64,
 }
 
 impl Margin {
     pub fn bound(&self, gas: u64) -> u64 {
         let scaled = (u128::from(gas) * u128::from(self.percent)).div_ceil(100);
-        let extra = u64::try_from(scaled).unwrap_or(u64::MAX).max(self.floor);
+        let extra = u64::try_from(scaled).unwrap_or(u64::MAX).max(self.min);
         gas.saturating_add(extra)
     }
 }
@@ -975,7 +975,7 @@ mod tests {
         let mut lock = Lockfile::new();
         lock.apply(
             &[obs("", 0, Measured::Reject, 10), obs("", 0, Measured::Reject, 30)],
-            Margin { percent: 0, floor: 5 },
+            Margin { percent: 0, min: 5 },
         );
         assert_eq!((lock.reject, lock.note), (Some(35), None));
         assert!(lock.violations(&[obs("", 0, Measured::Note, 1)])[0].contains("`__flow_note`"));
@@ -996,7 +996,7 @@ mod tests {
                 call,
                 receipt.clone(),
             ],
-            Margin { percent: 20, floor: 0 },
+            Margin { percent: 20, min: 0 },
         );
         assert_eq!(lock.step("f", 0).unwrap().receipt, Some(240));
         let step = lock.step("f", 1).unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
 
         // A new layout drops the step's old bounds.
         receipt.layout = Some("02".into());
-        lock.apply(&[receipt], Margin { percent: 0, floor: 0 });
+        lock.apply(&[receipt], Margin { percent: 0, min: 0 });
         let step = lock.step("f", 1).unwrap();
         assert!(step.calls.is_empty());
         assert_eq!((step.layout.as_deref(), step.receipt), (Some("02"), Some(7)));
@@ -1026,7 +1026,7 @@ mod tests {
         exact.exact = true;
         let mut low_reserve = obs("f", 1, Measured::Call { index: 2 }, 10);
         low_reserve.setting = Some(3);
-        lock.apply(&[reserved, exact.clone(), low_reserve], Margin { percent: 20, floor: 0 });
+        lock.apply(&[reserved, exact.clone(), low_reserve], Margin { percent: 20, min: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![50, 5, 12]);
         let weak = weak_settings(&[exact]);
         assert!(weak[0].contains("`exact_gas` of 5 is below the 10 gas it used"), "{weak:?}");
@@ -1040,7 +1040,7 @@ mod tests {
         exact.setting = Some(5);
         exact.exact = true;
         let mut lock = Lockfile::new();
-        lock.apply(&[exact, obs("f", 1, Measured::Call { index: 0 }, 20)], Margin { percent: 0, floor: 0 });
+        lock.apply(&[exact, obs("f", 1, Measured::Call { index: 0 }, 20)], Margin { percent: 0, min: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![20]);
     }
 
@@ -1061,7 +1061,7 @@ mod tests {
             receipt(2, &["near-flow-profile: pkg f resume 1 layout=00000000000000aa"], &[], 10),
         ];
         let mut lock = Lockfile::new();
-        lock.apply(&observe(&receipts), Margin { percent: 20, floor: 0 });
+        lock.apply(&observe(&receipts), Margin { percent: 20, min: 0 });
         assert_eq!(lock.step("f", 1).unwrap().receipt, Some(3));
     }
 
@@ -1069,7 +1069,7 @@ mod tests {
     /// raise bounds, never lower them.
     #[test]
     fn a_failed_run_only_raises_bounds() {
-        let margin = Margin { percent: 0, floor: 0 };
+        let margin = Margin { percent: 0, min: 0 };
         let mut lock = Lockfile::new();
         lock.apply(&[obs("f", 1, Measured::Receipt, 40), obs("f", 1, Measured::Finalize, 10)], margin);
         lock.raise(&[obs("f", 1, Measured::Receipt, 15), obs("f", 1, Measured::Finalize, 12)], margin);
@@ -1081,7 +1081,7 @@ mod tests {
     /// panic in production, and on an exact setting the bound no longer matches.
     #[test]
     fn violations_report_settings_over_their_bound() {
-        let margin = Margin { percent: 0, floor: 0 };
+        let margin = Margin { percent: 0, min: 0 };
         let mut lock = Lockfile::new();
         lock.apply(&[obs("f", 1, Measured::Call { index: 0 }, 10)], margin);
         let mut raised = obs("f", 1, Measured::Call { index: 0 }, 10);
@@ -1096,9 +1096,9 @@ mod tests {
     }
 
     #[test]
-    fn the_margin_has_a_floor() {
-        let m = Margin { percent: 20, floor: 1_000 };
-        assert_eq!(m.bound(2_000), 3_000, "20% of 2000 is below the floor");
+    fn the_margin_has_a_minimum() {
+        let m = Margin { percent: 20, min: 1_000 };
+        assert_eq!(m.bound(2_000), 3_000, "20% of 2000 is below the minimum");
         assert_eq!(m.bound(10_000), 12_000);
     }
 
@@ -1107,7 +1107,7 @@ mod tests {
         let mut lock = Lockfile::new();
         lock.apply(
             &[obs("", 0, Measured::Code, 900), obs("", 0, Measured::Code, 1000)],
-            Margin { percent: DEFAULT_MARGIN_PERCENT, floor: DEFAULT_MARGIN_FLOOR },
+            Margin { percent: DEFAULT_MARGIN_PERCENT, min: DEFAULT_MIN_MARGIN },
         );
         assert_eq!(lock.code_size, Some(1000));
         assert!(lock.flows.is_empty());
@@ -1118,7 +1118,7 @@ mod tests {
     #[test]
     fn violations_report_overruns_and_missing_bounds() {
         let mut lock = Lockfile::new();
-        lock.apply(&[obs("f", 1, Measured::Receipt, 100)], Margin { percent: 0, floor: 0 });
+        lock.apply(&[obs("f", 1, Measured::Receipt, 100)], Margin { percent: 0, min: 0 });
         let v = lock.violations(&[obs("f", 1, Measured::Receipt, 101), obs("f", 1, Measured::Finalize, 1)]);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("over its bound of 100"), "{}", v[0]);

@@ -151,7 +151,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   on near-sdk's builder.
 
   The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by
-  `cargo near-flow profile [--check] [--margin <percent>] [--margin-floor <Tgas>] [-- <cargo test
+  `cargo near-flow profile [--check] [--margin <percent>] [--min-margin <Tgas>] [-- <cargo test
   arguments>]`. It runs `cargo test` with profiling on and records, per receipt and call, the
   worst gas observed plus a margin: 20% by default, but at least 0.25 Tgas. Each receipt is
   measured from the node's gas profile as its own code; creating the receipts it creates is

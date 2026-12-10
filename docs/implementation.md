@@ -551,7 +551,7 @@ number of iterations still to come.
 
 - **Code costs** (the wasm a receipt executes) come from `flow-gas.lock`, written by
   `cargo near-flow profile`. It runs the sandbox tests with a profiling build and records,
-  for each receipt and call site, the worst gas used plus a margin (20%, with a floor of
+  for each receipt and call site, the worst gas used plus a margin (20%, but at least
   0.25 Tgas). Each entry is keyed by the step's layout hash: a changed step is *stale*, and
   a missing one is a *gap*. Either fails the wasm build. A flow marked
   `#[flow(unprofiled)]` opts out, and plans from defaults.
