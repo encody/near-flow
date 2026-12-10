@@ -1975,6 +1975,7 @@ name = "near-flow-example-exchange"
 version = "0.1.0"
 dependencies = [
  "near-flow",
+ "near-flow-standards",
  "near-sdk",
 ]
 
@@ -2025,6 +2026,14 @@ dependencies = [
  "near-workspaces",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "near-flow-standards"
+version = "0.1.0"
+dependencies = [
+ "near-flow",
+ "near-sdk",
 ]
 
 [[package]]

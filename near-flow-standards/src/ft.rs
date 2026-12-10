@@ -1,0 +1,61 @@
+//! NEP-141, fungible token, and NEP-148, its metadata.
+//! <https://github.com/near/NEPs/blob/master/neps/nep-0141.md>,
+//! <https://github.com/near/NEPs/blob/master/neps/nep-0148.md>
+
+use near_flow::{BoundedString, MaxBorshSize, MaxJsonLen};
+use near_sdk::json_types::U128;
+use near_sdk::{near, AccountId, PromiseOrValue};
+
+use crate::limits::{HASH_LEN, ICON_LEN, SHORT_LEN, URL_LEN};
+pub use crate::{Memo, Msg};
+
+#[near_flow::ext(ext_ft_core)]
+pub trait FungibleTokenCore {
+    /// Needs 1 yoctoNEAR. The receiver must be registered (NEP-145).
+    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<Memo>);
+
+    /// Needs 1 yoctoNEAR. Transfers `amount`, calls the receiver's
+    /// `ft_on_transfer` with `msg`, and refunds what it returns as unused.
+    /// Resolves to the amount the receiver kept.
+    fn ft_transfer_call(
+        &mut self,
+        receiver_id: AccountId,
+        amount: U128,
+        memo: Option<Memo>,
+        msg: Msg,
+    ) -> PromiseOrValue<U128>;
+
+    fn ft_total_supply(&self) -> U128;
+
+    fn ft_balance_of(&self, account_id: AccountId) -> U128;
+}
+
+/// The token's metadata (NEP-148).
+#[near(serializers = [json, borsh])]
+#[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
+pub struct FungibleTokenMetadata {
+    /// `"ft-1.0.0"`.
+    pub spec: BoundedString<SHORT_LEN>,
+    pub name: BoundedString<SHORT_LEN>,
+    pub symbol: BoundedString<SHORT_LEN>,
+    /// Usually a data URL.
+    pub icon: Option<BoundedString<ICON_LEN>>,
+    pub reference: Option<BoundedString<URL_LEN>>,
+    /// Base64 SHA-256 of what `reference` points to.
+    pub reference_hash: Option<BoundedString<HASH_LEN>>,
+    pub decimals: u8,
+}
+
+#[near_flow::ext(ext_ft_metadata)]
+pub trait FungibleTokenMetadataProvider {
+    fn ft_metadata(&self) -> FungibleTokenMetadata;
+}
+
+/// What a contract implements to receive `ft_transfer_call`: the token
+/// calls it, and refunds the amount it returns.
+#[near_flow::ext(ext_ft_receiver)]
+pub trait FungibleTokenReceiver {
+    /// Resolves to the unused amount, which the token refunds to
+    /// `sender_id`.
+    fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, msg: Msg) -> PromiseOrValue<U128>;
+}

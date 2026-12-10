@@ -52,6 +52,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 | `near-flow` | Runtime: `Call<R>`, `join!`, `join_at_most`, `Reverted` / `Unreadable`, `Locks`, `drain`, `FlowTester` |
 | `near-flow-macros` | `#[flow]` (lowering) and `#[ext]` (typed interfaces) |
 | `near-flow-profile` | The `flow-gas.lock` format, and `record` for sandbox tests (feature `sandbox`) |
+| `near-flow-standards` | Bounded `#[ext]` interfaces for NEP-141 (with NEP-148), NEP-145, NEP-171 (with NEP-177, 178, 181, 199) and NEP-245 |
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
 | `examples/exchange` | The ADR's withdrawal example, plus `join!`, locks, awaiting branches, `.forward()` |
 | `examples/mock-ft`, `examples/probe` | Contracts for the sandbox tests |
@@ -65,6 +66,9 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   `.deposit(..)`, `.gas_hint(..)`, `.gas_override(..)` and `.gas_weight(..)` after the method; they are applied with
   near-sdk's `with_*` setters, and arguments are encoded by near-sdk's generated method.
   Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
+  `near-flow-standards` has these interfaces for NEAR's token standards
+  (`ft::ext_ft_core`, `nft::ext_nft_core`, `mt::ext_mt_core`,
+  `storage::ext_storage_management`, ..), with every argument and result bounded.
 - **Untyped promises** become awaitable at the end of the chain: `.returns::<R>()` (JSON),
   `.returns_borsh::<R>()` or `.returns_raw()`. `.raw()` on a typed call skips decoding.
   `Call<R>` converts back into a `Promise` / `PromiseOrValue<R>`.
