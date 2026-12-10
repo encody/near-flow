@@ -784,7 +784,9 @@ fn lab_with_prepaid(gas: u64) -> FlowTester<Lab> {
 const BEFORE_STEP_0: u64 = 88_116_324_798_031;
 
 #[test]
-#[should_panic(expected = "needs at least 88.1 Tgas of prepaid gas (88116324798031 gas), up to 113.0 Tgas (113027933474383 gas)")]
+#[should_panic(
+    expected = "needs at least 88.1 Tgas of prepaid gas (88116324798031 gas), up to 113.0 Tgas (113027933474383 gas)"
+)]
 fn underfunded_flow_fails_before_step_zero() {
     lab_with_prepaid(near_sdk::Gas::from_tgas(20).as_gas()).start(|c| c.sum_two(svc()));
 }
@@ -805,7 +807,9 @@ fn a_budget_with_step_0s_arguments_as_sent_is_enough() {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 98.3 Tgas of prepaid gas (98263018112831 gas), up to 123.2 Tgas (123174626789183 gas)")]
+#[should_panic(
+    expected = "needs at least 98.3 Tgas of prepaid gas (98263018112831 gas), up to 123.2 Tgas (123174626789183 gas)"
+)]
 fn the_budget_covers_reloading_the_state_with_headroom() {
     // 88.1 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas
     // a byte, as only the entry loads the state (neither resume uses

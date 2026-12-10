@@ -56,7 +56,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 | `near-flow-mpc-signer` | A bounded `#[ext]` interface for NEAR's MPC signer (`v1.signer`, chain signatures), which has no NEP |
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
 | `examples/exchange` | The ADR's withdrawal example, plus `join!`, locks, awaiting branches, `.forward()` |
-| `examples/mock-ft`, `examples/mock-signer`, `examples/probe` | Contracts for the sandbox tests |
+| `examples/fungible-token` | A NEP-141 token (with NEP-145, 148 and 300) whose `ft_transfer_call` is one flow, in place of `ft_resolve_transfer` |
+| `examples/mock-ft`, `examples/mock-receiver`, `examples/mock-signer`, `examples/probe` | Contracts for the sandbox tests |
 | `examples/sandbox-tests` | End-to-end tests on a NEAR sandbox node |
 
 ## The API in brief

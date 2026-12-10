@@ -1,0 +1,19 @@
+[package]
+name = "near-flow-example-fungible-token"
+description = "Example contract: a NEP-141 fungible token whose ft_transfer_call is a flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+near-sdk = { workspace = true, features = ["wee_alloc"] }
+near-flow.workspace = true
+near-flow-standards.workspace = true
+
+[dev-dependencies]
+near-sdk = { workspace = true, features = ["unit-testing"] }
+near-flow = { workspace = true, features = ["tester"] }

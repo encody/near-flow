@@ -3,79 +3,15 @@
 //! These run real receipts: entry → call → `__flow_*_resume` →
 //! `__flow_*_finalize` → (next step | value | `__flow_reject`).
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::OnceLock;
+mod common;
 
+use common::{account, deploy, failure_text, record, wasm};
 use near_workspaces::network::Sandbox;
 use near_workspaces::operations::Function;
 use near_workspaces::result::ExecutionFinalResult;
 use near_workspaces::types::{Gas, NearToken};
 use near_workspaces::{Account, Contract, Worker};
 use serde_json::{json, Value};
-
-/// Builds the contracts for the NEAR VM once per test binary.
-///
-/// The probe is built with near-flow's `trace` feature (as a testnet
-/// deployment would be), in its own cargo invocation: Cargo unifies features
-/// across one build, so building it together with the exchange would turn
-/// tracing on for the exchange too. Under `cargo near-flow profile`, both are
-/// built with near-flow's `profile` feature.
-fn wasm(package: &str) -> Vec<u8> {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    let dir = BUILT.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let profiling = near_flow_profile::profiling();
-        let target = root.join(if profiling { "target/sandbox-wasm-profile" } else { "target/sandbox-wasm" });
-        let build = |packages: &[&str], features: Option<&str>| {
-            let mut cmd = Command::new(env!("CARGO"));
-            cmd.current_dir(&root)
-                .env("RUSTFLAGS", "--cfg near -C link-arg=-s -C target-cpu=mvp")
-                .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
-                .arg("--target-dir")
-                .arg(&target);
-            for p in packages {
-                cmd.args(["-p", p]);
-            }
-            let mut features: Vec<&str> = features.into_iter().collect();
-            if profiling {
-                features.push(near_flow_profile::CONTRACT_FEATURE);
-            }
-            if !features.is_empty() {
-                cmd.args(["--features", &features.join(",")]);
-            }
-            assert!(cmd.status().expect("cargo build").success(), "building {packages:?} failed");
-        };
-        build(
-            &["near-flow-example-exchange", "near-flow-example-mock-ft", "near-flow-example-mock-signer"],
-            None,
-        );
-        build(&["near-flow-example-probe"], Some("near-flow-example-probe/trace"));
-        target.join("wasm32-unknown-unknown/release")
-    });
-    let wasm = std::fs::read(dir.join(format!("{}.wasm", package.replace('-', "_")))).expect("wasm");
-    near_flow_profile::record_code(package, &wasm);
-    wasm
-}
-
-/// An account at a fixed name under the sandbox's root account. Random
-/// names (`dev_deploy`) put accounts at different places in the state trie
-/// on each run, which changes the gas a receipt spends reading it: fixed
-/// names make profiled gas reproducible.
-async fn account(worker: &Worker<Sandbox>, name: &str) -> anyhow::Result<Account> {
-    Ok(worker
-        .root_account()?
-        .create_subaccount(name)
-        .initial_balance(NearToken::from_near(100))
-        .transact()
-        .await?
-        .into_result()?)
-}
-
-/// `package` deployed at a fixed name (see [`account`]).
-async fn deploy(worker: &Worker<Sandbox>, name: &str, package: &str) -> anyhow::Result<Contract> {
-    Ok(account(worker, name).await?.deploy(&wasm(package)).await?.into_result()?)
-}
 
 struct Env {
     worker: Worker<Sandbox>,
@@ -139,15 +75,6 @@ impl Env {
 }
 
 /// Records the transaction's gas under `cargo near-flow profile`.
-async fn record(worker: &Worker<Sandbox>, res: ExecutionFinalResult) -> ExecutionFinalResult {
-    near_flow_profile::record(worker, &res).await;
-    res
-}
-
-fn failure_text(res: &ExecutionFinalResult) -> String {
-    format!("{:?}", res.failures())
-}
-
 #[tokio::test]
 async fn on_chain_flows() -> anyhow::Result<()> {
     let env = setup().await?;
