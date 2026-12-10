@@ -1053,7 +1053,6 @@ thread_local! {
     static FLOW_RAN: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Clone)]
 struct StepState {
     meta: &'static FlowMeta,
     step: u16,
@@ -1125,7 +1124,8 @@ pub(crate) fn current_flow_or_allocate() -> u64 {
 /// receipts one after another on one thread.
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 pub(crate) fn new_receipt() {
-    leave_flow();
+    CURRENT_FLOW.with(|c| c.set(None));
+    CURRENT_TRACE.with(|t| t.borrow_mut().clear());
     FLOW_RAN.with(|r| r.set(false));
     CURRENT_STEP.with(|s| *s.borrow_mut() = None);
     ENDED_STEP.with(|s| *s.borrow_mut() = None);
@@ -1135,11 +1135,7 @@ pub(crate) fn new_receipt() {
 /// tester's simulated receipts. A native build outside the tester has
 /// neither, so it takes each step as its own receipt.
 fn receipts_known() -> bool {
-    #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
-    if crate::tester::active() {
-        return true;
-    }
-    cfg!(target_arch = "wasm32")
+    cfg!(target_arch = "wasm32") || tester_active()
 }
 
 fn leave_flow() {
@@ -1217,25 +1213,28 @@ fn log_step_tag(meta: &FlowMeta, kind: &str, step: u16) {
     log_tag(meta, kind, step, &format!(" layout={layout:016x}"));
 }
 
-/// A step gas setting (`gas_hint!`, `gas_override!`) applied to the current
-/// step. Only profiling reads it, so `gas` is evaluated only then; outside
+/// Whether a step gas setting (`gas_hint!`, `gas_override!`) is recorded:
+/// only profiling reads one, so its value is evaluated only then. Outside
 /// flow code it panics in every build.
-fn step_setting(what: &str, gas: impl FnOnce() -> near_sdk::Gas, apply: impl FnOnce(&mut StepState, u64)) {
-    CURRENT_STEP.with(|s| match s.borrow_mut().as_mut() {
-        Some(s) if PROFILE => apply(s, gas().as_gas()),
-        Some(_) => {}
-        None => env::panic_str(&format!("near-flow: `{what}!` called outside flow code")),
-    });
+pub fn records_step_setting(what: &str) -> bool {
+    if CURRENT_STEP.with(|s| s.borrow().is_none()) {
+        env::panic_str(&format!("near-flow: `{what}!` called outside flow code"));
+    }
+    PROFILE
+}
+
+fn with_step(f: impl FnOnce(&mut StepState)) {
+    CURRENT_STEP.with(|s| s.borrow_mut().as_mut().map(f));
 }
 
 /// `gas_hint!`: hints add up as the step's floor.
-pub fn step_gas_hint(gas: impl FnOnce() -> near_sdk::Gas) {
-    step_setting("gas_hint", gas, |s, g| s.hint = s.hint.saturating_add(g));
+pub fn step_gas_hint(gas: near_sdk::Gas) {
+    with_step(|s| s.hint = s.hint.saturating_add(gas.as_gas()));
 }
 
 /// `gas_override!`: the step's last override wins.
-pub fn step_gas_override(gas: impl FnOnce() -> near_sdk::Gas) {
-    step_setting("gas_override", gas, |s, g| s.exact = Some(g));
+pub fn step_gas_override(gas: near_sdk::Gas) {
+    with_step(|s| s.exact = Some(gas.as_gas()));
 }
 
 /// Settings as tag fields: what each asks for, and which are overrides.

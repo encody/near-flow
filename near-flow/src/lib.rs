@@ -5,7 +5,7 @@
 //! for the design.
 //!
 //! A flow is an `async fn` in an `impl` block annotated with
-//! [`#[near_flow::flow]`](macro@flows) (placed *above* `#[near]`). Every
+//! [`#[near_flow::flow]`](macro@flow) (placed *above* `#[near]`). Every
 //! `.await` on a cross-contract call is a receipt boundary: the macro splits
 //! the body into steps, serializes the locals that live across each `.await`
 //! into the callback arguments, and generates `#[private]` resume and
@@ -107,7 +107,9 @@ macro_rules! join {
 macro_rules! gas_hint {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
-        $crate::__private::step_gas_hint(|| $gas)
+        if $crate::__private::records_step_setting("gas_hint") {
+            $crate::__private::step_gas_hint($gas)
+        }
     };
 }
 
@@ -119,7 +121,9 @@ macro_rules! gas_hint {
 macro_rules! gas_override {
     ($gas:expr $(,)?) => {
         // Only profiling reads it: in other builds, `$gas` isn't evaluated.
-        $crate::__private::step_gas_override(|| $gas)
+        if $crate::__private::records_step_setting("gas_override") {
+            $crate::__private::step_gas_override($gas)
+        }
     };
 }
 

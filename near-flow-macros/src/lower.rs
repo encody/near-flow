@@ -316,15 +316,12 @@ impl<'a> Lowerer<'a> {
 
     /// The compile-time check that what an `.await` carries fits the
     /// continuation's cap, binding its types for the gas plan; and the
-    /// continuation's size, which the plan charges. Without a check when a
-    /// local is unbounded: the size is then the cap.
-    /// The checks an `.await` carrying `inputs` makes where it awaits, and
-    /// its continuation's size. Its carried witness gets the bounded
-    /// locals, whose layout the continuation's schema checks; a
-    /// `#[flow(unbounded)]` local has none, so with one the size is the cap.
+    /// continuation's size, which the plan charges. Its carried witness gets
+    /// the bounded locals, whose layout the continuation's schema checks; a
+    /// `#[flow(unbounded)]` local has none, so with one there is no check
+    /// and the size is the cap.
     fn fits(&mut self, inputs: &[usize], at: Span, aw: usize) -> (TokenStream, TokenStream) {
-        let (unbounded, bounded): (Vec<usize>, Vec<usize>) =
-            inputs.iter().partition(|&&id| self.vars[id].unbounded);
+        let bounded: Vec<usize> = inputs.iter().copied().filter(|&id| !self.vars[id].unbounded).collect();
         let list = bounded.iter().rev().fold(quote!(()), |rest, &id| {
             let name = &self.vars[id].ident;
             quote!((&#name, #rest))
@@ -334,7 +331,7 @@ impl<'a> Lowerer<'a> {
         let (w, c) = (await_witness(aw), carried_witness(aw));
         self.carried.push(c.clone());
         let bind = quote_spanned!(at=> #c.bind(&#list););
-        if !unbounded.is_empty() {
+        if bounded.len() < inputs.len() {
             return (bind, quote!(::near_flow::__private::bound::unbounded_continuation(#cap)));
         }
         (

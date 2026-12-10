@@ -177,9 +177,14 @@ impl Source {
     /// override. 0 for a promise near-sdk's builder built, which keeps the
     /// gas set there.
     fn static_gas(&self, min: Gas) -> Gas {
+        self.config().map_or(Gas::from_gas(0), |c| c.exact.unwrap_or(min.max(c.hint)))
+    }
+
+    /// The settings of a call configured after the method.
+    fn config(&self) -> Option<&CallConfig> {
         match self {
-            Source::Lazy { config, .. } => config.exact.unwrap_or(min.max(config.hint)),
-            Source::Built(_) => Gas::from_gas(0),
+            Source::Lazy { config, .. } => Some(config),
+            Source::Built(_) => None,
         }
     }
 
@@ -457,7 +462,7 @@ impl Pending {
     /// What the call's own settings ask for, for profiling: its static gas
     /// with no floor, and whether that is an override.
     pub(crate) fn setting(&self) -> (u64, bool) {
-        let overridden = matches!(&self.source, Source::Lazy { config, .. } if config.exact.is_some());
+        let overridden = self.source.config().is_some_and(|c| c.exact.is_some());
         (self.static_gas(Gas::from_gas(0)).as_gas(), overridden)
     }
 

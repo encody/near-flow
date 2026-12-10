@@ -7,7 +7,7 @@
 //!
 //! The static gas of receipts the contract's `flow-gas.lock` doesn't cover
 //! (see `cargo near-flow profile`), the default size caps, the prices and the
-//! fees all come from one table, [`costs`], which `near-flow-macros` plans
+//! fees all come from one table, [`costs`](crate::config::costs), which `near-flow-macros` plans
 //! with too.
 
 /// near-flow's cost model, shared with its macros and profiler

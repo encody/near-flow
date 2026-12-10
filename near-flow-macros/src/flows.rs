@@ -481,34 +481,36 @@ fn is_unbounded(a: &syn::Attribute) -> syn::Result<bool> {
     }
 }
 
-/// `#[flow(unbounded)]` applies to a name: one bound more than once in the
-/// flow (shadowed, or in another branch) would opt out every binding of it,
-/// so it is refused.
 /// An unprofiled flow's steps share unused gas rather than reserving it, so
 /// `gas_hint!` and `gas_override!` written in its body would do nothing
-/// (ADR 0007). A helper it shares with a profiled flow may still use them.
-fn check_no_step_settings(tokens: TokenStream) -> syn::Result<()> {
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(t) = tokens.next() {
-        match t {
-            proc_macro2::TokenTree::Group(g) => check_no_step_settings(g.stream())?,
-            proc_macro2::TokenTree::Ident(i) if i == "gas_hint" || i == "gas_override" => {
-                if matches!(tokens.peek(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!') {
-                    return Err(syn::Error::new(
-                        i.span(),
+/// (ADR 0007). A helper it shares with a profiled flow may still use them,
+/// and so may an item declared in the body.
+fn check_no_step_settings(block: &syn::Block) -> syn::Result<()> {
+    struct Find(Vec<syn::Error>);
+    impl<'ast> syn::visit::Visit<'ast> for Find {
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            if let Some(name) = m.path.segments.last().map(|s| &s.ident) {
+                if name == "gas_hint" || name == "gas_override" {
+                    self.0.push(syn::Error::new(
+                        name.span(),
                         format!(
-                            "near-flow: `{i}!` does nothing in an unprofiled flow, whose steps share unused gas \
-                             (ADR 0007): remove it, or profile the flow"
+                            "near-flow: `{name}!` does nothing in an unprofiled flow, whose steps share unused \
+                             gas (ADR 0007): remove it, or profile the flow"
                         ),
                     ));
                 }
             }
-            _ => {}
         }
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
     }
-    Ok(())
+    let mut find = Find(Vec::new());
+    syn::visit::Visit::visit_block(&mut find, block);
+    crate::analysis::combine(find.0)
 }
 
+/// `#[flow(unbounded)]` applies to a name: one bound more than once in the
+/// flow (shadowed, or in another branch) would opt out every binding of it,
+/// so it is refused.
 fn check_unbounded_names(
     params: &[Param],
     block: &syn::Block,
@@ -756,7 +758,7 @@ fn expand_flow(
     }
     check_forbidden(&f.block)?;
     if unprofiled {
-        check_no_step_settings(f.block.to_token_stream())?;
+        check_no_step_settings(&f.block)?;
     }
     // A captured local's type may be inferred in any step, so a continuation
     // is only safe to resume on exactly the flow that created it.

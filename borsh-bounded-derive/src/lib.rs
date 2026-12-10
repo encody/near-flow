@@ -215,16 +215,21 @@ fn field_bound(field: &Field) -> syn::Result<FieldBound> {
 /// dependency on it (renamed or not), else `near-flow`'s re-export.
 fn default_crate_path() -> TokenStream2 {
     use proc_macro_crate::{crate_name, FoundCrate};
-    let manifest = std::env::var("CARGO_MANIFEST_DIR")
-        .ok()
-        .and_then(|dir| std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml")).ok())
-        .unwrap_or_default();
-    let normal = |package| normal_dependency(&manifest, package);
     let named = |name: String| syn::Ident::new(&name, proc_macro2::Span::call_site());
+    // Through borsh-bounded, unless only near-flow is a normal dependency:
+    // a dev-dependency is missing from the library's own build.
+    let via_near_flow = || {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR")
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml")).ok())
+            .unwrap_or_default();
+        let [borsh_bounded, near_flow] = normal_dependencies(&manifest, ["borsh-bounded", "near-flow"]);
+        near_flow && !borsh_bounded
+    };
     match crate_name("borsh-bounded") {
         // borsh-bounded itself names itself `::borsh_bounded` (`extern crate self`).
         Ok(FoundCrate::Itself) => quote!(::borsh_bounded),
-        Ok(FoundCrate::Name(name)) if normal("borsh-bounded") || !normal("near-flow") => {
+        Ok(FoundCrate::Name(name)) if !via_near_flow() => {
             let name = named(name);
             quote!(::#name)
         }
@@ -239,18 +244,24 @@ fn default_crate_path() -> TokenStream2 {
     }
 }
 
-/// Whether `manifest` lists `package` as a normal dependency, possibly for
-/// some targets only, under its own name or renamed.
-fn normal_dependency(manifest: &str, package: &str) -> bool {
+/// Whether `manifest` lists each of `packages` as a normal dependency,
+/// possibly for some targets only, under its own name or renamed.
+fn normal_dependencies<const N: usize>(manifest: &str, packages: [&str; N]) -> [bool; N] {
     use toml_edit::{DocumentMut, Item};
-    let Ok(doc) = manifest.parse::<DocumentMut>() else { return false };
+    let mut found = [false; N];
+    let Ok(doc) = manifest.parse::<DocumentMut>() else { return found };
     let targets = doc.get("target").and_then(Item::as_table_like).into_iter().flat_map(|t| t.iter());
-    let found = std::iter::once(doc.get("dependencies"))
+    let deps = std::iter::once(doc.get("dependencies"))
         .chain(targets.map(|(_, t)| t.get("dependencies")))
         .flatten()
         .filter_map(Item::as_table_like)
-        .flat_map(|deps| deps.iter())
-        .any(|(name, dep)| dep.get("package").and_then(Item::as_str).unwrap_or(name) == package);
+        .flat_map(|deps| deps.iter());
+    for (name, dep) in deps {
+        let package = dep.get("package").and_then(Item::as_str).unwrap_or(name);
+        for (f, p) in found.iter_mut().zip(packages) {
+            *f |= p == package;
+        }
+    }
     found
 }
 
@@ -267,9 +278,9 @@ mod tests {
             [dev-dependencies]
             borsh = "1"
         "#;
-        let normal = |p| super::normal_dependency(manifest, p);
-        assert!(normal("near-flow") && normal("borsh-bounded") && normal("serde"));
-        assert!(!normal("borsh") && !normal("bb"));
+        let found =
+            super::normal_dependencies(manifest, ["near-flow", "borsh-bounded", "serde", "borsh", "bb"]);
+        assert_eq!(found, [true, true, true, false, false]);
     }
 }
 

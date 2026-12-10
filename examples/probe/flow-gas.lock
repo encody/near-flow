@@ -2,117 +2,117 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 3
-code_size = 362564
-note = 752069359365
-reject = 758638430727
-wrap = 757328067993
+code_size = 362600
+note = 752108573985
+reject = 758677645347
+wrap = 757367282613
 
 [flows.balances_at_once.steps.0]
 layout = "21fb39d277f20de6"
-receipt = 2112142556273
+receipt = 2112301179531
 
 [flows.balances_at_once.steps.1]
 layout = "d22ef83a6bb9fc24"
-receipt = 1393161365698
-finalize = 785338935522
+receipt = 1393202225830
+finalize = 785378150142
 calls = [528915122133, 528915122133, 528915122133, 528915122133, 528915122133]
 
 [flows.balances_except.steps.0]
 layout = "2ad28ee91d451e07"
-receipt = 1928131291204
+receipt = 1929681324264
 
 [flows.balances_except.steps.2]
 layout = "f89ac3b6fa5ea9e3"
-receipt = 1338557444354
-finalize = 784381533300
+receipt = 1338906614261
+finalize = 784753542513
 calls = [522077047438]
 
 [flows.balances_in_turn.steps.0]
 layout = "0e372df9c6be89b2"
-receipt = 1944354782558
+receipt = 1945406225482
 
 [flows.balances_in_turn.steps.2]
 layout = "70993c2e79e573d4"
-receipt = 1351407269864
-finalize = 785338935522
+receipt = 1351448129996
+finalize = 785378150142
 calls = [528915122133]
 
 [flows.read_then_forward.steps.0]
 layout = "c7da79d3414b3d59"
-receipt = 1896637560730
+receipt = 1896602671776
 
 [flows.read_then_forward.steps.1]
 layout = "1ecc1a69048620bc"
-receipt = 1504831040283
-finalize = 810318031278
+receipt = 1504884021670
+finalize = 810357245898
 calls = [528915122133]
 forward = 528915122133
 
 [flows.reported_failure.steps.0]
 layout = "79d99075a58a3f28"
-receipt = 1881813682899
+receipt = 1881640570937
 
 [flows.reported_failure.steps.1]
 layout = "0411e85ccae4dcd2"
-receipt = 1285839638557
-finalize = 871820467347
+receipt = 1285881321445
+finalize = 871859681967
 calls = [516374137152]
 
 [flows.reported_forward.steps.0]
 layout = "e86178c6033d5e48"
-receipt = 1891655823026
+receipt = 1891980313893
 
 [flows.reported_forward.steps.1]
 layout = "17c337f45257fa7b"
-receipt = 1369901511934
-finalize = 850938916443
+receipt = 1369946485846
+finalize = 850978131063
 calls = [516374137152]
-forward = 751423516323
+forward = 751462730943
 
 [flows.reported_reads.steps.0]
 layout = "6bc7bce87441d00c"
-receipt = 1853459107870
+receipt = 1853507152721
 
 [flows.reported_reads.steps.1]
 layout = "9996a81511469c34"
-receipt = 1322928130046
-finalize = 847185079644
+receipt = 1322968990178
+finalize = 847224294264
 calls = [516374137152]
 
 [flows.reported_reads.steps.2]
 layout = "3247c0450f2185f1"
-receipt = 1309246567285
-finalize = 795623443698
+receipt = 1309288250173
+finalize = 795662658318
 calls = [516374137152]
 
 [flows.reserve_and_check.steps.0]
 layout = "063bccc5768d46c7"
-receipt = 2252794238369
+receipt = 2252759349416
 
 [flows.reserve_and_check.steps.1]
 layout = "7b022e6be0523aea"
-receipt = 1709208816190
-finalize = 1352147641224
+receipt = 1709257848348
+finalize = 1352186855844
 calls = [522237070413]
 
 [flows.three_reads.steps.0]
 layout = "314f41e34b2c6500"
-receipt = 1895700106276
+receipt = 1895609928119
 
 [flows.three_reads.steps.1]
 layout = "1a5d0056c2145e18"
-receipt = 1314851791067
-finalize = 781932207549
+receipt = 1314890182931
+finalize = 781971422169
 calls = [528915122133]
 
 [flows.three_reads.steps.2]
 layout = "c6bef6c52e003a70"
-receipt = 1313029667276
-finalize = 731659755207
+receipt = 1313070527408
+finalize = 731698969827
 calls = [528915122133]
 
 [flows.three_reads.steps.3]
 layout = "8e897ca60542e2e4"
-receipt = 1248169978621
-finalize = 731659755207
+receipt = 1248210838753
+finalize = 731698969827
 calls = [528915122133]
