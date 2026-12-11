@@ -406,18 +406,20 @@ impl Plan {
 
     /// Whether a bound written as a constant expression (`max_iterations`,
     /// `join_at_most`), which
-    /// [`Plan::min_budget`] counts as 1, changes it: counted as 2, the entry
-    /// costs more.
+    /// [`Plan::min_budget`] counts as 1, changes it: counted as
+    /// [`u32::MAX`], the entry costs more. (A larger count can make a choice
+    /// that lost win, so a small one isn't enough.)
     pub fn counts_constant_bounds(&self) -> bool {
+        const HUGE: u64 = u32::MAX as u64;
         let mut n = Numbers::default();
         for key in &self.order {
             match *key {
                 Key::Receipt(mode, s) => {
-                    let value = self.receipts[&(mode, s)].eval_counting(&n, 2);
+                    let value = self.receipts[&(mode, s)].eval_counting(&n, HUGE);
                     n.receipts.insert((mode, s), value);
                 }
                 Key::Loop(l) => {
-                    let value = self.loops[&l].eval_counting(&n, 2);
+                    let value = self.loops[&l].eval_counting(&n, HUGE);
                     n.loops.insert(l, value);
                 }
             }

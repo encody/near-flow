@@ -993,21 +993,15 @@ fn expand_flow(
     // condition holds.
     let mut checks = TokenStream::new();
     // The figure the macro knows, and what the compiler adds to it.
-    let mut rest = vec!["sizes"];
-    if gas.counts_constant_bounds() {
-        rest.push("those bounds");
-    }
+    let mut rest = if gas.counts_constant_bounds() { "sizes or those bounds" } else { "sizes" }.to_owned();
+    rest.push_str(" make up the rest");
     if flow_opts.min_prepaid_gas.is_some() {
-        rest.push("its `min_prepaid_gas`");
+        // A floor, not a term: the budget is the larger.
+        rest.push_str("; its `min_prepaid_gas` may be more");
     }
-    let rest = match rest.as_slice() {
-        [one] => one.to_string(),
-        [init @ .., last] => format!("{} or {last}", init.join(", ")),
-        [] => unreachable!(),
-    };
     let budget_note = format!(
         "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
-         a calling contract little room: {}; {rest} make up the rest",
+         a calling contract little room: {}; {rest}",
         args.warn_prepaid_gas_above.1,
         gas.min_budget_shown(),
     );
@@ -1567,7 +1561,7 @@ mod tests {
         let joined = expand_body(attr.clone(), quote! { let _ = join_at_most::<MAX, _>(calls).await; Ok(a) });
         assert!(joined.contains("as constants as 1; sizes or those bounds make up the rest\""), "{joined}");
         let looped = expand_body(
-            attr,
+            attr.clone(),
             quote! {
                 #[max_iterations(MAX)]
                 for i in items { let _ = X::at(&t).go().await; }
@@ -1580,6 +1574,35 @@ mod tests {
             ),
             "{looped}"
         );
+        // A constant bound on a way on that loses to another when it is small.
+        let hidden = expand_body(
+            attr.clone(),
+            quote! {
+                if c {
+                    let _ = X::at(&t).go().await;
+                    let _ = X::at(&t).go().await;
+                    let _ = X::at(&t).go().await;
+                } else {
+                    let _ = join_at_most::<MAX, _>(calls).await;
+                }
+                Ok(a)
+            },
+        );
+        assert!(hidden.contains("sizes or those bounds make up the rest"), "{hidden}");
+        // `min_prepaid_gas` is a floor: it replaces the budget, not adds to it.
+        let floor = super::expand(
+            attr,
+            quote! {
+                #[near]
+                impl C {
+                    #[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(400))]
+                    pub async fn f(&mut self, a: u64) -> Result<u64, String> { Ok(a) }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(floor.contains("sizes make up the rest; its `min_prepaid_gas` may be more\""), "{floor}");
     }
 
     /// Without a recorded or declared code size, the contract-wide
