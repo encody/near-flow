@@ -134,6 +134,7 @@ cargo install --git https://github.com/encody/near-flow cargo-near-flow
 ```bash
 cargo near-flow profile            # run the tests, write flow-gas.lock beside each contract
 cargo near-flow profile --check    # in CI: write nothing, fail if anything outgrew its bound
+cargo near-flow budget [<flow>]    # what each flow's budget is made of, from your unit tests
 ```
 
 Sandbox tests opt in with two changes: build contracts with `--features near-flow/profile` when

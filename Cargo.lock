@@ -1964,6 +1964,7 @@ dependencies = [
  "borsh-bounded",
  "near-flow",
  "near-flow-macros",
+ "near-flow-profile",
  "near-sdk",
  "near-sys",
  "serde",

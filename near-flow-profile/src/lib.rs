@@ -801,6 +801,8 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
 
 /// near-flow's cost model: protocol fees, calibrated prices and the
 /// defaults unprofiled flows get. `near-flow` embeds this same source ([`COSTS_SOURCE`]).
+/// A flow's budget breakdown (`near_flow::budget`, `cargo near-flow budget`).
+pub mod budget;
 pub mod costs;
 pub use costs::fees;
 

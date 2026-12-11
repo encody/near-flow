@@ -2,6 +2,8 @@
 //! profiling on and writes each contract crate's `flow-gas.lock`.
 //! `cargo near-flow check-wasm`: fails when a release Wasm is larger than the
 //! one profiled.
+//! `cargo near-flow budget`: runs a workspace's tests and shows what each
+//! flow's budget is made of.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -42,6 +44,26 @@ enum NearFlow {
         #[arg(required = true, value_name = "PATH")]
         wasm: Vec<PathBuf>,
     },
+    /// Runs `cargo test` and shows what each flow's budget is made of: every
+    /// receipt on its most expensive path, its finalizer, its calls, the fees
+    /// for creating receipts, and the sizes it charges.
+    ///
+    /// Budgets are recorded by flow entries that run natively: unit tests
+    /// that start flows with `FlowTester` or call their methods. Of a flow's
+    /// runs, the largest budget is shown. Without a flow, lists each flow's.
+    Budget(BudgetArgs),
+}
+
+#[derive(clap::Args)]
+struct BudgetArgs {
+    /// Only this package's flows; also passed to `cargo test`.
+    #[arg(short, long, value_name = "SPEC")]
+    package: Option<String>,
+    /// The flow to break down.
+    flow: Option<String>,
+    /// Arguments for `cargo test`, after `--`.
+    #[arg(last = true, value_name = "CARGO_TEST_ARGS")]
+    test_args: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -295,10 +317,91 @@ fn check_wasm(wasm: &[PathBuf]) -> Result<(), String> {
     ))
 }
 
+/// `cargo near-flow budget`.
+fn budget(args: BudgetArgs) -> Result<(), String> {
+    use near_flow_profile::budget::{read, tgas, Budget, OUT_ENV};
+    let meta = metadata()?;
+    let dir = meta.target_directory.join("near-flow-budget");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let out = dir.join("budgets.jsonl");
+    match std::fs::remove_file(&out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", out.display())),
+    }
+    let mut test = cargo();
+    test.arg("test");
+    if let Some(package) = &args.package {
+        test.args(["--package", package]);
+    }
+    // The report goes to stdout; the tests' output to stderr.
+    let status = test
+        .args(&args.test_args)
+        .env(OUT_ENV, &out)
+        .stdout(std::io::stderr())
+        .status()
+        .map_err(|e| format!("running `cargo test`: {e}"))?;
+
+    let recorded = read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // Per flow, the largest budget recorded and how many runs recorded one.
+    let mut flows: BTreeMap<(String, String), (Budget, usize)> = BTreeMap::new();
+    for b in recorded {
+        if args.package.as_ref().is_some_and(|p| *p != b.package) {
+            continue;
+        }
+        let entry = flows.entry((b.package.clone(), b.flow.clone())).or_insert((b.clone(), 0));
+        entry.1 += 1;
+        if b.total > entry.0.total {
+            entry.0 = b;
+        }
+    }
+    let tests_failed = || {
+        (!status.success())
+            .then(|| "`cargo test` failed; the budgets shown are from the tests that ran".to_owned())
+    };
+    if flows.is_empty() {
+        return Err(tests_failed().unwrap_or_else(|| {
+            "no flow entry ran natively. Budgets are recorded by unit tests that start a flow, with \
+             `FlowTester` or by calling its method"
+                .to_owned()
+        }));
+    }
+    match &args.flow {
+        Some(flow) => {
+            let matching: Vec<_> = flows.iter().filter(|((_, f), _)| f == flow).collect();
+            if matching.is_empty() {
+                let known: Vec<String> = flows.keys().map(|(p, f)| format!("{p}: {f}")).collect();
+                return Err(format!("no test ran flow `{flow}`; these did run:\n  {}", known.join("\n  ")));
+            }
+            for (_, (budget, runs)) in matching {
+                println!("{budget}");
+                if *runs > 1 {
+                    println!("(the largest of {runs} runs)\n");
+                }
+            }
+        }
+        None => {
+            let width = flows.keys().map(|(_, f)| f.len()).max().unwrap_or(0);
+            let mut package = None;
+            for ((p, f), (budget, runs)) in &flows {
+                if package != Some(p) {
+                    println!("{p}");
+                    package = Some(p);
+                }
+                let runs = if *runs == 1 { "1 run".to_owned() } else { format!("largest of {runs} runs") };
+                println!("  {f:<width$}  {:>12}  ({runs})", tgas(budget.total));
+            }
+            println!("\nRun `cargo near-flow budget <flow>` for what one is made of.");
+        }
+    }
+    tests_failed().map_or(Ok(()), Err)
+}
+
 fn main() -> ExitCode {
     let result = match Cargo::parse() {
         Cargo::NearFlow(NearFlow::Profile(args)) => run(args),
         Cargo::NearFlow(NearFlow::CheckWasm { wasm }) => check_wasm(&wasm),
+        Cargo::NearFlow(NearFlow::Budget(args)) => budget(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
