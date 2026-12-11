@@ -2,7 +2,7 @@
 //! panicking step reverts alone, and `Err` in a later step commits it.
 
 use near_flow::prelude::*;
-use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
+use near_flow_ext_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
 use near_sdk::json_types::U128;
 use near_sdk::{env, near, AccountId, PanicOnDefault};
 

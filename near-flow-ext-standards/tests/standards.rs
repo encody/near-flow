@@ -1,7 +1,7 @@
 //! The interfaces are bounded and speak each standard's JSON.
 
 use near_flow::{BoundedString, MaxJsonLen};
-use near_flow_standards::{ft, mt, nft, storage};
+use near_flow_ext_standards::{ft, mt, nft, storage};
 use near_sdk::serde::{de::DeserializeOwned, Serialize};
 use near_sdk::serde_json::{self, json, Value};
 
@@ -137,6 +137,6 @@ fn mt_shapes() {
     let approvals: mt::Batch<Option<mt::Approval>> = round_trips(json!([["alice.near", 4], null]));
     assert_eq!(approvals.len(), 2);
     round_trips::<mt::Batch<Option<mt::Token>>>(json!([{ "token_id": "a", "owner_id": null }, null]));
-    let too_many = json!(vec!["1"; near_flow_standards::limits::MAX_TOKENS + 1]);
+    let too_many = json!(vec!["1"; near_flow_ext_standards::limits::MAX_TOKENS + 1]);
     assert!(serde_json::from_value::<mt::Batch<near_sdk::json_types::U128>>(too_many).is_err());
 }

@@ -7,10 +7,10 @@ use near_flow::prelude::*;
 use near_sdk::json_types::U128;
 use near_sdk::{env, near, AccountId, Gas, PanicOnDefault, PromiseOrValue};
 
-// NEP-141's interface, from near-flow-standards: a `#[near_flow::ext]` trait
+// NEP-141's interface, from near-flow-ext-standards: a `#[near_flow::ext]` trait
 // with bounded argument and result types, which keep the budget to their
 // bounds.
-use near_flow_standards::ft::ext_ft_core as ext_ft;
+use near_flow_ext_standards::ft::ext_ft_core as ext_ft;
 
 #[near(serializers = [json])]
 #[derive(Debug, Clone, PartialEq, Eq)]

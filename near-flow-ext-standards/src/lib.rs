@@ -8,10 +8,10 @@
 //! | [`nft`] | NEP-171 non-fungible token, with NEP-177 metadata, NEP-178 approvals, NEP-181 enumeration, NEP-199 payouts | [`nft::ext_nft_core`], [`nft::ext_nft_metadata`], [`nft::ext_nft_approval`], [`nft::ext_nft_enumeration`], [`nft::ext_nft_payout`], [`nft::ext_nft_receiver`] |
 //! | [`mt`] | NEP-245 multi token | [`mt::ext_mt_core`], [`mt::ext_mt_receiver`] |
 //!
-//! The MPC signer, which has no NEP, is in `near-flow-mpc-signer`.
+//! The MPC signer, which has no NEP, is in `near-flow-ext-mpc-signer`.
 //!
 //! ```ignore
-//! use near_flow_standards::ft::{ext_ft_core, Memo};
+//! use near_flow_ext_standards::ft::{ext_ft_core, Memo};
 //!
 //! let Ok(Ok(())) = ext_ft_core::ext_awaitable(token)
 //!     .ft_transfer(receiver_id, amount, None)

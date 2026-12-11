@@ -1975,7 +1975,7 @@ name = "near-flow-example-exchange"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-standards",
+ "near-flow-ext-standards",
  "near-sdk",
 ]
 
@@ -1984,7 +1984,7 @@ name = "near-flow-example-fungible-token"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-standards",
+ "near-flow-ext-standards",
  "near-sdk",
 ]
 
@@ -2014,7 +2014,7 @@ name = "near-flow-example-probe"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-mpc-signer",
+ "near-flow-ext-mpc-signer",
  "near-sdk",
 ]
 
@@ -2023,7 +2023,23 @@ name = "near-flow-example-swap"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-standards",
+ "near-flow-ext-standards",
+ "near-sdk",
+]
+
+[[package]]
+name = "near-flow-ext-mpc-signer"
+version = "0.1.0"
+dependencies = [
+ "near-flow",
+ "near-sdk",
+]
+
+[[package]]
+name = "near-flow-ext-standards"
+version = "0.1.0"
+dependencies = [
+ "near-flow",
  "near-sdk",
 ]
 
@@ -2035,14 +2051,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "near-flow-mpc-signer"
-version = "0.1.0"
-dependencies = [
- "near-flow",
- "near-sdk",
 ]
 
 [[package]]
@@ -2068,14 +2076,6 @@ dependencies = [
  "near-workspaces",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "near-flow-standards"
-version = "0.1.0"
-dependencies = [
- "near-flow",
- "near-sdk",
 ]
 
 [[package]]

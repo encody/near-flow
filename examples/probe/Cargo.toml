@@ -17,4 +17,4 @@ trace = ["near-flow/trace"]
 [dependencies]
 near-sdk = { workspace = true, features = ["wee_alloc"] }
 near-flow.workspace = true
-near-flow-mpc-signer.workspace = true
+near-flow-ext-mpc-signer.workspace = true

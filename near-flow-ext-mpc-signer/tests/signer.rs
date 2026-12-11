@@ -5,7 +5,7 @@
 #![allow(deprecated)]
 
 use near_flow::FlowTester;
-use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
+use near_flow_ext_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
 use near_sdk::serde::{de::DeserializeOwned, Serialize};
 use near_sdk::serde_json::{self, json, Value};
 use near_sdk::test_utils::VMContextBuilder;

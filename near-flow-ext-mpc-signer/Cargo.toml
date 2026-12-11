@@ -1,5 +1,5 @@
 [package]
-name = "near-flow-mpc-signer"
+name = "near-flow-ext-mpc-signer"
 description = "near-flow interface for NEAR's MPC signer (chain signatures)"
 version.workspace = true
 edition.workspace = true
