@@ -56,6 +56,12 @@ flow can continue in several ways, the breakdown follows the most expensive, as 
 does. A native build charges the parameters at their bound, where a wasm entry charges
 them at their length, so a native budget can be larger than the one on chain.
 
+`cargo near-flow budget` runs `cargo test` and lists the budget of every flow a native
+test started, the largest of its runs; `cargo near-flow budget <flow>` prints that run's
+breakdown. `-p <package>` runs only that package's tests (the list has every flow they started), and arguments after `--` go
+to `cargo test`. Sandbox tests run Wasm, which records nothing: the budgets come from unit
+tests that start flows with `FlowTester` or call their methods.
+
 ## Profiling: `flow-gas.lock`
 
 The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by

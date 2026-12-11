@@ -807,6 +807,14 @@ pub use costs::fees;
 /// The source of [`costs`], for `near_flow_macros::costs!()`.
 pub const COSTS_SOURCE: &str = include_str!("costs.rs");
 
+/// A flow's budget breakdown, as near-flow records it in native builds
+/// (`near_flow::budget`) and `cargo near-flow budget` reads it with
+/// [`read_lines`]. `near-flow` embeds this same source ([`BUDGET_SOURCE`]).
+pub mod budget;
+
+/// The source of [`budget`], for `near_flow_macros::budget_format!()`.
+pub const BUDGET_SOURCE: &str = include_str!("budget.rs");
+
 pub use costs::messages::MAX_LINE;
 
 #[cfg(feature = "sandbox")]
@@ -997,6 +1005,11 @@ pub fn append(path: &std::path::Path, observations: &[Observation]) -> std::io::
 
 /// Reads a JSON-lines file written by [`append`].
 pub fn read(path: &std::path::Path) -> std::io::Result<Vec<Observation>> {
+    read_lines(path)
+}
+
+/// Every value in a file of JSON lines; none if there is no file.
+pub fn read_lines<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> std::io::Result<Vec<T>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
