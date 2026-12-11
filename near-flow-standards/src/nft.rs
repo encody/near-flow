@@ -167,6 +167,11 @@ pub trait NonFungibleTokenPayout {
 #[near_flow::ext(ext_nft_receiver)]
 pub trait NonFungibleTokenReceiver {
     /// Resolves to `true` to return the token to `previous_owner_id`.
+    ///
+    /// **Gas.** The token calls whichever receiver its caller names, so
+    /// profiling would measure only the tests' receiver: the call reserves
+    /// exactly 0 and lives on its share of the gas its caller attached.
+    #[exact_gas(::near_sdk::Gas::from_gas(0))]
     fn nft_on_transfer(
         &mut self,
         sender_id: AccountId,
@@ -180,5 +185,9 @@ pub trait NonFungibleTokenReceiver {
 /// (NEP-178).
 #[near_flow::ext(ext_nft_approval_receiver)]
 pub trait NonFungibleTokenApprovalReceiver {
+    /// **Gas.** The token calls whichever account its caller approves, so
+    /// profiling would measure only the tests' receiver: the call reserves
+    /// exactly 0 and lives on its share of the gas its caller attached.
+    #[exact_gas(::near_sdk::Gas::from_gas(0))]
     fn nft_on_approve(&mut self, token_id: TokenId, owner_id: AccountId, approval_id: u64, msg: Msg);
 }

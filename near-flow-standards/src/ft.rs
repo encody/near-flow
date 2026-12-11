@@ -64,5 +64,10 @@ pub trait FungibleTokenMetadataProvider {
 pub trait FungibleTokenReceiver {
     /// Resolves to the unused amount, which the token refunds to
     /// `sender_id`.
+    ///
+    /// **Gas.** The token calls whichever receiver its caller names, so
+    /// profiling would measure only the tests' receiver: the call reserves
+    /// exactly 0 and lives on its share of the gas its caller attached.
+    #[exact_gas(::near_sdk::Gas::from_gas(0))]
     fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, msg: Msg) -> PromiseOrValue<U128>;
 }

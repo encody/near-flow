@@ -95,6 +95,11 @@ pub trait MultiTokenCore {
 pub trait MultiTokenReceiver {
     /// Resolves to the unused amount of each token, which the contract
     /// refunds.
+    ///
+    /// **Gas.** The contract calls whichever receiver its caller names, so
+    /// profiling would measure only the tests' receiver: the call reserves
+    /// exactly 0 and lives on its share of the gas its caller attached.
+    #[exact_gas(::near_sdk::Gas::from_gas(0))]
     fn mt_on_transfer(
         &mut self,
         sender_id: AccountId,

@@ -17,11 +17,11 @@
 //! A longer `msg` is refused when the arguments are read.
 //!
 //! **Gas.** The flow needs about 20 Tgas of prepaid gas (24 with a `msg` at
-//! its bound), so the 30 Tgas wallets commonly attach is enough. What
-//! `ft_on_transfer` gets is the call's profiled gas plus its share of
-//! whatever the caller attached beyond the budget: a receiver that needs
-//! more than the sandbox tests' asks its callers to attach more, as with
-//! any NEP-141 token.
+//! its bound). `ft_on_transfer` reserves nothing (its interface's
+//! `#[exact_gas]` of 0): the receiver gets whatever the caller attached
+//! beyond that, as with any NEP-141 token, so what a transfer needs depends
+//! on its receiver, not on the receivers this token was tested with. A
+//! receiver that runs out of gas reverts, and the sender is refunded.
 
 use near_flow::prelude::*;
 use near_flow_standards::ft::{ext_ft_receiver, FungibleTokenMetadata, Memo, Msg};
