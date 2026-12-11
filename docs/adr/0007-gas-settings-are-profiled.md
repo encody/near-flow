@@ -96,7 +96,7 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 - **"Prepaid gas"** is the one name for the gas a flow's entry requires, as in NEAR's documentation and near-sdk's `env::prepaid_gas()`: `min_prepaid_gas`, and `warn_prepaid_gas_above`, which replaces ADR 0002 D's `warn_budget_above`.
 - **A unit the value doesn't show is in the name:** ADR 0002 E's `report_gas_above` is `report_gas_above_percent`, an integer percentage of a receipt's reservation. An absolute `Gas` can't work, since reservations differ per receipt.
 - **The same opt-out at both levels:** `#[flow(unprofiled)]` on a flow and on the impl block. `#[flow(gas = "..")]` is a compile error naming it.
-- **Floors and exact settings:** profiling's records and tags call what a `reserve_gas` or `exact_gas` asked for its `setting`, and mark the latter `exact`. `weak_settings` lists those below the gas used that `--check` rejects, and `exact_settings_below_usage` the exact ones it warns about.
+- **Floors and exact settings:** profiling's records and tags call what a `reserve_gas` or `exact_gas` asked for its `setting`, and mark the latter `exact`. `settings_below_usage` lists those below the gas used; `--check` rejects all but the exact ones, which it warns about.
 
 ## Consequences
 

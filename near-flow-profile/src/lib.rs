@@ -125,6 +125,18 @@ pub struct StepGas {
     pub forward_prebuilt: bool,
 }
 
+impl StepGas {
+    /// Awaited call `i`'s bound, if profiled.
+    pub fn call(&self, i: usize) -> Option<u64> {
+        self.calls.get(i).copied().flatten()
+    }
+
+    /// Detached call `i`'s bound, if profiled.
+    pub fn detached_call(&self, i: usize) -> Option<u64> {
+        self.detached.get(i).copied().flatten()
+    }
+}
+
 /// A list of bounds in which some items may be unprofiled: TOML has no null,
 /// so those are written as the string `"unprofiled"`, which no bound can be
 /// mistaken for.
@@ -182,6 +194,24 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// What [`Lockfile::load`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Loaded {
+    Missing,
+    /// A lockfile of another format version, which profiling replaces.
+    Replaced,
+    Current(Lockfile),
+}
+
+impl Loaded {
+    pub fn lockfile(self) -> Option<Lockfile> {
+        match self {
+            Loaded::Current(lock) => Some(lock),
+            Loaded::Missing | Loaded::Replaced => None,
+        }
+    }
+}
+
 const HEADER: &str =
     "# Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:\n\
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.\n\n";
@@ -192,13 +222,17 @@ impl Lockfile {
     }
 
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        // The version first: another version's fields may not parse.
+        let error = |message: String, other_version: bool| ParseError { message, other_version };
+        let full = match toml::from_str::<Lockfile>(text) {
+            Ok(lock) if lock.version == VERSION => return Ok(lock),
+            full => full,
+        };
+        // Another version's fields may not parse: its version says why.
         #[derive(Deserialize)]
         struct Version {
             #[serde(default)]
             version: u32,
         }
-        let error = |message: String, other_version: bool| ParseError { message, other_version };
         let version = toml::from_str::<Version>(text).map_err(|e| error(e.to_string(), false))?.version;
         if version != VERSION {
             return Err(error(
@@ -209,7 +243,23 @@ impl Lockfile {
                 true,
             ));
         }
-        toml::from_str(text).map_err(|e| error(e.to_string(), false))
+        full.map_err(|e| error(e.to_string(), false))
+    }
+
+    /// The lockfile at `path`. One of another format version is `Replaced`
+    /// (read as none) when `replace_other_version`: while profiling, which
+    /// regenerates it.
+    pub fn load(path: &std::path::Path, replace_other_version: bool) -> Result<Loaded, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::Missing),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        match Lockfile::parse(&text) {
+            Ok(lock) => Ok(Loaded::Current(lock)),
+            Err(e) if replace_other_version && e.is_other_version() => Ok(Loaded::Replaced),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     pub fn render(&self) -> String {
@@ -279,10 +329,8 @@ impl Lockfile {
                     step.forward_prebuilt = worst.prebuilt;
                 }
                 Measured::Call { index } => {
-                    {
-                        let b = bound(step.calls.get(index).copied().flatten());
-                        set_index(&mut step.calls, index, b)
-                    };
+                    let b = bound(step.call(index));
+                    set_index(&mut step.calls, index, b);
                     step.prebuilt.retain(|&i| i != index);
                     if worst.prebuilt {
                         step.prebuilt.push(index);
@@ -290,7 +338,7 @@ impl Lockfile {
                     }
                 }
                 Measured::Detached { index } => {
-                    let b = bound(step.detached.get(index).copied().flatten());
+                    let b = bound(step.detached_call(index));
                     set_index(&mut step.detached, index, b)
                 }
                 Measured::Code | Measured::Note | Measured::Reject | Measured::Wrap => {}
@@ -319,8 +367,8 @@ impl Lockfile {
                 Measured::Receipt => step.and_then(|s| s.receipt),
                 Measured::Finalize => step.and_then(|s| s.finalize),
                 Measured::Forward => step.and_then(|s| s.forward),
-                Measured::Call { index } => step.and_then(|s| s.calls.get(index).copied().flatten()),
-                Measured::Detached { index } => step.and_then(|s| s.detached.get(index).copied().flatten()),
+                Measured::Call { index } => step.and_then(|s| s.call(index)),
+                Measured::Detached { index } => step.and_then(|s| s.detached_call(index)),
                 Measured::Note => self.note,
                 Measured::Reject => self.reject,
                 Measured::Wrap => self.wrap,
@@ -330,7 +378,7 @@ impl Lockfile {
             match (bound, worst.setting) {
                 (None, _) => out.push(format!("{key}: used {gas} gas, and {FILE_NAME} has no bound for it")),
                 // An exact setting is its bound whatever was used: below
-                // the usage, it's a warning (`weak_settings`), which
+                // the usage, it's a warning (`settings_below_usage`), which
                 // profiling again wouldn't change.
                 (Some(b), _) if gas > b && !worst.exact => {
                     out.push(format!("{key}: used {gas} gas, over its bound of {b}"))
@@ -348,42 +396,38 @@ impl Lockfile {
     }
 }
 
-/// `exact_gas` settings below the gas their item used, for a warning: the
-/// item drew on its weight share of unused gas, which a transaction
-/// attaching exactly the budget doesn't leave. Exact means "whatever was
-/// profiled", so this is the developer's call: `.exact_gas(0)` is how a call
-/// says its gas is the caller's to attach.
-pub fn exact_settings_below_usage(observations: &[Observation]) -> Vec<String> {
-    worst(observations)
-        .into_iter()
-        .filter_map(|(key, worst)| {
-            let setting = worst.setting.filter(|&s| worst.exact && s < worst.gas)?;
-            Some(format!("{key}: `exact_gas` of {setting} is below the {} gas it used", worst.gas))
-        })
-        .collect()
+/// A gas setting below the gas its item used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BelowUsage {
+    pub message: String,
+    /// Every run's setting was an `exact_gas`: exact means "whatever was
+    /// profiled", so this is a warning only, the developer's call
+    /// (`.exact_gas(0)` is how a call says its gas is the caller's to
+    /// attach). Otherwise `--check` rejects it: a floor there has no effect,
+    /// and an `exact_gas` written on only some paths falls back to a floor
+    /// on the others.
+    pub exact: bool,
 }
 
-/// Gas settings below the gas actually used that `--check` rejects: a floor
-/// there has no effect, and an `exact_gas` written on only some paths falls
-/// back to a floor on the others.
-pub fn weak_settings(observations: &[Observation]) -> Vec<String> {
+/// Settings below the gas their item used. An exact one drew on its weight
+/// share of unused gas, which a transaction attaching exactly the budget
+/// doesn't leave.
+pub fn settings_below_usage(observations: &[Observation]) -> Vec<BelowUsage> {
     worst(observations)
         .into_iter()
         .filter_map(|(key, worst)| {
-            let setting = worst.setting?;
-            (setting < worst.gas && !worst.exact).then(|| {
-                if worst.any_exact {
-                    format!(
-                        "{key}: `exact_gas` of {setting}, on some runs, is below the {} gas a run used",
-                        worst.gas
-                    )
-                } else {
-                    format!(
-                        "{key}: `reserve_gas` of {setting} is below the {} gas it used, so it has no effect",
-                        worst.gas
-                    )
-                }
-            })
+            let setting = worst.setting.filter(|&s| s < worst.gas)?;
+            let gas = worst.gas;
+            let message = if worst.exact {
+                format!("{key}: `exact_gas` of {setting} is below the {gas} gas it used")
+            } else if worst.any_exact {
+                format!("{key}: `exact_gas` of {setting}, on some runs, is below the {gas} gas a run used")
+            } else {
+                format!(
+                    "{key}: `reserve_gas` of {setting} is below the {gas} gas it used, so it has no effect"
+                )
+            };
+            Some(BelowUsage { message, exact: worst.exact })
         })
         .collect()
 }
@@ -664,10 +708,11 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     // The receipt's own settings are known when it ends, on
                     // its own schedule tag. A receipt that panicked first has
                     // none: its settings are unknown, not absent.
+                    let exact = end.is_some_and(|t| t.number("exact") == 1);
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
-                        setting: end.and_then(|t| setting(t.number("setting"), t.number("exact") == 1)),
-                        exact: end.is_some_and(|t| t.number("exact") == 1),
+                        setting: end.and_then(|t| setting(t.number("setting"), exact)),
+                        exact,
                         settings_unknown: end.is_none(),
                         ..observation(tag.step, Measured::Receipt, r.code())
                     })
@@ -702,12 +747,10 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     }
                     if tag.number("forward") == 1 {
                         if let Some(child) = children.next() {
+                            let exact = tag.number("forward_exact") == 1;
                             out.push(Observation {
-                                setting: setting(
-                                    tag.number("forward_setting"),
-                                    tag.number("forward_exact") == 1,
-                                ),
-                                exact: tag.number("forward_exact") == 1,
+                                setting: setting(tag.number("forward_setting"), exact),
+                                exact,
                                 prebuilt: tag.number("forward_prebuilt") == 1,
                                 ..observation(tag.step, Measured::Forward, subtree(child))
                             });
@@ -1093,9 +1136,9 @@ mod tests {
         lock.apply(&got, Margin { percent: 20, min: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![Some(24), Some(0)]);
         assert!(lock.violations(&got).is_empty(), "{:?}", lock.violations(&got));
-        assert!(weak_settings(&got).is_empty());
-        let low = exact_settings_below_usage(&got);
-        assert!(low.len() == 1 && low[0].contains("`exact_gas` of 0 is below the 17000 gas"), "{low:?}");
+        let low = settings_below_usage(&got);
+        assert!(low.len() == 1 && low[0].exact, "{low:?}");
+        assert!(low[0].message.contains("`exact_gas` of 0 is below the 17000 gas"), "{low:?}");
     }
 
     /// TOML has no null: a call no test reached is written `"unprofiled"`,
@@ -1161,9 +1204,11 @@ mod tests {
         low_reserve.setting = Some(3);
         lock.apply(&[reserved, exact.clone(), low_reserve], Margin { percent: 20, min: 0 });
         assert_eq!(lock.step("f", 1).unwrap().calls, vec![Some(50), Some(5), Some(12)]);
-        assert!(weak_settings(std::slice::from_ref(&exact)).is_empty());
-        let low = exact_settings_below_usage(&[exact]);
-        assert!(low[0].contains("`exact_gas` of 5 is below the 10 gas it used"), "{low:?}");
+        let low = settings_below_usage(&[exact]);
+        assert!(
+            low[0].exact && low[0].message.contains("`exact_gas` of 5 is below the 10 gas it used"),
+            "{low:?}"
+        );
     }
 
     /// An exact setting sets a bound only when every run had it: a run without
@@ -1266,12 +1311,11 @@ mod tests {
         low.setting = Some(40);
         let mut high = obs("f", 2, Measured::Receipt, 50);
         high.setting = Some(60);
-        let weak = weak_settings(&[low, high]);
-        assert_eq!(weak.len(), 1, "{weak:?}");
+        let weak = settings_below_usage(&[low, high]);
+        assert!(weak.len() == 1 && !weak[0].exact, "{weak:?}");
         assert!(
-            weak[0].contains("step 1 call 0: `reserve_gas` of 40 is below the 50 gas it used"),
-            "{}",
-            weak[0]
+            weak[0].message.contains("step 1 call 0: `reserve_gas` of 40 is below the 50 gas it used"),
+            "{weak:?}"
         );
     }
 

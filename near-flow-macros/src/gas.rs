@@ -333,10 +333,10 @@ struct StepPlan {
     finalize: G,
     /// Per call; or, for `join_at_most`, one value repeated `N` times.
     /// `None` where no test profiled the call: its own settings apply.
-    calls: Vec<Option<G>>,
-    repeated: Option<(Count, Option<G>)>,
-    detached: Vec<Option<G>>,
-    forward: Option<G>,
+    calls: Vec<Option<u64>>,
+    repeated: Option<(Count, Option<u64>)>,
+    detached: Vec<Option<u64>>,
+    forward: Option<u64>,
     layout: u64,
 }
 
@@ -468,11 +468,8 @@ impl Plan {
             .iter()
             .map(|s| {
                 let finalize = s.finalize.tokens(names, render);
-                let bound = |g: &Option<G>| match g {
-                    Some(g) => {
-                        let g = g.tokens(names, render);
-                        quote!(::core::option::Option::Some(#g))
-                    }
+                let bound = |b: &Option<u64>| match b {
+                    Some(b) => quote!(::core::option::Option::Some(#b)),
                     None => quote!(::core::option::Option::None),
                 };
                 let calls = match &s.repeated {
@@ -720,12 +717,11 @@ impl<'a> Planner<'a> {
                     path.push(G::Times(count.clone(), Box::new(item.clone())));
                     path.push(G::times(detached as u64, item.clone()));
                 }
-                self.steps[a].repeated = Some((count, profiled.map(|_| item)));
+                self.steps[a].repeated = Some((count, profiled));
             }
             None => {
                 let count = self.call_count(a);
-                let profiled: Vec<Option<u64>> =
-                    (0..count).map(|i| there.and_then(|s| s.calls.get(i).copied().flatten())).collect();
+                let profiled: Vec<Option<u64>> = (0..count).map(|i| there.and_then(|s| s.call(i))).collect();
                 let items: Vec<G> = profiled.iter().map(|&b| G::bound(b, 0)).collect();
                 for i in 0..count {
                     path.push(G::Send(base + 1 + 2 * i));
@@ -742,7 +738,7 @@ impl<'a> Planner<'a> {
                     // receipt's unused gas, split evenly among its calls.
                     path.push(G::times((count + detached) as u64, G::Sum(shared)));
                 }
-                self.steps[a].calls = profiled.into_iter().map(|b| b.map(G::Lit)).collect();
+                self.steps[a].calls = profiled;
             }
         }
         self.steps[a].finalize = finalize;
@@ -757,7 +753,7 @@ impl<'a> Planner<'a> {
         n: Option<usize>,
         region: &Region,
         mode: Mode,
-    ) -> (G, Vec<Option<G>>, Option<G>) {
+    ) -> (G, Vec<Option<u64>>, Option<u64>) {
         let here = n.and_then(|n| self.profiled(n));
         let mut detached_sizes = Vec::new();
         let mut forward_sizes = Vec::new();
@@ -771,10 +767,9 @@ impl<'a> Planner<'a> {
         }
         let awaits: Vec<u16> = region.segments.iter().flat_map(|&s| self.edges[s].awaits.clone()).collect();
 
-        let measured_detached = here.map(|s| s.detached.as_slice()).unwrap_or_default();
-        let detached_count = measured_detached.len().max(detached_sizes.len());
+        let detached_count = here.map_or(0, |s| s.detached.len()).max(detached_sizes.len());
         let detached_bounds: Vec<Option<u64>> =
-            (0..detached_count).map(|i| measured_detached.get(i).copied().flatten()).collect();
+            (0..detached_count).map(|i| here.and_then(|s| s.detached_call(i))).collect();
         let detached_items: Vec<G> = detached_bounds.iter().map(|&b| G::bound(b, 0)).collect();
         let mut options = Vec::new();
         for a in awaits {
@@ -816,11 +811,7 @@ impl<'a> Planner<'a> {
             parts.push(G::Times(count, Box::new(iteration)));
         }
         parts.push(G::Max(options));
-        (
-            G::Sum(parts),
-            detached_bounds.into_iter().map(|b| b.map(G::Lit)).collect(),
-            forward_bound.map(G::Lit),
-        )
+        (G::Sum(parts), detached_bounds, forward_bound)
     }
 
     fn receipt(&mut self, mode: Mode, n: u16) -> G {
@@ -859,16 +850,15 @@ impl<'a> Planner<'a> {
     fn gaps(&self, n: usize) -> Vec<String> {
         let who = who(n);
         let Some(step) = self.profiled(n) else { return vec![format!("{who} (never profiled)")] };
-        let measured = |v: Option<u64>| v.is_some();
         let region = self.region(n, n, Mode::Flow, false);
         let mut out = Vec::new();
         // A receipt that always panics reverts whatever it spent: only the
         // finalizer after it, and the calls before it, need bounds.
         let panics = self.edges[n].panics;
-        if !measured(step.receipt) && !panics {
+        if step.receipt.is_none() && !panics {
             out.push(receipt_label(n));
         }
-        if n > 0 && !measured(step.finalize) {
+        if n > 0 && step.finalize.is_none() {
             out.push(format!("{who}'s finalizer"));
         }
         if self.edges[n].join_at_most.is_some() {
@@ -877,7 +867,7 @@ impl<'a> Planner<'a> {
             }
         } else {
             for i in 0..self.edges[n].calls.len() {
-                if !measured(step.calls.get(i).copied().flatten()) {
+                if step.call(i).is_none() {
                     out.push(format!("call {i} that {who} resumes from"));
                 }
             }
@@ -887,12 +877,12 @@ impl<'a> Planner<'a> {
         }
         let detached: usize = region.segments.iter().map(|&g| self.edges[g].detached.len()).sum();
         for i in 0..detached {
-            if !measured(step.detached.get(i).copied().flatten()) {
+            if step.detached_call(i).is_none() {
                 out.push(format!("{who}'s detached call {i}"));
             }
         }
         let forwards = region.segments.iter().any(|&g| !self.edges[g].forwards.is_empty());
-        if forwards && !measured(step.forward) {
+        if forwards && step.forward.is_none() {
             out.push(format!("{who}'s forwarded call"));
         }
         out

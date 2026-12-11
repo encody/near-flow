@@ -4,12 +4,12 @@
 //! one profiled.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
 use near_flow_profile::{
-    Lockfile, Margin, Observation, DEFAULT_MARGIN_PERCENT, DEFAULT_MIN_MARGIN, FILE_NAME, OUT_ENV,
+    Loaded, Lockfile, Margin, Observation, DEFAULT_MARGIN_PERCENT, DEFAULT_MIN_MARGIN, FILE_NAME, OUT_ENV,
 };
 
 const TGAS: f64 = 1e12;
@@ -94,23 +94,6 @@ fn metadata() -> Result<Metadata, String> {
         return Err(format!("`cargo metadata` failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("reading `cargo metadata` output: {e}"))
-}
-
-/// The lockfile at `path`, if any. One of another format version is
-/// `replace`d (as if there were none) when profiling, which regenerates it.
-fn load(path: &Path, replace: bool) -> Result<Option<Lockfile>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match Lockfile::parse(&text) {
-            Ok(lock) => Ok(Some(lock)),
-            Err(e) if replace && e.is_other_version() => {
-                eprintln!("note: {}: replacing a lockfile of another format version", path.display());
-                Ok(None)
-            }
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
 }
 
 /// How many times `profile` runs the tests at most: gas settings reach the
@@ -207,31 +190,31 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
             continue;
         };
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
-        let existing = load(&path, !args.check)?;
+        let loaded = Lockfile::load(&path, !args.check)?;
+        if loaded == Loaded::Replaced {
+            eprintln!("note: {}: replacing a lockfile of another format version", path.display());
+        }
+        // A lockfile of another version, replaced, is tracked already.
+        let created = loaded == Loaded::Missing;
+        let existing = loaded.lockfile();
         // A contract without flows only had its size recorded.
         if existing.is_none() && observations.iter().all(|o| o.measured == near_flow_profile::Measured::Code)
         {
             continue;
         }
-        let weak = near_flow_profile::weak_settings(&observations);
-        if tests_ok || args.check {
-            for w in near_flow_profile::exact_settings_below_usage(&observations) {
-                eprintln!("warning: {package}: {w}");
+        // `--check` rejects a setting below its usage unless it's exact.
+        for low in near_flow_profile::settings_below_usage(&observations) {
+            if args.check && !low.exact {
+                violations.push(format!("{package}: {}", low.message));
+            } else if tests_ok {
+                eprintln!("warning: {package}: {}", low.message);
             }
         }
         if args.check {
             let lock = existing.unwrap_or_else(Lockfile::new);
             violations.extend(lock.violations(&observations).into_iter().map(|v| format!("{package}: {v}")));
-            violations.extend(weak.into_iter().map(|w| format!("{package}: {w}")));
             continue;
         }
-        if tests_ok {
-            for w in weak {
-                eprintln!("warning: {package}: {w}");
-            }
-        }
-        // A lockfile of another version, replaced, is tracked already.
-        let created = !path.exists();
         let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
         let min = (args.min_margin * TGAS).round() as u64;
         let margin = Margin { percent: args.margin, min };
@@ -280,7 +263,7 @@ fn wasm_violations(meta: &Metadata, wasm: &[PathBuf]) -> Result<Vec<String>, Str
         };
         let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
         let bytes = std::fs::metadata(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?.len();
-        let lock = load(&path, false)?.unwrap_or_else(Lockfile::new);
+        let lock = Lockfile::load(&path, false)?.lockfile().unwrap_or_else(Lockfile::new);
         violations.extend(lock.code_violation(bytes).map(|v| format!("{}: {v}", package.name)));
     }
     Ok(violations)
