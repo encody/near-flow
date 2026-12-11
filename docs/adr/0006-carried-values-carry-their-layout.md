@@ -1,6 +1,6 @@
 # ADR 0006: Carried values carry their layout
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 0009](0009-no-locks.md) (no locks)
 - **Date:** 2026-12-04
 - **Amends:** [ADR 0005](0005-flow-compatibility-is-declared.md), "When to bump `schema_version`" and the deferred layout hash; [ADR 0003](0003-bounded-carried-locals.md), `MaxBorshSize`
 

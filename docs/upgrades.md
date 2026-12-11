@@ -13,12 +13,12 @@ Drain a contract's flows before deploying new code, with the primitives in
 Each flow in flight has a storage record with its latest step's block height; a flow with no
 progress for `stale_after_blocks` (500 by default) is *stuck*, which almost always means a bug
 in near-flow or the contract. It no longer holds up `is_complete`, but `assert_drained` still
-refuses it: `drain::stuck(..)` lists such flows and `drain::abandon(id, ..)` releases one's
-locks and stops it for good.
+refuses it: `drain::stuck(..)` lists such flows and `drain::abandon(id, ..)` stops one for
+good.
 
 A deploy that skips this has only the schema hash to protect flows in flight. It covers each
 flow's own code and step, the `#[flow(..)]` arguments and near-flow's encoding; a change to
-them makes the flow's continuations fail (locks released, the caller sees a failure) instead
+them makes the flow's continuations fail (the caller sees a failure) instead
 of running different code. Each `.await` also mixes in the layout of what it carries
 (`MaxBorshSize::BORSH_LAYOUT`: field and variant names and types, in order), so a carried
 type whose derived encoding changed is refused too, before it is decoded ([ADR 0006](adr/0006-carried-values-carry-their-layout.md)).

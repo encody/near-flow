@@ -196,7 +196,7 @@ pub mod defaults {
     pub const ENTRY: u64 = 10 * TGAS;
     /// One resume step's own work.
     pub const RESUME: u64 = 10 * TGAS;
-    /// A finalizer: reading the step's outcome and releasing locks.
+    /// A finalizer: reading the step's outcome and ending the flow.
     pub const FINALIZE: u64 = 8 * TGAS;
     /// near-flow's own code in `__flow_wrap`, `__flow_reject` and
     /// `__flow_note`, which never read the contract's state: about 0.1 Tgas

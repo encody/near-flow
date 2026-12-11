@@ -1,6 +1,6 @@
 # ADR 0001: near-flow — async/await cross-contract calls for NEAR
 
-- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (a receipt runs one flow)
+- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (a receipt runs one flow) and [ADR 0009](0009-no-locks.md) (no locks)
 - **Date:** 2026-11-17
 
 ## Status and context
@@ -430,6 +430,8 @@ If call A succeeds and a later call B reverts, undoing A may itself need a cross
 
 ### Locks
 
+*Removed by [ADR 0009](0009-no-locks.md): flows move what they work on out of shared state instead.*
+
 `Locks<K>` covers steps that need exclusive access across an `.await`, such as a pool being rebalanced: `self.pool_locks.acquire(&k)?` records the current flow id as the holder. Locks are released when the flow ends: by generated exit code on `Ok`, `Err` or `.forward()`, and by the finalizer when a step panics. A forwarded call therefore runs without the flow's locks; use `.await` if it needs them. Because locks are keyed by flow id in storage, release needs no type information and no handle in the flow's locals; `release(&k)` is available to free one early. Lock state lives in storage so other transactions can see it, which means storage staking applies; locks record `created_at` and accept an optional `expires_after` as a recovery backstop.
 
 ## Gas
@@ -509,7 +511,7 @@ near-flow: withdraw 4XqTm2…9bFz: failed: Err at src/lib.rs:64
 | --- | --- |
 | Entry | The flow's source location and the prepaid gas |
 | Resume | The `.await` it resumed from, the callee and method, whether the call committed, reverted or is unreadable, and the prepaid gas |
-| Inner finalizer | Nothing when it passes the outcome up; "step k panicked, locks released" when it catches a panic |
+| Inner finalizer | Nothing when it passes the outcome up; "step k panicked" when it catches a panic |
 | Outermost finalizer | The exit point: `Ok` or `Err` at a source location, or the step that panicked |
 | `__flow_wrap`, `__flow_reject` | Whether the forwarded call committed; the flow's failure |
 

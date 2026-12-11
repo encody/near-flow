@@ -136,7 +136,7 @@ out of profiling: `#[flow(unprofiled)]` on the flow, or
 `#[near_flow::flow(unprofiled)]` on the impl block ([ADR 0007](adr/0007-gas-settings-are-profiled.md)). Its receipts get
 `near_flow::config`'s defaults, its calls the gas their own settings ask for, and its
 resume steps share unused gas with the calls, as a hand-written callback does. Its
-finalizers keep fixed reservations, so locks are always released and a failure always
+finalizers keep fixed reservations, so a failure is always
 reported; but a resume step can run out of gas, which reverts it after the calls before
 it committed, without the compensation written in it. The entry checks only for the
 defaults; `#[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(200))]` raises that check
