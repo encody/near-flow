@@ -21,9 +21,9 @@
 //! An offer being taken or cancelled is off the book while its transfers
 //! run, so no other take or cancel can reach it: no lock is needed.
 //!
-//! **Gas.** A take needs about 27 Tgas, on top of what the taker's token
-//! keeps for its own `ft_transfer_call` (about 20 for the example token,
-//! which passes the rest on): a taker attaches about 50. Most of it is the
+//! **Gas.** A take needs about 22 Tgas, on top of what the taker's token
+//! keeps for its own `ft_transfer_call` (about 15 for the example token,
+//! which passes the rest on): a taker attaches about 40. Most of it is the
 //! protocol's fee for each receipt of the two transfers and their resumes.
 //! A make needs the same: `ft_on_transfer`'s entry checks the budget of its
 //! most expensive path, the take, before reading `msg`; what a make doesn't

@@ -432,6 +432,27 @@ pub fn settings_below_usage(observations: &[Observation]) -> Vec<BelowUsage> {
         .collect()
 }
 
+/// Contract-wide receipts (`__flow_note`, `__flow_reject`, `__flow_wrap`)
+/// that used more than near-flow's default for their contract's size
+/// ([`costs::defaults::shared`]), which contracts whose tests never create
+/// them are charged. One package's observations.
+pub fn defaults_exceeded(observations: &[Observation]) -> Vec<String> {
+    let code_size = observations.iter().filter(|o| o.measured == Measured::Code).map(|o| o.gas).max();
+    let default = costs::defaults::shared(code_size);
+    worst(observations)
+        .into_iter()
+        .filter(|(key, worst)| {
+            matches!(key.measured, Measured::Note | Measured::Reject | Measured::Wrap) && worst.gas > default
+        })
+        .map(|(key, worst)| {
+            format!(
+                "{key} used {} gas, more than near-flow's default of {default} for a contract of its size",
+                worst.gas
+            )
+        })
+        .collect()
+}
+
 /// Items before `index` that no test reached stay unprofiled.
 fn set_index(v: &mut Vec<Option<u64>>, index: usize, value: u64) {
     if v.len() <= index {
@@ -806,7 +827,7 @@ mod rpc {
             .unwrap_or_else(|e| panic!("near-flow-profile: reading the protocol config: {e}"));
         let mismatch = |what: &str| {
             format!(
-                "near-flow-profile: the sandbox (protocol version {}) charges another {what} than near-flow knows \
+                "near-flow-profile: the sandbox (protocol version {}) has another {what} than near-flow knows \
                  (protocol version 88): update `near_flow_profile::fees`",
                 config.protocol_version
             )
@@ -851,9 +872,13 @@ mod rpc {
             ("`write_memory_byte`", ext.write_memory_byte, WRITE_MEMORY_BYTE),
             ("`log_byte`", ext.log_byte, LOG_BYTE),
             ("`utf8_decoding_byte`", ext.utf8_decoding_byte, UTF8_DECODING_BYTE),
+            ("`contract_loading_base`", ext.contract_loading_base, CONTRACT_LOADING_BASE),
+            ("`contract_loading_bytes`", ext.contract_loading_bytes, CONTRACT_LOADING_BYTE),
         ] {
             assert_eq!(charged.as_gas(), known, "{}", mismatch(what));
         }
+        let limits = &config.runtime_config.wasm_config.limit_config;
+        assert_eq!(limits.max_contract_size, MAX_CONTRACT_SIZE, "{}", mismatch("`max_contract_size`"));
     }
 
     /// How many times [`receipts`] asks the node for a transaction's status:
@@ -1295,6 +1320,27 @@ mod tests {
         let m = Margin { percent: 20, min: 1_000 };
         assert_eq!(m.bound(2_000), 3_000, "20% of 2000 is below the minimum");
         assert_eq!(m.bound(10_000), 12_000);
+    }
+
+    #[test]
+    fn the_shared_receipts_default_scales_with_the_code() {
+        use costs::defaults::{shared, SHARED_CODE};
+        use fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
+        assert_eq!(shared(Some(1000)), SHARED_CODE + CONTRACT_LOADING_BASE + 1000 * CONTRACT_LOADING_BYTE);
+        // Unknown: the largest contract the protocol allows.
+        assert_eq!(shared(None), shared(Some(MAX_CONTRACT_SIZE)));
+    }
+
+    #[test]
+    fn shared_receipts_above_their_default_are_near_flows_to_fix() {
+        let default = costs::defaults::shared(Some(1000));
+        let code = obs("", 0, Measured::Code, 1000);
+        assert!(defaults_exceeded(&[code.clone(), obs("", 0, Measured::Note, default)]).is_empty());
+        let over = defaults_exceeded(&[code, obs("", 0, Measured::Reject, default + 1)]);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].contains("more than near-flow's default"), "{}", over[0]);
+        // Without a recorded size, the default is for the largest contract.
+        assert!(defaults_exceeded(&[obs("", 0, Measured::Wrap, default + 1)]).is_empty());
     }
 
     #[test]

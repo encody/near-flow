@@ -1640,14 +1640,14 @@ mod tests {
 
     #[test]
     fn rejects_flows_over_the_gas_cap() {
-        let awaits = (0..46).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let awaits = (0..45).map(|_| quote! { let _ = X::at(&t).go().await; });
         let err = expand_err(quote! { #(#awaits)* Ok(a) });
         assert!(
             err.contains("more than the 1000.0 Tgas prepaid gas limit")
-                && err.contains("it needs 1019.3 Tgas"),
+                && err.contains("it needs 1001.2 Tgas"),
             "{err}"
         );
-        let awaits = (0..45).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let awaits = (0..44).map(|_| quote! { let _ = X::at(&t).go().await; });
         assert_eq!(expand_err(quote! { #(#awaits)* Ok(a) }), "");
     }
 

@@ -48,6 +48,12 @@ pub mod fees {
     /// Logging a byte, or panicking with it: its UTF-8 check and the log.
     pub const LOG_BYTE: u64 = 13_198_791;
     pub const UTF8_DECODING_BYTE: u64 = 291_580_479;
+    /// Loading the contract's Wasm, which every receipt that runs its code
+    /// pays: a base and per byte of the code.
+    pub const CONTRACT_LOADING_BASE: u64 = 35_445_963;
+    pub const CONTRACT_LOADING_BYTE: u64 = 1_089_295;
+    /// The protocol's `max_contract_size`, 4 MiB.
+    pub const MAX_CONTRACT_SIZE: u64 = 4 * 1024 * 1024;
 
     /// Creating a function-call receipt with `bytes` of method name and
     /// arguments, on the creator's own account or another's.
@@ -192,11 +198,22 @@ pub mod defaults {
     pub const RESUME: u64 = 10 * TGAS;
     /// A finalizer: reading the step's outcome and releasing locks.
     pub const FINALIZE: u64 = 8 * TGAS;
-    /// `__flow_wrap`, `__flow_reject` and `__flow_note`, but the lines they
-    /// log, which are priced by size.
-    pub const WRAP: u64 = 3 * TGAS;
-    pub const REJECT: u64 = 3 * TGAS;
-    pub const NOTE: u64 = 3 * TGAS;
+    /// near-flow's own code in `__flow_wrap`, `__flow_reject` and
+    /// `__flow_note`, which never read the contract's state: about 0.1 Tgas
+    /// each on near-flow's probe, without loading the contract.
+    pub const SHARED_CODE: u64 = TGAS / 4;
+
+    /// `__flow_wrap`, `__flow_reject` or `__flow_note` in a contract whose
+    /// Wasm is `code_size` bytes (the largest the protocol allows, if
+    /// unknown), for a contract whose tests never create it: its code and
+    /// loading the contract, but the lines it logs, which are priced by size.
+    pub const fn shared(code_size: Option<u64>) -> u64 {
+        let size = match code_size {
+            Some(size) => size,
+            None => super::fees::MAX_CONTRACT_SIZE,
+        };
+        SHARED_CODE + super::fees::CONTRACT_LOADING_BASE + size * super::fees::CONTRACT_LOADING_BYTE
+    }
 
     /// The size caps' defaults, in bytes: a call's result and arguments, and
     /// a continuation.

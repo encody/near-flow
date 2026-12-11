@@ -38,8 +38,7 @@ use crate::call_sites::CallSite;
 use crate::lower::{Edges, LoopInfo};
 
 use near_flow_profile::costs::defaults::{
-    ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, NOTE as NOTE_GAS, REJECT as REJECT_GAS,
-    RESUME as RESUME_GAS, WRAP as WRAP_GAS,
+    shared as shared_default, ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, RESUME as RESUME_GAS,
 };
 
 /// Method name and argument bytes of the receipts near-flow creates, for
@@ -57,8 +56,9 @@ const CALL_FEE: u64 = fees::receipt(false, METHOD_BYTES);
 
 /// The contract-wide receipts' static gas: their code, profiled from any
 /// test that creates them (`flow-gas.lock`'s `note`, `reject` and `wrap`) or
-/// near-flow's defaults, and the longest line each logs, by size. Their code
-/// is near-flow's, the same in every contract, so a default isn't a gap.
+/// near-flow's default for the contract's profiled code size, and the
+/// longest line each logs, by size. Their code is near-flow's, the same in
+/// every contract, so a default isn't a gap.
 #[derive(Clone, Copy, Debug)]
 pub struct Shared {
     pub note: u64,
@@ -69,11 +69,12 @@ pub struct Shared {
 impl Shared {
     pub fn from_lock(lock: &Lockfile) -> Shared {
         const LINE: u64 = MAX_LINE as u64 * prices::LINE_BYTE;
+        let default = shared_default(lock.code_size);
         Shared {
-            note: lock.note.unwrap_or(NOTE_GAS) + LINE,
+            note: lock.note.unwrap_or(default) + LINE,
             // Logged, then panicked with.
-            reject: lock.reject.unwrap_or(REJECT_GAS) + 2 * LINE,
-            wrap: lock.wrap.unwrap_or(WRAP_GAS) + LINE,
+            reject: lock.reject.unwrap_or(default) + 2 * LINE,
+            wrap: lock.wrap.unwrap_or(default) + LINE,
         }
     }
 

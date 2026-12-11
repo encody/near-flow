@@ -181,6 +181,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
     }
 
     let mut violations = Vec::new();
+    let mut defaults_exceeded = Vec::new();
     let mut changed = false;
     let mut created_any = Vec::new();
     for (package, observations) in by_package {
@@ -202,6 +203,11 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         {
             continue;
         }
+        defaults_exceeded.extend(
+            near_flow_profile::defaults_exceeded(&observations)
+                .into_iter()
+                .map(|v| format!("{package}: {v}")),
+        );
         // `--check` rejects a setting below its usage unless it's exact.
         for low in near_flow_profile::settings_below_usage(&observations) {
             if args.check && !low.exact {
@@ -238,6 +244,14 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         }
     }
 
+    // near-flow's own defaults are wrong, whatever the contract does.
+    if !defaults_exceeded.is_empty() {
+        return Err(format!(
+            "near-flow's defaults are too low; please report this at \
+             https://github.com/encody/near-flow/issues:\n  {}",
+            defaults_exceeded.join("\n  ")
+        ));
+    }
     if !violations.is_empty() {
         return Err(format!(
             "{} problem(s): rerun without `--check` to update {FILE_NAME}, and raise `reserve_gas` settings \
