@@ -872,15 +872,15 @@ mod rpc {
         // A sandbox node under load (several in parallel, one per test) can
         // turn a status query down ("unable to fulfill the query request"):
         // ask again a few times before failing the test.
-        let mut attempt = 1;
+        let mut attempt = 0;
         let response = loop {
             match worker.tx_status(tx.clone(), TxExecutionStatus::Final).await {
                 Ok(response) => break response,
-                Err(e) if attempt == RPC_ATTEMPTS => {
-                    panic!("near-flow-profile: reading the transaction's receipts ({attempt} attempts): {e}")
+                Err(e) if attempt + 1 == RPC_ATTEMPTS => {
+                    panic!("near-flow-profile: reading the transaction's receipts ({RPC_ATTEMPTS} attempts): {e}")
                 }
                 Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_millis((1 << (attempt - 1)) * 200)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis((1 << attempt) * 200)).await;
                     attempt += 1;
                 }
             }
