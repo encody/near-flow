@@ -21,6 +21,41 @@ the static gas set there, so their measured gas is reserved as a share of the re
 unused gas, which near-flow's own receipts don't take. They have no gas settings: set gas
 on near-sdk's builder.
 
+## Reading a budget
+
+In native builds, every entry also records what its budget is made of: each receipt on
+the most expensive path, its finalizer, the calls it makes, the fees for creating
+receipts, and every size it charges. `FlowRun::budget()` returns it from a `FlowTester` run,
+and printing it gives a table:
+
+```rust
+let run = t.start(|c| c.ft_on_transfer(bob(), U128(50), take_msg(0).try_into().unwrap()));
+eprintln!("{}", run.budget());
+```
+
+```text
+flow `ft_on_transfer` (near-flow-example-swap): 41.081 Tgas of prepaid gas
+  the entry receipt                                          38.998 Tgas
+    its code, profiled                                        2.003 Tgas
+    reading the state's length                                0.057 Tgas
+    loading and saving the state, with headroom               0.057 Tgas
+    decoding the parameters, at their bound of 24716 bytes   18.389 Tgas
+    awaiting into step 1                                     18.493 Tgas
+      its finalizer, profiled                                 0.689 Tgas
+      its finalizer passing the outcome on                    0.041 Tgas
+      creating its resume receipt and finalizer               2.466 Tgas
+      sending its continuation                                0.126 Tgas
+      call 0's arguments and result                           0.638 Tgas
+      ...
+  `__flow_reject`, if the flow fails                          2.084 Tgas
+```
+
+Each line's terms follow it, indented, and add up to it. Where the flow can continue in
+several ways, the breakdown follows the most expensive, as the budget does. A wasm entry
+charges the parameters at their length; a native test that calls the method directly
+charges them at their bound, so a native budget can be larger than the one on chain. The
+breakdown says which.
+
 ## Profiling: `flow-gas.lock`
 
 The measurements live in `flow-gas.lock` beside the contract's `Cargo.toml`, written by

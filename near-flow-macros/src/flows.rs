@@ -931,6 +931,8 @@ fn expand_flow(
     let sizes = gas.sizes();
     let costs = format_ident!("__flow_costs");
     let runtime_budget = gas.runtime_budget(&names, &costs);
+    let breakdown = gas.breakdown();
+    let entry_at = names.receipt_at(0);
     // The `.await`s in the entry's receipt (step 0 and the segments it
     // joins into) outside loops: each checks the budget with its calls'
     // arguments as sent, so the check before step 0 leaves them out.
@@ -1184,6 +1186,17 @@ fn expand_flow(
             if __flow_entry {
                 let (mut __flow_sizes, __flow_costs) = __flow_plan();
                 let __flow_with_args = __flow_budget(&__flow_costs);
+                // In native builds, what the budget is made of (`near_flow::budget`).
+                #[cfg(not(target_arch = "wasm32"))]
+                ::near_flow::__private::budget::record(
+                    ::core::env!("CARGO_PKG_NAME"),
+                    Self::#meta_const.name,
+                    #breakdown,
+                    &__flow_sizes,
+                    __flow_costs[Self::#entry_at],
+                    __flow_with_args,
+                    __flow_entry_len.is_some(),
+                );
                 #without_args
                 let __flow_need = __flow_budget(&Self::#costs_fn(&__flow_sizes));
                 ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_with_args);

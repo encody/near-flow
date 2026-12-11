@@ -14,6 +14,8 @@ pub use near_sdk;
 pub use serde;
 pub use serde_json;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::budget;
 pub use crate::call::Pending;
 use crate::call::{Awaitable, Forwarded};
 use crate::config;

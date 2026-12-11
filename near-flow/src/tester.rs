@@ -234,6 +234,8 @@ struct Run<C> {
     flow: &'static str,
     handle: FlowHandle<C>,
     state: RunState,
+    /// What its entry planned the budget to be.
+    budget: Option<crate::budget::Budget>,
 }
 
 enum RunState {
@@ -305,6 +307,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
     fn record<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> (Option<R>, Option<FlowRun<C>>) {
         let _active = Activate::new();
         RECORDING.with(|r| r.borrow_mut().take());
+        crate::budget::take_last();
         let out = {
             let mut inner = self.inner.borrow_mut();
             let snapshot = borsh::to_vec(&inner.contract).expect("near-flow: contract state must serialize");
@@ -335,7 +338,8 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
                 .downcast::<FlowHandle<C>>()
                 .expect("near-flow: a flow of another contract type was started inside the tester");
             let mut inner = self.inner.borrow_mut();
-            inner.runs.push(Run { flow: s.flow, handle, state: s.state });
+            let budget = crate::budget::take_last();
+            inner.runs.push(Run { flow: s.flow, handle, state: s.state, budget });
             let id = inner.runs.len() - 1;
             inner.trace.push(format!("{} #{id}: {}", s.flow, s.line));
             FlowRun { inner: Rc::clone(&self.inner), id }
@@ -640,6 +644,13 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
 
     pub fn is_failed(&self) -> bool {
         matches!(self.outcome(), RunOutcome::Failed(_))
+    }
+
+    /// What the budget its entry checked is made of
+    /// ([`near_flow::budget`](crate::budget)): print it to see which receipts,
+    /// calls, fees and sizes a flow's prepaid gas pays for.
+    pub fn budget(&self) -> crate::budget::Budget {
+        self.inner.borrow().runs[self.id].budget.clone().expect("near-flow: every entry records its budget")
     }
 
     /// The flow's return value, if it finished successfully.

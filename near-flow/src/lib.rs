@@ -73,6 +73,9 @@ pub const FORMAT_VERSION: u32 = near_flow_macros::format_version!();
 /// Gas, deposit and size defaults used by generated code.
 pub mod config;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod budget;
+
 pub use __private::RawResult;
 
 /// One yoctoNEAR, the deposit that NEP-141 `ft_transfer` requires.
