@@ -3,7 +3,7 @@
 
 use near_flow::{FlowRun, FlowTester, Unreadable};
 use near_flow_example_fungible_token::Token;
-use near_flow_ext_standards::ft::FungibleTokenMetadata;
+use near_flow_ext_nep::ft::FungibleTokenMetadata;
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;

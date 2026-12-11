@@ -29,7 +29,7 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   `.deposit(..)`, `.reserve_gas(..)`, `.exact_gas(..)` and `.gas_weight(..)` after the method; they are applied with
   near-sdk's `with_*` setters, and arguments are encoded by near-sdk's generated method.
   Results decode as JSON unless the method has `#[result_serializer(borsh)]`.
-  `near-flow-ext-standards` has these interfaces for NEAR's token standards
+  `near-flow-ext-nep` has these interfaces for NEAR's token standards
   (`ft::ext_ft_core`, `nft::ext_nft_core`, `mt::ext_mt_core`,
   `storage::ext_storage_management`, ..), with every argument and result bounded, and
   `near-flow-ext-mpc-signer` one for the MPC signer (`ext_mpc_signer`).

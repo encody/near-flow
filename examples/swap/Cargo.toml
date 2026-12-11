@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 near-sdk = { workspace = true, features = ["wee_alloc"] }
 near-flow.workspace = true
-near-flow-ext-standards.workspace = true
+near-flow-ext-nep.workspace = true
 
 [dev-dependencies]
 near-sdk = { workspace = true, features = ["unit-testing"] }

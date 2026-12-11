@@ -1977,7 +1977,7 @@ name = "near-flow-example-exchange"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-ext-standards",
+ "near-flow-ext-nep",
  "near-sdk",
 ]
 
@@ -1986,7 +1986,7 @@ name = "near-flow-example-fungible-token"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-ext-standards",
+ "near-flow-ext-nep",
  "near-sdk",
 ]
 
@@ -2025,7 +2025,7 @@ name = "near-flow-example-swap"
 version = "0.1.0"
 dependencies = [
  "near-flow",
- "near-flow-ext-standards",
+ "near-flow-ext-nep",
  "near-sdk",
 ]
 
@@ -2038,7 +2038,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "near-flow-ext-standards"
+name = "near-flow-ext-nep"
 version = "0.1.0"
 dependencies = [
  "near-flow",
