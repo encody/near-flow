@@ -5,27 +5,21 @@ benchmarks by hand, and mistakes caught before deployment.**
 
 ## The problem
 
-On NEAR, a contract that calls another contract can't wait for the answer. The call runs in
-a later receipt, and its result arrives in yet another one: a callback, which starts from
-scratch. So every cross-contract operation is split by hand into an entry method and one
-callback per call. Every value the callback needs is threaded through its arguments. Every
-callback gets a static gas figure that someone measured, or guessed. And the recovery logic
-lives far from the call it recovers from.
-
-That code is where the bugs are: a callback that forgets to refund, a value threaded wrongly,
-a gas constant that was enough until the state grew, a failure that reverts the very refund it
-just made. It is also the code auditors spend their time on.
+A NEAR contract can't wait for another contract's answer: the result arrives in a separate
+callback receipt. So each cross-contract operation is hand-split into an entry method and a
+callback per call, with state threaded through arguments, a static gas constant per callback,
+and recovery logic far from the call it recovers from. That code is where the bugs are, and
+where audits spend their time.
 
 ## The solution
 
-near-flow lets you write the operation as one `async fn`, with `.await` at each call. The
-macro splits it into receipts, carries the locals across each `.await`, and generates the
-callbacks. The recovery for a failed call is the `else` branch right under it.
+Write the operation as one `async fn`. The macro splits it at each `.await`, carries the
+locals across, and generates the callbacks.
 
 A withdrawal: debit the user, send the tokens, refund if the transfer reverts.
 
-**Before: near-sdk.** The callback is a separate method, the state it needs travels as
-arguments, its gas is a guess, and it can't fail without also undoing its refund:
+**Before: near-sdk.** Two methods, state re-sent as arguments, a guessed gas constant, and
+the callback can't fail without reverting its own refund:
 
 ```rust
 #[near]
@@ -58,7 +52,7 @@ impl Exchange {
 }
 ```
 
-**After: near-flow.** One function, read top to bottom:
+**After: near-flow.**
 
 ```rust
 #[near_flow::flow]
@@ -84,48 +78,27 @@ impl Exchange {
 
 ## Why near-flow
 
-### Less code, and simpler code to audit
-
-A flow is the operation as you'd describe it: call, check, recover, continue. No callback
-methods, no state threaded through arguments, no `env::promise_result`, no static gas
-constants. The recovery for each call sits directly under it, with the values it needs still
-in scope, so a reviewer checks one function top to bottom instead of following a chain
-across methods. Fewer lines means a cheaper audit, and a simpler shape leaves less room for
-bugs.
-
-### No gas benchmarks by hand
-
-`cargo near-flow profile` runs your sandbox tests and measures the gas every receipt and call
-in every flow uses. It writes them, with a safety margin, to `flow-gas.lock`. The macro reads
-that file at build time and gives each flow a budget covering its most expensive path. The
-entry method checks the budget before anything runs, so a transaction with too little gas fails
-up front instead of stopping halfway through. When the code changes, you re-run the profiler;
-`--check` keeps the lockfile honest in CI.
-
-### Mistakes caught before they reach the chain
-
-near-flow turns runtime surprises into build errors:
-
-- **Every call path is tested, or it doesn't build.** A wasm build fails if any receipt or
-  call a flow can make was never reached by a test, or if a flow's code changed since it was
-  profiled. Untested paths can't ship by accident.
-- **Sizes are bounded.** Values carried across an `.await` need a maximum size
-  (`BoundedVec`, `BoundedString`, `#[derive(MaxBorshSize)]`), and the compiler checks that
-  they fit. Parameters, call arguments and results are capped too. The budget charges every
-  size at its bound, so an input larger than the tests used can't push a flow past its gas.
-- **Loops are bounded.** A loop that awaits must say how many times it may run
-  (`#[max_iterations(N)]`), or it doesn't compile.
-- **Failures can't be ignored.** Every awaited call returns a result that says whether the
-  callee reverted, and leaving it unchecked is a warning.
-- **Locks always release.** A flow's locks are released however it ends, including a panic.
-- **Upgrades are safe.** Flows in flight can be drained before a deploy, and a flow whose
-  code changed refuses to resume from old state rather than run the wrong code.
+- **Less code to audit.** No callbacks, no `env::promise_result`, no threaded state, no gas
+  constants. Each call's recovery sits directly under it, so a flow reads top to bottom.
+- **No manual gas benchmarks.** `cargo near-flow profile` measures every receipt and call from
+  your sandbox tests into `flow-gas.lock`. Each flow gets a budget for its most expensive path,
+  checked at entry, so an underfunded transaction fails before anything commits. `--check`
+  guards it in CI.
+- **Errors at build time, not on chain:**
+  - a wasm build fails if any receipt or call a flow can make was never reached by a test, or
+    its code changed since it was profiled;
+  - values carried across an `.await` have size bounds the compiler checks, and the budget
+    charges parameters, arguments and results at their bounds;
+  - a loop that awaits needs `#[max_iterations(N)]`;
+  - every awaited result says whether the callee reverted, and is `#[must_use]`;
+  - locks release however a flow ends, and drains and schema hashes keep upgrades from resuming
+    old flows with new code.
 
 ## Getting started
 
 ### Install
 
-near-flow isn't on crates.io yet:
+Not on crates.io yet:
 
 ```toml
 [dependencies]
@@ -141,67 +114,30 @@ near-flow = { git = "https://github.com/encody/near-flow", features = ["tester"]
 cargo install --git https://github.com/encody/near-flow cargo-near-flow
 ```
 
-### A flow
+### Write a flow
 
-Put `#[near_flow::flow]` above `#[near]` on the impl block, `use near_flow::prelude::*`, and
-make a method `async`. Each `.await` on a call resolves to
-`Result<Result<T, Unreadable>, Reverted>`: the outer `Err` means the callee reverted, the
-inner one that its result didn't decode. Methods that aren't `async` are plain near-sdk
-methods, untouched, so you can adopt near-flow one method at a time.
+- Put `#[near_flow::flow]` above `#[near]` on the impl block, `use near_flow::prelude::*`, and
+  make a method `async`. Methods that aren't `async` stay plain near-sdk methods, so adoption
+  can be one method at a time.
+- Declare interfaces with `#[near_flow::ext(ext_ft)]` in place of `#[ext_contract(ext_ft)]`,
+  and `.await` calls made with `ext_ft::ext_awaitable(account)`.
+  [`near-flow-standards`](near-flow-standards) ships them for NEP-141, 145, 171 and 245.
+- An awaited call is `Result<Result<T, Unreadable>, Reverted>`. Recover in a `let ... else` or
+  `match` on it; that code commits with its step. A panic reverts only its own step.
+- `join!(a, b)` and `join_at_most::<N, _>(calls)` run calls in parallel; `Locks` guard state
+  across `.await`s; `call.forward()` is a tail call and `call.detach()` fire-and-forget.
 
-Beyond a single call: `join!(a, b).await` runs calls in parallel, `join_at_most::<N, _>(calls)`
-a bounded list of them, `#[max_iterations(N)]` bounds a loop that awaits, `call.forward()` is
-a tail call and `call.detach()` fire-and-forget. See [the guide](docs/guide.md).
-
-### Compensation and locks
-
-A panic reverts only the step that panicked. Compensation goes in a `let ... else` or `match`
-on the `.await` and commits with that step; there is no compensation primitive. `Err` from
-the first step reverts the transaction; from a later step, the step commits and then the
-flow fails.
-
-`Locks` guard state while a flow is in flight, and are released when the flow ends however
-it ends:
-
-```rust
-pub async fn audit(&mut self, token: AccountId) -> Result<U128, AuditError> {
-    self.audits.acquire(&token).map_err(|_| AuditError::Busy)?;  // one audit per token at a time
-    let held = ext_ft::ext_awaitable(token).ft_balance_of(env::current_account_id()).await??;
-    Ok(held)
-}
-```
-
-### Typed interfaces
-
-`#[near_flow::ext(ext_ft)]` replaces near-sdk's `#[ext_contract(ext_ft)]` and expands to it.
-`ext_ft::ext(..)` is still near-sdk's builder; `ext_ft::ext_awaitable(account)` is the typed
-one that you `.await`:
-
-```rust
-#[near_flow::ext(ext_ft)]
-trait FungibleToken {
-    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
-    fn ft_balance_of(&self, account_id: AccountId) -> U128;
-}
-```
-
-[`near-flow-standards`](near-flow-standards) has bounded interfaces for NEP-141, 145, 171 and
-245; [`near-flow-mpc-signer`](near-flow-mpc-signer) one for NEAR's MPC signer.
-
-### Profiling gas
+### Profile gas
 
 ```bash
 cargo near-flow profile            # run the tests, write flow-gas.lock beside each contract
 cargo near-flow profile --check    # in CI: write nothing, fail if anything outgrew its bound
 ```
 
-Your sandbox tests cooperate in two lines: build the contracts with
-`--features near-flow/profile` when `near_flow_profile::profiling()` is true, and pass each
-transaction's result to `near_flow_profile::record` (see
-[`examples/sandbox-tests`](examples/sandbox-tests)). Where the tests can't see the worst case,
-such as a callee that differs from the one they use, `.reserve_gas(g)` and `.exact_gas(g)`
-adjust a call; `#[flow(unprofiled)]` opts out a flow that no test can reach. See
-[docs/gas.md](docs/gas.md).
+Sandbox tests opt in with two changes: build contracts with `--features near-flow/profile` when
+`near_flow_profile::profiling()`, and pass each transaction result to
+`near_flow_profile::record` ([example](examples/sandbox-tests)). For worst cases tests can't
+reach, use `.reserve_gas(g)` / `.exact_gas(g)`; to opt a flow out, `#[flow(unprofiled)]`.
 
 ## Crates
 
