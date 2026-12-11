@@ -178,11 +178,12 @@ impl Count {
         }
     }
 
-    /// A constant's value isn't known here: count it as 1, a lower bound.
-    fn lower_bound(&self) -> u64 {
+    /// Its value, counting a constant's, which isn't known here, as
+    /// `constant`: 1 for a lower bound.
+    fn counting(&self, constant: u64) -> u64 {
         match self {
             Count::Lit(n) => *n,
-            Count::Expr(_) => 1,
+            Count::Expr(_) => constant,
         }
     }
 }
@@ -236,23 +237,18 @@ impl G {
         G::Times(Count::Lit(n), Box::new(g))
     }
 
-    /// Whether a loop bound in it is a constant expression, which
-    /// [`G::eval`] counts as 1.
-    fn has_expr_bound(&self) -> bool {
-        match self {
-            G::Sum(v) | G::Max(v) => v.iter().any(G::has_expr_bound),
-            G::Times(c, g) => matches!(c, Count::Expr(_)) || g.has_expr_bound(),
-            G::Lit(_) | G::Receipt(..) | G::Loop(_) | G::Send(_) | G::Recv(_) => false,
-        }
+    /// A lower bound of the compiled value, counting constant bounds as 1.
+    fn eval(&self, n: &Numbers) -> u64 {
+        self.eval_counting(n, 1)
     }
 
-    /// A lower bound of the compiled value.
-    fn eval(&self, n: &Numbers) -> u64 {
+    /// Its value with sizes as zero and constant bounds as `constant`.
+    fn eval_counting(&self, n: &Numbers, constant: u64) -> u64 {
         match self {
             G::Lit(v) => *v,
-            G::Sum(v) => v.iter().fold(0u64, |a, g| a.saturating_add(g.eval(n))),
-            G::Max(v) => v.iter().map(|g| g.eval(n)).max().unwrap_or(0),
-            G::Times(c, g) => c.lower_bound().saturating_mul(g.eval(n)),
+            G::Sum(v) => v.iter().fold(0u64, |a, g| a.saturating_add(g.eval_counting(n, constant))),
+            G::Max(v) => v.iter().map(|g| g.eval_counting(n, constant)).max().unwrap_or(0),
+            G::Times(c, g) => c.counting(constant).saturating_mul(g.eval_counting(n, constant)),
             G::Receipt(mode, s) => n.receipts[&(*mode, *s)],
             G::Loop(l) => n.loops[l],
             G::Send(_) | G::Recv(_) => 0,
@@ -402,11 +398,31 @@ impl Plan {
     /// "at least 35.8 Tgas before sizes".
     pub fn min_budget_shown(&self) -> String {
         let mut shown = format!("at least {} before sizes", tgas(self.min_budget()));
-        // A loop bound written as a constant expression, counted as 1.
-        if self.receipts.values().chain(self.loops.values()).any(G::has_expr_bound) {
-            shown.push_str(", counting loop bounds written as constants as 1");
+        if self.counts_constant_bounds() {
+            shown.push_str(", counting bounds written as constants as 1");
         }
         shown
+    }
+
+    /// Whether a bound written as a constant expression (`max_iterations`,
+    /// `join_at_most`), which
+    /// [`Plan::min_budget`] counts as 1, changes it: counted as 2, the entry
+    /// costs more.
+    pub fn counts_constant_bounds(&self) -> bool {
+        let mut n = Numbers::default();
+        for key in &self.order {
+            match *key {
+                Key::Receipt(mode, s) => {
+                    let value = self.receipts[&(mode, s)].eval_counting(&n, 2);
+                    n.receipts.insert((mode, s), value);
+                }
+                Key::Loop(l) => {
+                    let value = self.loops[&l].eval_counting(&n, 2);
+                    n.loops.insert(l, value);
+                }
+            }
+        }
+        n.receipts[&(Mode::Flow, 0)] > self.numbers.receipts[&(Mode::Flow, 0)]
     }
 
     /// `const` items for every receipt's and loop iteration's cost with

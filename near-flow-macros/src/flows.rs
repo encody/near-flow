@@ -988,18 +988,28 @@ fn expand_flow(
             },
         )
     };
-    // The budget depends on loop bounds only the compiler knows (constant
+    // The budget depends on bounds only the compiler knows (constant
     // expressions): a deprecated item the compiler picks only when its
     // condition holds.
     let mut checks = TokenStream::new();
-    let mut known = gas.min_budget_shown();
-    if flow_opts.min_prepaid_gas.is_some() {
-        known.push_str("; its `min_prepaid_gas` may be more");
+    // The figure the macro knows, and what the compiler adds to it.
+    let mut rest = vec!["sizes"];
+    if gas.counts_constant_bounds() {
+        rest.push("those bounds");
     }
+    if flow_opts.min_prepaid_gas.is_some() {
+        rest.push("its `min_prepaid_gas`");
+    }
+    let rest = match rest.as_slice() {
+        [one] => one.to_string(),
+        [init @ .., last] => format!("{} or {last}", init.join(", ")),
+        [] => unreachable!(),
+    };
     let budget_note = format!(
         "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
-         a calling contract little room: {known}",
+         a calling contract little room: {}; {rest} make up the rest",
         args.warn_prepaid_gas_above.1,
+        gas.min_budget_shown(),
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
@@ -1552,7 +1562,10 @@ mod tests {
         let attr = quote!(unprofiled, max_code_size = 300_000, warn_prepaid_gas_above = Gas::from_tgas(1));
         let plain = expand_body(attr.clone(), quote! { let _ = X::at(&t).go().await; Ok(a) });
         assert!(plain.contains("little room: at least "), "{plain}");
-        assert!(plain.contains(" Tgas before sizes\""), "{plain}");
+        assert!(plain.contains(" Tgas before sizes; sizes make up the rest\""), "{plain}");
+        // A constant join bound multiplies the fee for creating each call.
+        let joined = expand_body(attr.clone(), quote! { let _ = join_at_most::<MAX, _>(calls).await; Ok(a) });
+        assert!(joined.contains("as constants as 1; sizes or those bounds make up the rest\""), "{joined}");
         let looped = expand_body(
             attr,
             quote! {
@@ -1561,7 +1574,12 @@ mod tests {
                 Ok(a)
             },
         );
-        assert!(looped.contains("counting loop bounds written as constants as 1"), "{looped}");
+        assert!(
+            looped.contains(
+                "counting bounds written as constants as 1; sizes or those bounds make up the rest"
+            ),
+            "{looped}"
+        );
     }
 
     /// Without a recorded or declared code size, the contract-wide
