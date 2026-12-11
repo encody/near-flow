@@ -43,7 +43,6 @@
 pub mod __private;
 mod call;
 pub mod drain;
-mod locks;
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 mod tester;
 
@@ -51,7 +50,6 @@ pub use call::{
     join_at_most, Awaitable, Borsh, Call, CallResult, Configurable, DecodeWith, Forwarded, Join, JoinAtMost,
     Json, Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
 };
-pub use locks::{Locked, Locks};
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
 
@@ -132,8 +130,7 @@ macro_rules! exact_gas {
 pub mod prelude {
     pub use crate::{
         ext, flow, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
-        CallResult, Join, JoinAtMost, Locked, Locks, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted,
-        Unreadable, ONE_YOCTO,
+        CallResult, Join, JoinAtMost, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
     };
 }
 

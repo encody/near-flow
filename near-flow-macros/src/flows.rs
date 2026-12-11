@@ -1165,7 +1165,7 @@ fn expand_flow(
             let __flow_guard = ::near_flow::__private::StepGuard;
             let __flow_outcome =
                 Self::#step_fn(__flow_this, __flow_params, __flow_cont, __flow_results).into_outcome(#convert);
-            // When the flow ends (`Ok`, `Err` or a forward), its locks are released.
+            // When the flow ends (`Ok`, `Err` or a forward), its in-flight record is dropped.
             ::near_flow::__private::end_step(&__flow_outcome);
             __flow_outcome
         }

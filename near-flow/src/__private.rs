@@ -32,7 +32,7 @@ use crate::config::costs::tgas;
 )]
 pub struct ContinuationOf<Vars, Caps, Trace, Labels, Notes> {
     /// The flow's id, or 0 if it has none yet (one is allocated when the
-    /// flow first acquires a lock or awaits).
+    /// flow first awaits).
     pub flow: u64,
     pub step: u16,
     /// The schema hash: the flow's code and this step's number.
@@ -1149,12 +1149,8 @@ fn current_trace() -> String {
 const NEXT_FLOW_KEY: &[u8] = b"__nf:next_flow";
 
 /// The id of the flow whose step is running (0 if it has none yet).
-pub fn current_flow() -> u64 {
+pub(crate) fn current_flow() -> u64 {
     CURRENT_FLOW.with(Cell::get).unwrap_or(0)
-}
-
-pub(crate) fn in_flow() -> bool {
-    CURRENT_FLOW.with(Cell::get).is_some()
 }
 
 /// The current flow's id, allocating one (from a counter in storage) if it
@@ -1247,7 +1243,7 @@ pub fn begin_step(meta: &'static FlowMeta, cont: &Continuation) {
 }
 
 /// Called after every step: when the flow ends (`Ok`, `Err`, forward), its
-/// locks are released.
+/// in-flight record is dropped.
 pub fn end_step<T>(outcome: &Outcome<T>) {
     if outcome.ends_flow() {
         crate::drain::end_flow(current_flow());
@@ -1856,7 +1852,7 @@ pub fn entry<C: 'static, T: serde::Serialize>(
             PromiseOrValue::Promise(schedule_step(handle.meta, calls, next, None))
         }
         // No finalizer above step 0: the caller receives the callee's result
-        // directly. (The flow's locks were released when step 0 ended.)
+        // directly.
         Outcome::Forward(p, _) => {
             send_notes(handle.meta, current_flow());
             PromiseOrValue::Promise(build_forward(p))
@@ -1990,15 +1986,11 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
         Some(o) => o,
         None => {
             // The step panicked and its changes were reverted. Compensation
-            // lives in flow code, so there is nothing to undo here: release
-            // the flow's locks and report the failure.
+            // lives in flow code, so there is nothing to undo here: end the
+            // flow and report the failure.
             crate::drain::end_flow(args.flow);
             if TRACE && !args.outermost {
-                log_trace(format!(
-                    "{}step {} panicked, locks released",
-                    prefix(meta, &args.trace),
-                    args.step
-                ));
+                log_trace(format!("{}step {} panicked", prefix(meta, &args.trace), args.step));
             }
             FlowOutcome::Failed {
                 error: format!("near-flow: flow `{}` failed: step {} panicked", meta.name, args.step)
@@ -2018,7 +2010,7 @@ pub fn finalize(meta: &FlowMeta, args: FinalizeArgs) {
             FlowOutcome::Done { exit, .. } => format!("{p}ok: {}", meta.exit(*exit)),
             FlowOutcome::Failed { exit: PANICKED, error } => {
                 let error = String::from_utf8_lossy(error);
-                format!("{p}failed: {}, locks released", error.trim_start_matches("near-flow: "))
+                format!("{p}failed: {}", error.trim_start_matches("near-flow: "))
             }
             FlowOutcome::Failed { exit, .. } => format!("{p}failed: {}", meta.exit(*exit)),
         };

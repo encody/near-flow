@@ -1,6 +1,6 @@
 # ADR 0007: Gas settings are recorded by profiling, and a flow can opt out of profiling
 
-- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (one flow per receipt)
+- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (one flow per receipt) and [ADR 0009](0009-no-locks.md) (no locks)
 - **Date:** 2026-12-05
 - **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flow(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in schema hash
 
@@ -80,7 +80,7 @@ Levels 1 and 2 work through profiling (A). Level 1 also works in unprofiled flow
 
 ### E. Full control is plain near-sdk
 
-near-flow doesn't offer per-receipt control. A contract that needs it writes those methods without `async`, in a `#[near]` impl block with or without `#[flow]`. An `ext` interface's `Call` converts into a near-sdk `Promise`, so hand-written chains can still use the typed interfaces. Plain methods don't take near-flow's locks, so a plain method that touches state a flow locks checks `locks.is_locked(&k)` itself. Drains (ADR 0001, Upgrades) don't affect plain methods.
+near-flow doesn't offer per-receipt control. A contract that needs it writes those methods without `async`, in a `#[near]` impl block with or without `#[flow]`. An `ext` interface's `Call` converts into a near-sdk `Promise`, so hand-written chains can still use the typed interfaces. Drains (ADR 0001, Upgrades) don't affect plain methods.
 
 ### F. Gas options are not in the schema hash
 

@@ -23,7 +23,6 @@ pub struct Lab {
     log: Vec<String>,
     held: u64,
     refunded: u64,
-    locks: Locks<String>,
 }
 
 fn val(r: CallResult<u64>) -> u64 {
@@ -39,7 +38,7 @@ fn add(a: u64, r: CallResult<u64>) -> u64 {
 impl Lab {
     #[init]
     pub fn new() -> Self {
-        Self { log: Vec::new(), held: 0, refunded: 0, locks: Locks::new(b"l".to_vec()) }
+        Self { log: Vec::new(), held: 0, refunded: 0 }
     }
 
     /// Awaits inside `match` arms (one arm awaits twice), the arms rejoin with
@@ -168,19 +167,13 @@ impl Lab {
         Err("early".into())
     }
 
-    /// Takes a lock across an `.await`; ends according to `end`.
-    pub async fn locked(&mut self, svc: AccountId, key: BoundedString<16>, end: u8) -> Result<(), String> {
-        self.locks.acquire(&key.to_string()).map_err(|e| e.to_string())?;
-        let _ = ext_svc::ext_awaitable(svc.clone()).get(key.to_string()).await;
+    /// Awaits once, then ends according to `end`.
+    pub async fn ends_as(&mut self, svc: AccountId, end: u8) -> Result<(), String> {
+        let _ = ext_svc::ext_awaitable(svc).get("k".into()).await;
         match end {
             0 => Ok(()),
             1 => Err("asked to fail".into()),
-            2 => panic!("asked to panic"),
-            _ => {
-                self.locks.release(&key.to_string());
-                let _ = ext_svc::ext_awaitable(svc.clone()).get(key.into()).await;
-                Ok(())
-            }
+            _ => panic!("asked to panic"),
         }
     }
 
@@ -208,10 +201,6 @@ impl Lab {
             return Err("unavailable".into());
         };
         Ok(v)
-    }
-
-    pub fn is_locked(&self, key: String) -> bool {
-        self.locks.is_locked(&key)
     }
 
     /// Fire and forget; no await at all.
@@ -262,17 +251,9 @@ impl Lab {
     /// Calls another flow's entry method, which a receipt running a flow
     /// refuses.
     pub async fn nested(&mut self, svc: AccountId) -> Result<(), String> {
-        self.locks.acquire(&"n".to_string()).map_err(|e| e.to_string())?;
         let _ = self.no_await();
         let _ = ext_svc::ext_awaitable(svc).get("n".into()).await;
         Ok(())
-    }
-
-    /// Takes its first lock after an `.await`, then panics.
-    pub async fn lock_then_panic(&mut self, svc: AccountId) {
-        let _ = ext_svc::ext_awaitable(svc).get("p".into()).await;
-        let _ = self.locks.acquire(&"p".to_string());
-        panic!("after acquiring");
     }
 
     /// Detached calls whose run-time order differs from where they're
@@ -326,10 +307,6 @@ impl Lab {
     /// A gas setting built in a helper.
     pub async fn hidden_gas(&mut self, svc: AccountId) -> u64 {
         val(hidden(svc).await)
-    }
-
-    pub fn acquire_outside_flow(&mut self) {
-        let _ = self.locks.acquire(&"o".to_string());
     }
 
     pub fn reserve_outside_flow(&mut self) {
@@ -541,29 +518,17 @@ fn err_in_step_zero_reverts_the_step() {
 }
 
 #[test]
-fn locks_are_released_on_every_exit() {
+fn every_exit_ends_the_flow() {
+    use near_flow::drain;
     for end in [0u8, 1, 2] {
         let mut t = tester();
-        let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), end));
-        assert!(t.contract().is_locked("k".into()));
-        let (_, busy) = t.interleave(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
-        assert_eq!(busy.unwrap().error().unwrap(), "locked since 0");
+        let run = t.start(|c| c.ends_as(svc(), end));
+        assert_eq!(drain::in_flight().len(), 1, "end {end}");
         run.succeed(0);
         t.settle();
         assert_eq!(run.is_done(), end == 0, "end {end}");
-        assert!(!t.contract().is_locked("k".into()), "end {end}");
+        assert!(drain::in_flight().is_empty(), "end {end}");
     }
-
-    // Released early, before the flow's next `.await`.
-    let mut t = tester();
-    let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), 3));
-    run.succeed(0);
-    t.settle();
-    assert!(run.is_pending());
-    assert!(!t.contract().is_locked("k".into()));
-    run.succeed(0);
-    t.settle();
-    assert!(run.is_done());
 }
 
 #[test]
@@ -714,12 +679,6 @@ fn a_receipt_runs_one_flow() {
     tester().start(|c| c.nested(svc()));
 }
 
-#[test]
-#[should_panic(expected = "`Locks::acquire` called outside flow code")]
-fn acquire_outside_flow_code_panics() {
-    tester().contract_mut().acquire_outside_flow();
-}
-
 /// After a tester receipt, code on the same thread runs in another.
 #[test]
 fn a_flow_called_after_a_tester_receipt_runs() {
@@ -757,16 +716,6 @@ fn outside_the_tester_each_flow_call_is_its_own_receipt() {
 #[test]
 fn a_step_gas_setting_outside_flow_code_does_nothing() {
     tester().contract_mut().reserve_outside_flow();
-}
-
-#[test]
-fn panicking_step_releases_locks_it_took() {
-    let mut t = tester();
-    let run = t.start(|c| c.lock_then_panic(svc()));
-    run.succeed(0);
-    t.settle();
-    assert!(run.error().unwrap().contains("after acquiring"));
-    assert!(!t.contract().is_locked("p".into()));
 }
 
 fn lab_with_prepaid(gas: u64) -> FlowTester<Lab> {
@@ -897,13 +846,13 @@ fn flows_in_flight_end_in_any_order() {
 fn a_drain_rejects_new_flows_and_lets_running_ones_finish() {
     use near_flow::drain;
     let mut t = tester();
-    let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
+    let run = t.start(|c| c.ends_as(svc(), 0));
     drain::start();
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        t.interleave(|c| c.locked(svc(), "other".try_into().unwrap(), 0));
+        t.interleave(|c| c.ends_as(svc(), 0));
     }));
     let message = refused.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
-    assert!(message.contains("not starting flow `locked`: the contract is draining flows"), "{message}");
+    assert!(message.contains("not starting flow `ends_as`: the contract is draining flows"), "{message}");
     assert!(t.contract().log().is_empty(), "methods that aren't flows still work");
     assert!(!drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS));
 
@@ -913,7 +862,7 @@ fn a_drain_rejects_new_flows_and_lets_running_ones_finish() {
     assert!(drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS));
 
     drain::stop();
-    let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
+    let run = t.start(|c| c.ends_as(svc(), 0));
     assert!(run.is_pending());
 }
 
@@ -921,7 +870,7 @@ fn a_drain_rejects_new_flows_and_lets_running_ones_finish() {
 fn stuck_flows_age_out_and_can_be_abandoned() {
     use near_flow::drain::{self, AbandonError};
     let mut t = tester();
-    let run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
+    let run = t.start(|c| c.ends_as(svc(), 0));
     let id = drain::in_flight()[0].id;
     assert!(matches!(drain::abandon(id, 500), Err(AbandonError::StillProgressing(_))));
     assert!(drain::stuck(500).is_empty());
@@ -929,9 +878,7 @@ fn stuck_flows_age_out_and_can_be_abandoned() {
     at_block(500);
     assert_eq!(drain::stuck(500).len(), 1);
     assert!(drain::is_complete(500), "a stuck flow doesn't hold up a drain");
-    assert!(t.contract().is_locked("k".into()));
-    assert_eq!(drain::abandon(id, 500).unwrap().flow, "locked");
-    assert!(!t.contract().is_locked("k".into()), "abandoning releases the flow's locks");
+    assert_eq!(drain::abandon(id, 500).unwrap().flow, "ends_as");
     assert!(drain::in_flight().is_empty());
     assert_eq!(drain::abandon(id, 500), Err(AbandonError::NotFound));
 
@@ -960,14 +907,14 @@ fn assert_drained_needs_a_drain_with_nothing_in_flight() {
     let refused = upgrade_refused().unwrap();
     assert!(refused.contains("no drain is in progress"), "{refused}");
 
-    let _run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
+    let _run = t.start(|c| c.ends_as(svc(), 0));
     let id = drain::in_flight()[0].id;
     let refused = upgrade_refused().unwrap();
     assert!(refused.contains("no drain is in progress"), "a drain comes first: {refused}");
     drain::start();
     let refused = upgrade_refused().unwrap();
     assert!(
-        refused.contains(&format!("{id} (`locked`, last step at block")),
+        refused.contains(&format!("{id} (`ends_as`, last step at block")),
         "the flow is listed: {refused}"
     );
 
@@ -985,7 +932,7 @@ fn assert_drained_needs_a_drain_with_nothing_in_flight() {
 fn assert_drained_refuses_records_it_cannot_read() {
     use near_flow::drain;
     let mut t = tester();
-    let _run = t.start(|c| c.locked(svc(), "k".try_into().unwrap(), 0));
+    let _run = t.start(|c| c.ends_as(svc(), 0));
     let id = drain::in_flight()[0].id;
     drain::start();
     // The record's key, as near-flow writes it; bytes no `InFlight` decodes from.

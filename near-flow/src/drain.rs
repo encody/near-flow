@@ -40,7 +40,7 @@
 //! `stale_after_blocks` means a receipt near-flow scheduled never ran. That is
 //! almost always a bug, in near-flow or in the contract (hand-edited gas
 //! bounds, say); extreme network congestion is the rare exception. Such a
-//! flow no longer holds up [`is_complete`], but it may still hold locks.
+//! flow no longer holds up [`is_complete`].
 //! [`stuck`] lists these flows and [`abandon`] ends one for good. Investigate
 //! the cause first: abandoning is recovery, not a routine step.
 
@@ -163,7 +163,7 @@ pub fn stuck(stale_after_blocks: u64) -> Vec<InFlight> {
     in_flight().into_iter().filter(|r| r.is_stuck(stale_after_blocks)).collect()
 }
 
-/// Ends a stuck flow for good: removes its record and releases its locks.
+/// Ends a stuck flow for good: removes its record.
 /// A receipt of it that arrives later fails instead of continuing it.
 /// Refuses a flow that made progress within `stale_after_blocks`.
 pub fn abandon(flow_id: u64, stale_after_blocks: u64) -> Result<InFlight, AbandonError> {
@@ -234,7 +234,7 @@ pub(crate) fn is_recorded(id: u64) -> bool {
     env::storage_has_key(&record_key(id))
 }
 
-/// The flow ended (or was abandoned): drop its record and release its locks.
+/// The flow ended (or was abandoned): drop its record.
 pub(crate) fn end_flow(id: u64) {
     if id == 0 {
         return;
@@ -255,5 +255,4 @@ pub(crate) fn end_flow(id: u64) {
             relink(e.next, e.prev, true);
         }
     }
-    crate::locks::release_flow(id);
 }

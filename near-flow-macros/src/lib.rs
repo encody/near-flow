@@ -61,7 +61,7 @@ use proc_macro::TokenStream;
 /// get near-flow's defaults (`near_flow::config::costs::defaults`), its calls the gas their own settings
 /// ask for, and its resume steps share unused gas with the calls, as a
 /// hand-written callback does. Finalizers keep their fixed reservations, so
-/// locks are always released, but a resume step may run out of gas: its
+/// a failure is always reported, but a resume step may run out of gas: its
 /// changes revert and the flow fails, after the calls before it committed,
 /// without running the compensation written in that step.
 /// `min_prepaid_gas`, a `Gas` expression the compiler evaluates (a named

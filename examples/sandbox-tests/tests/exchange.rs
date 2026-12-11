@@ -113,12 +113,10 @@ async fn on_chain_flows() -> anyhow::Result<()> {
     assert_eq!(res.json::<String>()?, "20");
     assert_eq!(env.exchange_balance().await?, "20");
 
-    // `join!` of two calls, under a lock that is released afterwards.
+    // `join!` of two calls.
     let res = env.call("audit", json!({ "token_a": env.ft.id(), "token_b": env.ft2.id() })).await?;
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<(String, String)>()?, ("20".to_owned(), "0".to_owned()));
-    let res = env.call("audit", json!({ "token_a": env.ft.id(), "token_b": env.ft2.id() })).await?;
-    assert!(res.is_success(), "the lock was released: {res:#?}");
 
     // Tail call: the caller receives the token's answer.
     let res = env.call("holdings", json!({ "token": env.ft.id() })).await?;
@@ -158,8 +156,8 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
 
     let state = || async {
         let s: (String, String, u64) = probe.view("state").await?.json()?;
-        let locked: bool = probe.view("is_locked").args_json(json!({ "token": ft.id() })).await?.json()?;
-        anyhow::Ok((s, locked))
+        let in_flight: u32 = probe.view("in_flight").await?.json()?;
+        anyhow::Ok((s, in_flight))
     };
     let run = |token: &near_workspaces::AccountId, amount: &'static str, end: &'static str| {
         user.call(probe.id(), "reserve_and_check")
@@ -170,32 +168,32 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
 
     // A panic in the step after a successful call: that step's write
     // reverts, step 0's reservation stands (no compensation runs), the
-    // finalizer releases the lock and the flow fails.
+    // finalizer ends the flow and it fails.
     let res = record(&worker, run(ft.id(), "5", "panic").await?).await;
     assert!(res.is_failure(), "{res:#?}");
     let text = failure_text(&res);
     assert!(text.contains("step 1 panicked"), "{text}");
-    assert_eq!(state().await?, (("5".into(), "0".into(), 0), false));
+    assert_eq!(state().await?, (("5".into(), "0".into(), 0), 0));
 
-    // `Err` in a later step: the step commits, the lock is released, then the
-    // caller sees a failure.
+    // `Err` in a later step: the step commits, then the caller sees a
+    // failure.
     let res = record(&worker, run(ft.id(), "3", "err").await?).await;
     assert!(res.is_failure(), "{res:#?}");
     assert!(failure_text(&res).contains("asked to fail"), "{}", failure_text(&res));
-    assert_eq!(state().await?, (("8".into(), "0".into(), 1), false));
+    assert_eq!(state().await?, (("8".into(), "0".into(), 1), 0));
 
     // The call reverts (the probe account itself is not a token): the
     // `else` branch undoes the reservation and that undo commits.
     let res = record(&worker, run(probe.id(), "4", "ok").await?).await;
     assert!(res.is_failure(), "{res:#?}");
     assert!(failure_text(&res).contains("balance read reverted"), "{}", failure_text(&res));
-    assert_eq!(state().await?, (("8".into(), "4".into(), 1), false));
+    assert_eq!(state().await?, (("8".into(), "4".into(), 1), 0));
 
-    // `Ok`: committed, and the lock is released.
+    // `Ok`: committed.
     let res = record(&worker, run(ft.id(), "7", "ok").await?).await;
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "42");
-    assert_eq!(state().await?, (("15".into(), "4".into(), 2), false));
+    assert_eq!(state().await?, (("15".into(), "4".into(), 2), 0));
     Ok(())
 }
 
@@ -499,9 +497,7 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
     // A panic: the outermost finalizer reports it.
     let lines = logs(&record(&worker, run("panic").await?).await);
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("failed: flow `reserve_and_check` failed: step 1 panicked, locks released")),
+        lines.iter().any(|l| l.contains("failed: flow `reserve_and_check` failed: step 1 panicked")),
         "{lines:#?}"
     );
 

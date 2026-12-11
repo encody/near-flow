@@ -188,7 +188,7 @@ fn checked_withdrawal_handles_both_error_layers() {
 }
 
 #[test]
-fn audit_joins_two_calls_under_a_lock() {
+fn audit_joins_two_calls() {
     let mut t = setup(0);
     let run = t.start(|c| c.audit(token(), other_token()));
     let calls = run.pending_calls();
@@ -196,31 +196,10 @@ fn audit_joins_two_calls_under_a_lock() {
     assert_eq!(calls[0].receiver_id, token());
     assert_eq!(calls[1].receiver_id, other_token());
 
-    // The lock is held across the `.await`.
-    let (_, busy) = t.interleave(|c| c.audit(token(), other_token()));
-    assert_eq!(busy.unwrap().error().unwrap(), "Busy");
-
     run.resolve(1, Ok(json!("7")));
     run.resolve(0, Ok(json!("5")));
     t.settle();
     assert_eq!(run.result::<(U128, U128)>(), Some((U128(5), U128(7))));
-
-    // Released: another audit can start.
-    let again = t.start(|c| c.audit(token(), other_token()));
-    assert!(again.is_pending());
-}
-
-#[test]
-fn audit_lock_is_released_when_a_step_panics() {
-    let mut t = setup(0);
-    let run = t.start(|c| c.audit(token(), other_token()));
-    run.resolve(0, Ok(json!("1")));
-    run.resolve(1, Ok(json!("2")));
-    t.panic_next_step();
-    t.settle();
-    assert!(run.is_failed());
-    let again = t.start(|c| c.audit(token(), other_token()));
-    assert!(again.is_pending(), "the finalizer released the lock");
 }
 
 #[test]
@@ -231,8 +210,6 @@ fn audit_reports_a_failed_join_member() {
     run.revert(1);
     t.settle();
     assert_eq!(run.error().unwrap(), "Reverted");
-    // The lock was released on the error path too.
-    assert!(t.start(|c| c.audit(token(), other_token())).is_pending());
 }
 
 #[test]
