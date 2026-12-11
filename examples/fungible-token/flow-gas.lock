@@ -6,10 +6,10 @@ code_size = 288419
 
 [flows.ft_transfer_call.steps.0]
 layout = "a747ee51f06744a8"
-receipt = 2691476246998
+receipt = 2691700098177
 
 [flows.ft_transfer_call.steps.1]
 layout = "892684631af2c036"
-receipt = 2044423715952
+receipt = 2044274482912
 finalize = 709773776418
 calls = [0]
