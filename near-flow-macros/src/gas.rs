@@ -210,6 +210,11 @@ enum G {
     /// the one receiving it.
     Send(usize),
     Recv(usize),
+    /// A term of the budget breakdown: shown with its value, not what it's
+    /// made of. Labels change nothing the generated code computes.
+    Term(String, Box<G>),
+    /// A part of the breakdown shown with its value and then its terms.
+    Group(String, Box<G>),
 }
 
 /// How [`G::tokens`] renders references: to the `const` items (sizes as
@@ -252,6 +257,55 @@ impl G {
             G::Receipt(mode, s) => n.receipts[&(*mode, *s)],
             G::Loop(l) => n.loops[l],
             G::Send(_) | G::Recv(_) => 0,
+            G::Term(_, g) | G::Group(_, g) => g.eval_counting(n, constant),
+        }
+    }
+
+    fn term(label: impl Into<String>, g: G) -> G {
+        G::Term(label.into(), Box::new(g))
+    }
+
+    fn group(label: impl Into<String>, g: G) -> G {
+        G::Group(label.into(), Box::new(g))
+    }
+
+    /// The tree as a `near_flow::__private::budget::Node`, for the native
+    /// budget breakdown: references by their index in the costs table `at`.
+    fn node(&self, at: &HashMap<Key, usize>) -> TokenStream {
+        let b = quote!(::near_flow::__private::budget::Node);
+        let boxed = |g: &G| {
+            let g = g.node(at);
+            quote!(::std::boxed::Box::new(#g))
+        };
+        match self {
+            G::Lit(v) => quote!(#b::Lit(#v)),
+            G::Sum(v) | G::Max(v) => {
+                let kind = if matches!(self, G::Sum(_)) { quote!(Sum) } else { quote!(Max) };
+                let v = v.iter().map(|g| g.node(at));
+                quote!(#b::#kind(::std::vec![#(#v),*]))
+            }
+            G::Times(c, g) => {
+                let (c, g) = (c.tokens(), boxed(g));
+                quote!(#b::Times(#c, #g))
+            }
+            G::Receipt(mode, s) => {
+                let i = at[&Key::Receipt(*mode, *s)];
+                quote!(#b::Ref(#i))
+            }
+            G::Loop(l) => {
+                let i = at[&Key::Loop(*l)];
+                quote!(#b::Ref(#i))
+            }
+            G::Send(i) => quote!(#b::Send(#i)),
+            G::Recv(i) => quote!(#b::Recv(#i)),
+            G::Term(label, g) => {
+                let g = boxed(g);
+                quote!(#b::Term(#label, #g))
+            }
+            G::Group(label, g) => {
+                let g = boxed(g);
+                quote!(#b::Group(#label, #g))
+            }
         }
     }
 
@@ -297,6 +351,7 @@ impl G {
                 Render::Runtime(_) if matches!(self, G::Send(_)) => quote!(s[#i].send),
                 Render::Runtime(_) => quote!(s[#i].recv),
             },
+            G::Term(_, g) | G::Group(_, g) => g.tokens(names, render),
         }
     }
 }
@@ -507,6 +562,24 @@ impl Plan {
         quote!(Self::#entry.saturating_add(#reject))
     }
 
+    /// The labelled cost trees, for the native budget breakdown: an
+    /// expression of type `near_flow::__private::budget::Plan`.
+    pub fn breakdown(&self) -> TokenStream {
+        let at: HashMap<Key, usize> = self.order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let nodes = self.order.iter().map(|key| match key {
+            Key::Receipt(mode, s) => self.receipts[&(*mode, *s)].node(&at),
+            Key::Loop(l) => self.loops[l].node(&at),
+        });
+        let entry = at[&Key::Receipt(Mode::Flow, 0)];
+        let reject = self.shared.reject_cost();
+        quote!(::near_flow::__private::budget::Plan {
+            nodes: ::std::vec![#(#nodes),*],
+            entry: #entry,
+            reject: #reject,
+            params: #PARAMS,
+        })
+    }
+
     /// [`Plan::budget`] with sizes, from the costs function's result `costs`.
     pub fn runtime_budget(&self, names: &Names, costs: &Ident) -> TokenStream {
         let entry = names.receipt_at(0);
@@ -611,6 +684,25 @@ fn who(n: usize) -> String {
     }
 }
 
+/// Where a bound came from, in the budget breakdown.
+fn source(profiled: Option<u64>) -> &'static str {
+    if profiled.is_some() {
+        "profiled"
+    } else {
+        "unprofiled"
+    }
+}
+
+impl Count {
+    /// How a loop's or join's bound reads in the budget breakdown.
+    fn shown(&self) -> String {
+        match self {
+            Count::Lit(n) => n.to_string(),
+            Count::Expr(e) => format!("`{}`", crate::flows::shown(&quote::ToTokens::to_token_stream(e))),
+        }
+    }
+}
+
 /// Receipt `n`'s own code, in messages.
 fn receipt_label(n: usize) -> String {
     if n == 0 {
@@ -639,10 +731,18 @@ impl<'a> Planner<'a> {
     /// continuation and its calls' results, at their bounds.
     fn received(&self, n: usize) -> G {
         let Some(&(base, end)) = self.await_sizes.get(&(n as u16)) else { return G::Lit(0) };
-        let mut terms = vec![G::Recv(base)];
+        let mut terms = vec![G::term("decoding its continuation", G::Recv(base))];
         match &self.edges[n].join_at_most {
-            Some(count) => terms.push(G::Times(count.clone(), Box::new(G::Recv(base + 2)))),
-            None => terms.extend((base + 2..end).step_by(2).map(G::Recv)),
+            Some(count) => terms.push(G::term(
+                format!("decoding the joined calls' results, {} of them", count.shown()),
+                G::Times(count.clone(), Box::new(G::Recv(base + 2))),
+            )),
+            None => terms.extend(
+                (base + 2..end)
+                    .step_by(2)
+                    .enumerate()
+                    .map(|(i, at)| G::term(format!("decoding call {i}'s result"), G::Recv(at))),
+            ),
         }
         G::Sum(terms)
     }
@@ -742,33 +842,51 @@ impl<'a> Planner<'a> {
     /// detaches `detached` calls.
     fn await_option(&mut self, a: usize, mode: Mode, detached: usize) -> G {
         let there = self.profiled(a);
-        let finalize = G::bound(there.and_then(|s| s.finalize), FINALIZE_GAS);
+        let finalize_bound = there.and_then(|s| s.finalize);
+        let finalize = G::bound(finalize_bound, FINALIZE_GAS);
         let receipt = self.receipt(mode, a as u16);
         // The finalizer passes the flow's outcome on, when it has ended.
-        let passes = G::Recv(OUTCOME);
+        let passes = G::term("its finalizer passing the outcome on", G::Recv(OUTCOME));
         // The continuation travels as the resume's arguments and is decoded there.
         let base = self.await_sizes[&(a as u16)].0;
         // Creating the resume receipt, the finalizer, and the finalizer's wait.
         let created = fees::receipt(true, self.resume_bytes)
             + fees::receipt(true, self.finalize_bytes + FINALIZE_ARGS)
             + fees::DEPENDENCY;
-        let mut path = vec![receipt, finalize.clone(), passes, G::Lit(created), G::Send(base)];
+        let mut path = vec![
+            G::term(format!("its finalizer, {}", source(finalize_bound)), finalize.clone()),
+            passes,
+            G::term("creating its resume receipt and finalizer", G::Lit(created)),
+            G::term("sending its continuation", G::Send(base)),
+        ];
         match self.edges[a].join_at_most.clone() {
             Some(count) => {
-                path.push(G::Times(
-                    count.clone(),
-                    Box::new(G::Sum(vec![G::Send(base + 1), G::Send(base + 2)])),
+                let n = count.shown();
+                path.push(G::term(
+                    format!("the joined calls' arguments and results, {n} of them"),
+                    G::Times(count.clone(), Box::new(G::Sum(vec![G::Send(base + 1), G::Send(base + 2)]))),
                 ));
                 // Calls of one type: each gets the worst any of them used.
                 let profiled = there.and_then(|s| s.calls.iter().flatten().copied().max());
                 let item = G::bound(profiled, 0);
                 let prebuilt = there.is_some_and(|s| !s.prebuilt.is_empty());
-                path.push(G::Times(count.clone(), Box::new(G::Lit(CALL_FEE + fees::DEPENDENCY))));
-                path.push(G::Times(count.clone(), Box::new(item.clone())));
+                path.push(G::term(
+                    format!("creating the joined calls, {n} of them"),
+                    G::Times(count.clone(), Box::new(G::Lit(CALL_FEE + fees::DEPENDENCY))),
+                ));
+                path.push(G::term(
+                    format!("the joined calls, {} each, {n} of them", source(profiled)),
+                    G::Times(count.clone(), Box::new(item.clone())),
+                ));
                 if prebuilt {
                     // A weight share of unused gas, split among all calls.
-                    path.push(G::Times(count.clone(), Box::new(item.clone())));
-                    path.push(G::times(detached as u64, item.clone()));
+                    path.push(G::term(
+                        "the joined calls' share of unused gas (built with near-sdk)",
+                        G::Sum(vec![
+                            G::Times(count.clone(), Box::new(item.clone())),
+                            G::times(detached as u64, item.clone()),
+                        ]),
+                    ));
                 }
                 self.steps[a].repeated = Some((count, profiled));
             }
@@ -777,25 +895,39 @@ impl<'a> Planner<'a> {
                 let profiled: Vec<Option<u64>> = (0..count).map(|i| there.and_then(|s| s.call(i))).collect();
                 let items: Vec<G> = profiled.iter().map(|&b| G::bound(b, 0)).collect();
                 for i in 0..count {
-                    path.push(G::Send(base + 1 + 2 * i));
-                    path.push(G::Send(base + 2 + 2 * i));
+                    path.push(G::term(
+                        format!("call {i}'s arguments and result"),
+                        G::Sum(vec![G::Send(base + 1 + 2 * i), G::Send(base + 2 + 2 * i)]),
+                    ));
                 }
                 let prebuilt = |i: usize| there.is_some_and(|s| s.prebuilt.contains(&i));
-                let own: Vec<G> = (0..count).filter(|&i| !prebuilt(i)).map(|i| items[i].clone()).collect();
+                let own: Vec<G> = (0..count)
+                    .filter(|&i| !prebuilt(i))
+                    .map(|i| G::term(format!("call {i}, {}", source(profiled[i])), items[i].clone()))
+                    .collect();
                 let shared: Vec<G> = (0..count).filter(|&i| prebuilt(i)).map(|i| items[i].clone()).collect();
                 // Creating each call, and the resume's wait for it.
-                path.push(G::Lit(count as u64 * (CALL_FEE + fees::DEPENDENCY)));
+                path.push(G::term(
+                    "creating the calls",
+                    G::Lit(count as u64 * (CALL_FEE + fees::DEPENDENCY)),
+                ));
                 path.push(G::Sum(own));
                 if !shared.is_empty() {
                     // Calls near-sdk built get only a weight share of the
                     // receipt's unused gas, split evenly among its calls.
-                    path.push(G::times((count + detached) as u64, G::Sum(shared)));
+                    path.push(G::term(
+                        "calls built with near-sdk: their share of unused gas",
+                        G::times((count + detached) as u64, G::Sum(shared)),
+                    ));
                 }
                 self.steps[a].calls = profiled;
             }
         }
         self.steps[a].finalize = finalize;
-        G::Sum(path)
+        // The receipt resuming at `a` shows as its own group, after what
+        // awaiting it costs this one.
+        path.push(receipt);
+        G::group(format!("awaiting into {}", who(a)), G::Sum(path))
     }
 
     /// What a region runs: detached calls, loops it enters, and the most
@@ -823,7 +955,11 @@ impl<'a> Planner<'a> {
         let detached_count = here.map_or(0, |s| s.detached.len()).max(detached_sizes.len());
         let detached_bounds: Vec<Option<u64>> =
             (0..detached_count).map(|i| here.and_then(|s| s.detached_call(i))).collect();
-        let detached_items: Vec<G> = detached_bounds.iter().map(|&b| G::bound(b, 0)).collect();
+        let detached_items: Vec<G> = detached_bounds
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| G::term(format!("detached call {i}, {}", source(b)), G::bound(b, 0)))
+            .collect();
         let mut options = Vec::new();
         for a in awaits {
             options.push(self.await_option(a as usize, mode, detached_count));
@@ -834,34 +970,54 @@ impl<'a> Planner<'a> {
         // (a loop's bound, a receipt near its reservation), reserved in every
         // build. An iteration's end isn't the flow's.
         let end = if mode == Mode::Flow {
-            G::Sum(vec![G::Lit(self.shared.note_cost()), G::Send(OUTCOME)])
+            G::group(
+                "ending the flow here",
+                G::Sum(vec![
+                    G::term("`__flow_note`, if it ends with a note", G::Lit(self.shared.note_cost())),
+                    G::term("returning the outcome", G::Send(OUTCOME)),
+                ]),
+            )
         } else {
             G::Lit(0)
         };
         if !forward_sizes.is_empty() {
             // The forwarded call returns the outcome.
             let args = forward_sizes.iter().map(|&i| G::Send(i)).collect();
-            let mut call = G::Sum(vec![forward.clone(), G::Max(args)]);
+            let mut call = G::Sum(vec![
+                G::term(format!("the call, {}", source(forward_bound)), forward.clone()),
+                G::term("its arguments", G::Max(args)),
+            ]);
             if here.is_some_and(|s| s.forward_prebuilt) {
-                call = G::times(1 + detached_count as u64, call);
+                call = G::term(
+                    "the call and its share of unused gas (built with near-sdk)",
+                    G::times(1 + detached_count as u64, call),
+                );
             }
-            let mut option = vec![call, G::Lit(CALL_FEE), end.clone()];
+            let mut option = vec![call, G::term("creating the call", G::Lit(CALL_FEE)), end.clone()];
             // Step 0 forwards directly; later steps through `__flow_wrap`,
             // which passes the outcome on.
             if n != Some(0) {
-                option.extend([G::Lit(self.shared.wrap_cost()), G::Recv(OUTCOME)]);
+                option.extend([
+                    G::term("`__flow_wrap`", G::Lit(self.shared.wrap_cost())),
+                    G::term("`__flow_wrap` passing the outcome on", G::Recv(OUTCOME)),
+                ]);
             }
-            options.push(G::Sum(option));
+            options.push(G::group("forwarding a call", G::Sum(option)));
         }
         options.push(end);
-        let mut parts = vec![G::Sum(detached_items.clone()), G::Lit(detached_count as u64 * CALL_FEE)];
+        let mut parts = vec![G::Sum(detached_items.clone())];
+        parts.push(G::term("creating the detached calls", G::Lit(detached_count as u64 * CALL_FEE)));
         for i in 0..detached_count {
-            parts.push(G::Send(detached_sizes.get(i).copied().unwrap_or(self.unseen_args)));
+            let at = detached_sizes.get(i).copied().unwrap_or(self.unseen_args);
+            parts.push(G::term(format!("detached call {i}'s arguments"), G::Send(at)));
         }
         for &l in &region.entered {
             let count = self.loops[l].count.clone();
             let iteration = self.iteration(l);
-            parts.push(G::Times(count, Box::new(iteration)));
+            parts.push(G::group(
+                format!("a loop, at its bound of {} iterations", count.shown()),
+                G::Times(count, Box::new(iteration)),
+            ));
         }
         parts.push(G::Max(options));
         (G::Sum(parts), detached_bounds, forward_bound)
@@ -873,18 +1029,28 @@ impl<'a> Planner<'a> {
             let s = n as usize;
             let region = self.region(s, s, mode, false);
             let default = if s == 0 { ENTRY_GAS } else { RESUME_GAS };
-            let burn = G::bound(self.profiled(s).and_then(|p| p.receipt), default);
+            let profiled = self.profiled(s).and_then(|p| p.receipt);
+            let burn = G::bound(profiled, default);
             let (rest, detached, forward) = self.region_cost(Some(s), &region, mode);
             // Every receipt reads the state's length; some load the state;
             // the entry decodes the flow's parameters.
-            let mut own = vec![burn, G::Send(STATE)];
+            let mut own = vec![
+                G::term(format!("its code, {}", source(profiled)), burn),
+                G::term("reading the state's length", G::Send(STATE)),
+            ];
             if self.loads_state(s) {
-                own.push(G::Recv(STATE));
+                own.push(G::term("loading and saving the state, with headroom", G::Recv(STATE)));
             }
             if s == 0 {
-                own.push(G::Recv(PARAMS));
+                // `near_flow::budget` completes this label with their bound
+                // (`Plan::params`).
+                own.push(G::term("decoding the parameters", G::Recv(PARAMS)));
             }
-            let cost = G::Sum(vec![G::Sum(own), self.received(s), rest]);
+            let label = match mode {
+                Mode::Flow => receipt_label(s),
+                Mode::Iteration(_) => format!("{}, in the next iteration", receipt_label(s)),
+            };
+            let cost = G::group(label, G::Sum(vec![G::Sum(own), self.received(s), rest]));
             let value = cost.eval(&self.numbers);
             self.numbers.receipts.insert(key, value);
             self.receipts.insert(key, cost);
@@ -947,6 +1113,7 @@ impl<'a> Planner<'a> {
             let region = self.region(head, head, Mode::Iteration(l), true);
             // The receipt that jumped to the head measured its code.
             let (cost, _, _) = self.region_cost(None, &region, Mode::Iteration(l));
+            let cost = G::group("each iteration", cost);
             let value = cost.eval(&self.numbers);
             self.numbers.loops.insert(l, value);
             self.iterations.insert(l, cost);

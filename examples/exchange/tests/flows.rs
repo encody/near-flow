@@ -63,6 +63,31 @@ fn withdraw_succeeds() {
     assert_eq!(balance(&t), 40);
 }
 
+/// The budget breakdown names what the prepaid gas pays for, following the
+/// most expensive way on: here, the transfer and the step after it.
+#[test]
+fn the_budget_breakdown_names_its_terms() {
+    let mut t = setup(100);
+    let run = t.start(|c| c.withdraw(token(), U128(60)));
+    let budget = run.budget();
+    assert_eq!((budget.package.as_str(), budget.flow.as_str()), ("near-flow-example-exchange", "withdraw"));
+    let top: u64 = budget.lines.iter().filter(|l| l.depth == 0).map(|l| l.gas).sum();
+    assert_eq!(top, budget.total, "the top-level terms add up to the budget");
+    let labels: Vec<(usize, &str)> = budget.lines.iter().map(|l| (l.depth, l.label.as_str())).collect();
+    for line in [
+        (0, "the entry receipt"),
+        (1, "its code, profiled"),
+        (1, "awaiting into step 1"),
+        (2, "call 0, profiled"),
+        (2, "step 1's resume receipt"),
+        (3, "ending the flow here"),
+        (0, "`__flow_reject`, if the flow fails"),
+    ] {
+        assert!(labels.contains(&line), "{line:?} in\n{budget}");
+    }
+    assert!(budget.to_string().starts_with("flow `withdraw` (near-flow-example-exchange): "), "{budget}");
+}
+
 #[test]
 fn failed_transfer_is_refunded_by_the_flow() {
     let mut t = setup(100);

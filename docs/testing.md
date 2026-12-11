@@ -5,7 +5,8 @@
 `FlowTester` (feature `tester`, for `[dev-dependencies]`) drives flows off-chain step by
 step: resolve calls, interleave transactions, simulate panics. Pending calls are read back
 from near-sdk's mocked receipts. `t.trace()` / `t.print_trace()` give a full off-chain
-trace, with call arguments, results and return values. See
+trace, with call arguments, results and return values. `run.budget()` gives what the run's budget is
+made of ([gas.md](gas.md#reading-a-budget)). See
 [`examples/exchange/tests`](../examples/exchange/tests).
 
 ```toml
