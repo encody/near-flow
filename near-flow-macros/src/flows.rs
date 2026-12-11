@@ -992,10 +992,19 @@ fn expand_flow(
     // expressions): a deprecated item the compiler picks only when its
     // condition holds.
     let mut checks = TokenStream::new();
+    // The figure the macro knows: sizes, and loop bounds only the compiler
+    // evaluates, come on top.
+    let mut known = format!("at least {} before sizes", crate::gas::tgas(gas.min_budget()));
+    if gas.has_expr_bounds() {
+        known.push_str(", counting loop bounds written as constants as 1");
+    }
+    if flow_opts.min_prepaid_gas.is_some() {
+        known.push_str("; its `min_prepaid_gas` may be more");
+    }
     let budget_note = format!(
         "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
-         a calling contract little room",
-        args.warn_prepaid_gas_above.1
+         a calling contract little room: {known}",
+        args.warn_prepaid_gas_above.1,
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
@@ -1529,13 +1538,37 @@ mod tests {
 
     /// The expansion of a contract with one flow, under `attr`.
     fn expand_ok(attr: proc_macro2::TokenStream) -> String {
+        expand_body(attr, quote!(Ok(a)))
+    }
+
+    /// The expansion of a contract whose flow has `body`, under `attr`.
+    fn expand_body(attr: proc_macro2::TokenStream, body: proc_macro2::TokenStream) -> String {
         let item = quote! {
             #[near]
             impl C {
-                pub async fn f(&mut self, a: u64) -> Result<u64, String> { Ok(a) }
+                pub async fn f(&mut self, a: u64) -> Result<u64, String> { #body }
             }
         };
         super::expand(attr, item).unwrap().to_string()
+    }
+
+    /// The `warn_prepaid_gas_above` warning gives the figure the macro
+    /// knows, and says what it leaves out.
+    #[test]
+    fn the_budget_warning_gives_a_figure() {
+        let attr = quote!(unprofiled, max_code_size = 300_000, warn_prepaid_gas_above = Gas::from_tgas(1));
+        let plain = expand_body(attr.clone(), quote! { let _ = X::at(&t).go().await; Ok(a) });
+        assert!(plain.contains("little room: at least "), "{plain}");
+        assert!(plain.contains(" Tgas before sizes\""), "{plain}");
+        let looped = expand_body(
+            attr,
+            quote! {
+                #[max_iterations(MAX)]
+                for i in items { let _ = X::at(&t).go().await; }
+                Ok(a)
+            },
+        );
+        assert!(looped.contains("counting loop bounds written as constants as 1"), "{looped}");
     }
 
     /// Without a recorded or declared code size, the contract-wide

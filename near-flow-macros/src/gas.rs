@@ -236,6 +236,16 @@ impl G {
         G::Times(Count::Lit(n), Box::new(g))
     }
 
+    /// Whether a loop bound in it is a constant expression, which
+    /// [`G::eval`] counts as 1.
+    fn has_expr_bound(&self) -> bool {
+        match self {
+            G::Sum(v) | G::Max(v) => v.iter().any(G::has_expr_bound),
+            G::Times(c, g) => matches!(c, Count::Expr(_)) || g.has_expr_bound(),
+            G::Lit(_) | G::Receipt(..) | G::Loop(_) | G::Send(_) | G::Recv(_) => false,
+        }
+    }
+
     /// A lower bound of the compiled value.
     fn eval(&self, n: &Numbers) -> u64 {
         match self {
@@ -386,6 +396,12 @@ impl Plan {
     /// The budget with sizes as zero and constant bounds as 1.
     pub fn min_budget(&self) -> u64 {
         self.numbers.receipts[&(Mode::Flow, 0)].saturating_add(self.shared.reject_cost())
+    }
+
+    /// Whether [`Plan::min_budget`] counts a loop bound written as a
+    /// constant expression as 1.
+    pub fn has_expr_bounds(&self) -> bool {
+        self.receipts.values().chain(self.loops.values()).any(G::has_expr_bound)
     }
 
     /// `const` items for every receipt's and loop iteration's cost with

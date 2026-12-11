@@ -120,7 +120,8 @@ release Wasm is larger than the profiled one, since contract loading is charged 
 
 A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
 contract calling the flow needs room for its own receipts (`#[flow(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
-expression the compiler can evaluate). In production, a
+expression the compiler can evaluate). The warning gives the budget as far as the macro
+knows it: before sizes, and counting loop bounds written as constants as 1. In production, a
 resume receipt or finalizer whose own code uses more than 90% of what its reservation left
 it, past the static gas and fees of the receipts it creates
 (`#[flow(report_gas_above_percent = <percent>)]`), logs `near-flow: <flow> <id>: step 2 used 93% of
