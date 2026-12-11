@@ -9,7 +9,7 @@ wrap = 808559790433
 
 [flows.balances_at_once.steps.0]
 layout = "2532cc2ea568c5ea"
-receipt = 2176953831909
+receipt = 2176815608901
 
 [flows.balances_at_once.steps.1]
 layout = "d22ef83a6bb9fc24"
@@ -19,7 +19,7 @@ calls = [528915122133, 528915122133, 528915122133, 528915122133, 528915122133]
 
 [flows.balances_except.steps.0]
 layout = "30b9cf3d52db984d"
-receipt = 1995138632010
+receipt = 1995055698206
 
 [flows.balances_except.steps.2]
 layout = "426fc281f4e1b14f"
@@ -29,7 +29,7 @@ calls = [522077047438]
 
 [flows.balances_in_turn.steps.0]
 layout = "4c6e0d35e40b37e5"
-receipt = 2011137017322
+receipt = 2011054083518
 
 [flows.balances_in_turn.steps.2]
 layout = "2f02de331c316a03"
@@ -39,7 +39,7 @@ calls = [528915122133]
 
 [flows.read_then_forward.steps.0]
 layout = "9b4eacd66a07053d"
-receipt = 1965397227687
+receipt = 1965577755076
 
 [flows.read_then_forward.steps.1]
 layout = "1ecc1a69048620bc"
@@ -50,7 +50,7 @@ forward = 528915122133
 
 [flows.reported_failure.steps.0]
 layout = "50be6eae6d97fed2"
-receipt = 1950114102179
+receipt = 1950031168374
 
 [flows.reported_failure.steps.1]
 layout = "0411e85ccae4dcd2"
@@ -60,34 +60,34 @@ calls = [516374137152]
 
 [flows.reported_forward.steps.0]
 layout = "c79240eafb6bbb2e"
-receipt = 1959672591182
+receipt = 1960676976562
 
 [flows.reported_forward.steps.1]
 layout = "17c337f45257fa7b"
-receipt = 1418842547662
-finalize = 901624703383
+receipt = 1418985483481
+finalize = 902170638883
 calls = [516374137152]
-forward = 802309280074
+forward = 802655238763
 
 [flows.reported_reads.steps.0]
 layout = "9d6eecf88f66e1a2"
-receipt = 1922982506813
+receipt = 1924429205819
 
 [flows.reported_reads.steps.1]
 layout = "4ea3f76f55eb3694"
-receipt = 1390314580785
-finalize = 897870866584
+receipt = 1390153919640
+finalize = 898416802084
 calls = [516374137152]
 
 [flows.reported_reads.steps.2]
 layout = "3247c0450f2185f1"
-receipt = 1360845240837
-finalize = 846591483049
+receipt = 1361200760151
+finalize = 846855166138
 calls = [516374137152]
 
 [flows.reserve_and_check.steps.0]
 layout = "5206f7b1143a482f"
-receipt = 2320942612341
+receipt = 2321219058357
 
 [flows.reserve_and_check.steps.1]
 layout = "7b022e6be0523aea"
@@ -97,7 +97,7 @@ calls = [522237070413]
 
 [flows.sign_hash.steps.0]
 layout = "8bd5e359f49d3044"
-receipt = 2048298125675
+receipt = 2048242836472
 
 [flows.sign_hash.steps.1]
 layout = "529500e2cdeabcaf"
@@ -107,7 +107,7 @@ calls = [15000000000000]
 
 [flows.three_reads.steps.0]
 layout = "cb873efba019f1f2"
-receipt = 1968588542115
+receipt = 1968560897513
 
 [flows.three_reads.steps.1]
 layout = "1b3c892038b8953c"

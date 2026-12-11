@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{account, deploy, failure_text, record};
+use common::{account, deploy, example_token, failure_text, ft_balance, ft_register, record};
 use near_workspaces::network::Sandbox;
 use near_workspaces::result::ExecutionFinalResult;
 use near_workspaces::types::NearToken;
@@ -20,28 +20,10 @@ struct Env {
 /// Alice holds 1000; the receiver is registered.
 async fn setup() -> anyhow::Result<Env> {
     let worker = near_workspaces::sandbox().await?;
-    let token = deploy(&worker, "token", "near-flow-example-fungible-token").await?;
-    let receiver = deploy(&worker, "receiver", "near-flow-example-mock-receiver").await?;
     let alice = account(&worker, "alice").await?;
-    token
-        .call("new")
-        .args_json(json!({
-            "owner_id": alice.id(),
-            "total_supply": "1000",
-            "metadata": { "spec": "ft-1.0.0", "name": "Example", "symbol": "EX", "decimals": 24 },
-        }))
-        .transact()
-        .await?
-        .into_result()?;
-    let bounds: serde_json::Value = token.view("storage_balance_bounds").await?.json()?;
-    let cost: u128 = bounds["min"].as_str().unwrap().parse()?;
-    alice
-        .call(token.id(), "storage_deposit")
-        .args_json(json!({ "account_id": receiver.id() }))
-        .deposit(NearToken::from_yoctonear(cost))
-        .transact()
-        .await?
-        .into_result()?;
+    let token = example_token(&worker, "token", &alice, "1000").await?;
+    let receiver = deploy(&worker, "receiver", "near-flow-example-mock-receiver").await?;
+    ft_register(&alice, &token, receiver.id()).await?;
     Ok(Env { worker, token, receiver, alice })
 }
 
@@ -58,11 +40,11 @@ impl Env {
         Ok(record(&self.worker, res).await)
     }
 
-    async fn balances(&self) -> anyhow::Result<(String, String)> {
-        let of = |account: &near_workspaces::AccountId| {
-            self.token.view("ft_balance_of").args_json(json!({ "account_id": account }))
-        };
-        Ok((of(self.alice.id()).await?.json()?, of(self.receiver.id()).await?.json()?))
+    async fn balances(&self) -> anyhow::Result<(u128, u128)> {
+        Ok((
+            ft_balance(&self.token, self.alice.id()).await?,
+            ft_balance(&self.token, self.receiver.id()).await?,
+        ))
     }
 }
 
@@ -74,19 +56,19 @@ async fn ft_transfer_call_resolves_and_refunds() -> anyhow::Result<()> {
     let res = env.transfer_call("100", "keep").await?;
     assert!(res.is_success(), "{res:#?}");
     assert_eq!(res.json::<String>()?, "100");
-    assert_eq!(env.balances().await?, ("900".into(), "100".into()));
+    assert_eq!(env.balances().await?, (900, 100));
 
     // It returns 30 as unused: 30 comes back.
     let res = env.transfer_call("100", "return:30").await?;
     assert_eq!(res.json::<String>()?, "70");
-    assert_eq!(env.balances().await?, ("830".into(), "170".into()));
+    assert_eq!(env.balances().await?, (830, 170));
 
     // It reverts, or answers with something that isn't an amount: all of it
     // comes back.
     for msg in ["panic", "garbage"] {
         let res = env.transfer_call("100", msg).await?;
         assert_eq!(res.json::<String>()?, "0", "{msg}");
-        assert_eq!(env.balances().await?, ("830".into(), "170".into()), "{msg}");
+        assert_eq!(env.balances().await?, (830, 170), "{msg}");
     }
 
     // The refund is logged as a NEP-300 transfer back.
@@ -121,7 +103,7 @@ async fn ft_transfer_call_refuses_bad_requests() -> anyhow::Result<()> {
     )
     .await;
     assert!(failure_text(&res).contains("1 yoctoNEAR"), "{}", failure_text(&res));
-    assert_eq!(env.balances().await?, ("1000".into(), "0".into()));
+    assert_eq!(env.balances().await?, (1000, 0));
     Ok(())
 }
 

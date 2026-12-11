@@ -57,6 +57,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 | `cargo-near-flow` | `cargo near-flow profile`: measures flows' gas into `flow-gas.lock` |
 | `examples/exchange` | The ADR's withdrawal example, plus `join!`, locks, awaiting branches, `.forward()` |
 | `examples/fungible-token` | A NEP-141 token (with NEP-145, 148 and 300) whose `ft_transfer_call` is one flow, in place of `ft_resolve_transfer` |
+| `examples/swap` | Atomic swaps between two NEP-141 tokens: the take is a flow in `ft_on_transfer`, with its compensations under each `.await` |
 | `examples/mock-ft`, `examples/mock-receiver`, `examples/mock-signer`, `examples/probe` | Contracts for the sandbox tests |
 | `examples/sandbox-tests` | End-to-end tests on a NEAR sandbox node |
 
