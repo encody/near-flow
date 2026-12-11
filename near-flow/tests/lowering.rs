@@ -730,11 +730,11 @@ fn lab_with_prepaid(gas: u64) -> FlowTester<Lab> {
 /// Everything but the arguments of step 0's call: those are charged when
 /// it's scheduled, at what it sends. The second call's, built in a later
 /// receipt, are charged at their cap (a `String` key, 64 KiB).
-const BEFORE_STEP_0: u64 = 88_116_324_798_031;
+const BEFORE_STEP_0: u64 = 91_754_064_441_317;
 
 #[test]
 #[should_panic(
-    expected = "needs at least 88.1 Tgas of prepaid gas (88116324798031 gas), up to 113.0 Tgas (113027933474383 gas)"
+    expected = "needs at least 91.8 Tgas of prepaid gas (91754064441317 gas), up to 116.7 Tgas (116665673117669 gas)"
 )]
 fn underfunded_flow_fails_before_step_zero() {
     lab_with_prepaid(near_sdk::Gas::from_tgas(20).as_gas()).start(|c| c.sum_two(svc()));
@@ -744,7 +744,7 @@ fn underfunded_flow_fails_before_step_zero() {
 /// the call is scheduled. A panic there reverts the entry's receipt, so the
 /// flow still fails before anything commits.
 #[test]
-#[should_panic(expected = "(88120506128833 gas), got 88.1 Tgas")]
+#[should_panic(expected = "(91758245772119 gas), got 91.8 Tgas")]
 fn step_0s_arguments_are_checked_as_sent() {
     lab_with_prepaid(BEFORE_STEP_0 + 1_000_000_000).start(|c| c.sum_two(svc()));
 }
@@ -757,10 +757,10 @@ fn a_budget_with_step_0s_arguments_as_sent_is_enough() {
 
 #[test]
 #[should_panic(
-    expected = "needs at least 98.3 Tgas of prepaid gas (98263018112831 gas), up to 123.2 Tgas (123174626789183 gas)"
+    expected = "needs at least 101.9 Tgas of prepaid gas (101900757756117 gas), up to 126.8 Tgas (126812366432469 gas)"
 )]
 fn the_budget_covers_reloading_the_state_with_headroom() {
-    // 88.1 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas
+    // 91.8 Tgas, plus a load of 14,000 bytes (11,200 and 25%) at 702.2 Mgas
     // a byte, as only the entry loads the state (neither resume uses
     // `self`), and each of the three receipts reading its 11,200-byte length
     // at 9.4 Mgas a byte.

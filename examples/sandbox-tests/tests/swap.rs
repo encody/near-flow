@@ -175,7 +175,7 @@ async fn the_maker_cancels() -> anyhow::Result<()> {
 }
 
 /// The token passes on whatever the taker attached beyond its own budget
-/// (about 20 Tgas), and a take needs about 27 more. With too little, the
+/// (about 15 Tgas), and a take needs about 22 more. With too little, the
 /// swap's flow fails at its entry, before anything happens: the token
 /// refunds the taker and the offer stands.
 #[tokio::test]

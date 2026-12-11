@@ -30,6 +30,10 @@ struct Args {
     /// How much, in percent, the contract's state may grow while a flow is in
     /// flight.
     state_headroom: u8,
+    /// `max_code_size = <bytes>`: the largest the contract's Wasm will be,
+    /// for the contract-wide receipts' defaults when no test recorded its
+    /// size (`flow-gas.lock`'s `code_size`, which wins when present).
+    max_code_size: Option<u64>,
     /// Every argument but [`UNHASHED_ARGS`], as `key = value` sorted by
     /// key: they are part of the schema hash, but not their order or how a
     /// number is written.
@@ -39,8 +43,8 @@ struct Args {
 const ARGS_EXPECTED: &str = "near-flow: expected `max_result_len = <bytes>`, `max_args_len = <bytes>`, \
                              `max_continuation_len = <bytes>`, `unprofiled`, \
                              `warn_prepaid_gas_above = <Gas>`, `report_gas_above_percent = <percent>`, \
-                             `trace_labels = <n>`, `trace_notes = <n>`, `state_headroom = <percent>` \
-                             or `schema_version = <n>`";
+                             `trace_labels = <n>`, `trace_notes = <n>`, `state_headroom = <percent>`, \
+                             `max_code_size = <bytes>` or `schema_version = <n>`";
 
 /// The `#[flow(..)]` arguments named in [`ARGS_EXPECTED`], all optional,
 /// each at most once.
@@ -60,6 +64,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
         trace_labels: 8,
         trace_notes: 4,
         state_headroom: 25,
+        max_code_size: None,
         text: String::new(),
     };
     let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
@@ -116,6 +121,17 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
             let gas = gas_expr(&key, &nv.value)?;
             args.warn_prepaid_gas_above =
                 (gas.to_token_stream(), format!("`{}`", shown(&gas.to_token_stream())));
+        } else if key == "max_code_size" {
+            let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
+            let size: u64 = lit.base10_parse()?;
+            let max = near_flow_profile::fees::MAX_CONTRACT_SIZE;
+            if !(1..=max).contains(&size) {
+                return Err(syn::Error::new(
+                    lit.span(),
+                    format!("near-flow: `max_code_size` is in bytes, 1 to the protocol's {max}"),
+                ));
+            }
+            args.max_code_size = Some(size);
         } else if key == "schema_version" {
             // Only checked here: like the other arguments, it reaches
             // the schema hash through `text`.
@@ -139,7 +155,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
 /// they stay out of the schema hash (ADR 0005): thresholds for diagnostics,
 /// and how gas and sizes are planned, which a continuation carries as its
 /// reservation and its results' caps (ADR 0007).
-const UNHASHED_ARGS: [&str; 7] = [
+const UNHASHED_ARGS: [&str; 8] = [
     "warn_prepaid_gas_above",
     "report_gas_above_percent",
     "unprofiled",
@@ -147,6 +163,7 @@ const UNHASHED_ARGS: [&str; 7] = [
     "max_args_len",
     "max_continuation_len",
     "state_headroom",
+    "max_code_size",
 ];
 
 /// A gas argument's value: an expression of type `Gas` the compiler
@@ -284,7 +301,22 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let self_ty = &*item.self_ty;
     // Without a lockfile, the contract-wide receipts get the defaults.
     let empty = near_flow_profile::Lockfile::new();
-    let shared = crate::gas::Shared::from_lock(lockfile.unwrap_or(&empty));
+    let lock_or_empty = lockfile.unwrap_or(&empty);
+    let shared = crate::gas::Shared::from_lock(lock_or_empty, args.max_code_size);
+    // Defaults for a contract of the largest size the protocol allows are
+    // costly: say so, and how to avoid them.
+    let code_size_warning = crate::gas::Shared::assumes_max_code_size(lock_or_empty, args.max_code_size)
+        .then(|| {
+            let note = format!(
+                "near-flow: no code size is known for this contract, so `__flow_note`, `__flow_reject` and \
+                 `__flow_wrap` each reserve {} in every flow's budget: enough for a contract of the protocol's \
+                 {} bytes. Run `cargo near-flow profile`, which records the size, or declare the largest your \
+                 Wasm will be: `#[near_flow::flow(max_code_size = <bytes>)]`",
+                crate::gas::tgas(near_flow_profile::costs::defaults::shared(None)),
+                near_flow_profile::fees::MAX_CONTRACT_SIZE,
+            );
+            (note, item.self_ty.span())
+        });
     // Named for the block's first flow, so blocks of one contract don't clash.
     let first = item.items.iter().find_map(|it| match it {
         ImplItem::Fn(f) if f.sig.asyncness.is_some() => Some(f.sig.ident.unraw().to_string().to_uppercase()),
@@ -299,6 +331,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     };
     // A block without flows has none to share it.
     let mut helpers = if first.is_some() { contract_meta(&contract) } else { TokenStream::new() };
+    if let (Some(first), Some((note, at))) = (&first, code_size_warning) {
+        helpers.extend(compile_warning(
+            &format_ident!("__flow_{}_code_size_warning", first.to_lowercase()),
+            quote!(true),
+            &note,
+            at,
+        ));
+    }
     let mut new_items = Vec::new();
     let mut errors = Vec::new();
     // Whether any flow here needs `flow-gas.lock`.
@@ -1487,6 +1527,30 @@ mod tests {
         }
     }
 
+    /// The expansion of a contract with one flow, under `attr`.
+    fn expand_ok(attr: proc_macro2::TokenStream) -> String {
+        let item = quote! {
+            #[near]
+            impl C {
+                pub async fn f(&mut self, a: u64) -> Result<u64, String> { Ok(a) }
+            }
+        };
+        super::expand(attr, item).unwrap().to_string()
+    }
+
+    /// Without a recorded or declared code size, the contract-wide
+    /// receipts' defaults are for a 4 MiB contract, and the build says so.
+    #[test]
+    fn the_largest_code_size_is_assumed_out_loud() {
+        assert!(expand_ok(quote!(unprofiled)).contains("no code size is known for this contract"));
+        let declared = expand_ok(quote!(unprofiled, max_code_size = 300_000));
+        assert!(!declared.contains("no code size is known"), "{declared}");
+        let none = super::parse_args(quote!(max_code_size = 0)).err().unwrap().to_string();
+        assert!(none.contains("1 to the protocol's 4194304"), "{none}");
+        let over = super::parse_args(quote!(max_code_size = 4194305)).err().unwrap().to_string();
+        assert!(over.contains("1 to the protocol's 4194304"), "{over}");
+    }
+
     /// A `.forward()` anywhere but the flow's tail is a compile error.
     #[test]
     fn a_forward_must_be_returned() {
@@ -1640,14 +1704,14 @@ mod tests {
 
     #[test]
     fn rejects_flows_over_the_gas_cap() {
-        let awaits = (0..46).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let awaits = (0..45).map(|_| quote! { let _ = X::at(&t).go().await; });
         let err = expand_err(quote! { #(#awaits)* Ok(a) });
         assert!(
             err.contains("more than the 1000.0 Tgas prepaid gas limit")
-                && err.contains("it needs 1019.3 Tgas"),
+                && err.contains("it needs 1001.2 Tgas"),
             "{err}"
         );
-        let awaits = (0..45).map(|_| quote! { let _ = X::at(&t).go().await; });
+        let awaits = (0..44).map(|_| quote! { let _ = X::at(&t).go().await; });
         assert_eq!(expand_err(quote! { #(#awaits)* Ok(a) }), "");
     }
 

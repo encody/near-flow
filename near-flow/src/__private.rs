@@ -621,6 +621,46 @@ pub struct InfallibleReturn;
 /// ```
 pub struct ResultReturnMustBeSpelledOut;
 
+/// A contract with no recorded or declared code size is warned that the
+/// contract-wide receipts' defaults are for the protocol's largest contract:
+///
+/// ```compile_fail
+/// #![deny(deprecated)]
+/// use near_sdk::{near, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flow(unprofiled)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         1
+///     }
+/// }
+/// ```
+///
+/// Declaring its largest size, `max_code_size`, silences it:
+///
+/// ```
+/// #![deny(deprecated)]
+/// use near_sdk::{near, PanicOnDefault};
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flow(unprofiled, max_code_size = 300_000)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self) -> u64 {
+///         1
+///     }
+/// }
+/// ```
+pub struct CodeSizeWarning;
+
 /// Doctests of what `#[flow]` refuses, or warns of, at compile time.
 ///
 /// A budget within `warn_prepaid_gas_above` gives no warning:
@@ -633,7 +673,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flow(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1000))]
+/// #[near_flow::flow(unprofiled, max_code_size = 300_000, warn_prepaid_gas_above = Gas::from_tgas(1000))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {
@@ -652,7 +692,7 @@ pub struct ResultReturnMustBeSpelledOut;
 /// #[derive(PanicOnDefault)]
 /// pub struct C {}
 ///
-/// #[near_flow::flow(unprofiled, warn_prepaid_gas_above = Gas::from_tgas(1))]
+/// #[near_flow::flow(unprofiled, max_code_size = 300_000, warn_prepaid_gas_above = Gas::from_tgas(1))]
 /// #[near]
 /// impl C {
 ///     pub async fn f(&mut self) -> u64 {

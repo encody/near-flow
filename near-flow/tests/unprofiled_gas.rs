@@ -1,5 +1,8 @@
 //! Unprofiled flows (ADR 0007): no lockfile bounds; calls get the gas their
 //! settings ask for, and resume steps share unused gas with them.
+// This contract has no recorded or declared code size: its budgets include
+// the 4 MiB fallback near-flow warns about.
+#![allow(deprecated)]
 
 use near_flow::FlowTester;
 use near_sdk::test_utils::VMContextBuilder;
@@ -174,7 +177,8 @@ fn an_interface_exact_setting_is_a_call_exact_setting() {
 }
 
 /// Without a declared minimum, the entry checks for the defaults (entry 10,
-/// resume 10, finalizer 8, reject 3 and `__flow_note` 3 Tgas), the receipts'
+/// resume 10, finalizer 8, and 4.8 each for reject and `__flow_note`, loading a
+/// contract of the 4 MiB the protocol allows), the receipts'
 /// fees (6.1 Tgas), and the sizes the budget charges: 0.4 Tgas (the flow's
 /// outcome, the state's length, the continuation). The call's arguments
 /// are charged as it's scheduled, at what it sends: its `String` key would
@@ -182,7 +186,7 @@ fn an_interface_exact_setting_is_a_call_exact_setting() {
 /// will use.
 #[test]
 #[should_panic(
-    expected = "needs at least 41.2 Tgas of prepaid gas (41213060286014 gas), up to 66.1 Tgas (66124668962366 gas)"
+    expected = "needs at least 44.9 Tgas of prepaid gas (44850799929300 gas), up to 69.8 Tgas (69762408605652 gas)"
 )]
 fn the_default_budget_is_a_minimum() {
     tester(20).start(|c| c.read(svc()));

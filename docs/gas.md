@@ -33,7 +33,12 @@ bound is what its static gas pays for: its receipt and every receipt it causes, 
 execution fee. The contract-wide `__flow_note`, `__flow_reject` and `__flow_wrap` are
 profiled from any test that creates them, and the lines they log (at most 512 bytes) are
 charged by size; their code is near-flow's, so without a measurement they get a default
-rather than a gap. Each step's bounds
+rather than a gap. They never read the contract's state, so the default is near-flow's own
+code (0.25 Tgas, over twice what its sandbox tests measure) plus loading the contract's Wasm
+at its size (about 1.1 Tgas per MB). The size is the one the profiler recorded
+(`code_size`), else the one declared with `#[near_flow::flow(max_code_size = <bytes>)]`,
+else the protocol's 4 MiB maximum: about 4.8 Tgas each, which the build warns about. The
+profiler fails if one of them ever uses more than its default. Each step's bounds
 carry a hash of its code. A wasm build fails if the lockfile has no bound for a receipt,
 finalizer or call the flow creates, or if a step changed since it was profiled: defaults
 would only be guesses. Moving a flow
@@ -137,4 +142,5 @@ it committed, without the compensation written in it. The entry checks only for 
 defaults; `#[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(200))]` raises that check
 (a floor the flow may spend past, not a cap; any constant `Gas` expression). `reserve_gas!` and
 `exact_gas!` have no effect in an unprofiled flow. A contract whose flows are all
-unprofiled needs no lockfile.
+unprofiled needs no lockfile; it has no recorded code size either, so declare its largest
+Wasm with `max_code_size` to avoid the 4 MiB defaults [above](#profiling-flow-gaslock).

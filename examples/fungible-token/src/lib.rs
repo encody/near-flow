@@ -16,7 +16,7 @@
 //! bounds instead of at the 64 KiB default cap for an unbounded `String`.
 //! A longer `msg` is refused when the arguments are read.
 //!
-//! **Gas.** The flow needs about 20 Tgas of prepaid gas (24 with a `msg` at
+//! **Gas.** The flow needs about 15 Tgas of prepaid gas (19 with a `msg` at
 //! its bound). `ft_on_transfer` reserves nothing (its interface's
 //! `#[exact_gas]` of 0): the receiver gets whatever the caller attached
 //! beyond that, as with any NEP-141 token, so what a transfer needs depends

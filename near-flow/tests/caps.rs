@@ -1,6 +1,9 @@
 //! Size caps (ADR 0002, C): every size the budget charges is a ceiling.
 //! Arguments or a continuation over theirs fail the flow; a result is read at
 //! most at its own, whatever cap the call sets.
+// This contract has no recorded or declared code size, and its budgets are
+// pinned with the 4 MiB fallback near-flow warns about.
+#![allow(deprecated)]
 
 use near_flow::{BoundedString, FlowTester};
 use near_sdk::test_utils::VMContextBuilder;
@@ -131,7 +134,7 @@ fn a_result_cap_above_its_charge_reads_at_the_charge() {
 }
 
 /// Before step 0 runs, the entry checks everything but the calls' arguments.
-const BEFORE_STEP_0: u64 = 41_291_207_117_222;
+const BEFORE_STEP_0: u64 = 44_928_946_760_508;
 
 fn with_prepaid(gas: u64) -> FlowTester<Caps> {
     let t = tester();
@@ -144,10 +147,10 @@ fn with_prepaid(gas: u64) -> FlowTester<Caps> {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 41.3 Tgas of prepaid gas (41291207117222 gas), up to 41.3 Tgas \
-                           (41303370988646 gas) with the arguments of the calls it makes first, got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 44.9 Tgas of prepaid gas (44928946760508 gas), up to 44.9 Tgas \
+                           (44941110631932 gas) with the arguments of the calls it makes first, got 20.0 Tgas")]
 fn bounded_interfaces_are_charged_at_their_bounds() {
-    // An unprofiled flow's 40.1 Tgas of defaults and receipt fees, then 0.6
+    // An unprofiled flow's 43.7 Tgas of defaults and receipt fees, then 0.6
     // Tgas by size: the call's result at its type's bound (a `u64`, 20), the
     // continuation's trace fields, the flow's parameters at their bound (in
     // a wasm build, at their length) and its outcome (a `u64`, or an error
@@ -172,7 +175,7 @@ fn step_0s_calls_are_charged_their_arguments_as_sent() {
     assert_eq!(start("k").ok(), Some(true), "11 bytes of arguments fit");
     let err = start(&"k".repeat(16)).unwrap_err();
     let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(msg.contains("(41301090262754 gas)"), "26 bytes don't: {msg}");
+    assert!(msg.contains("(44938829906040 gas)"), "26 bytes don't: {msg}");
 }
 
 #[test]

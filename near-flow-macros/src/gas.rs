@@ -38,8 +38,7 @@ use crate::call_sites::CallSite;
 use crate::lower::{Edges, LoopInfo};
 
 use near_flow_profile::costs::defaults::{
-    ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, NOTE as NOTE_GAS, REJECT as REJECT_GAS,
-    RESUME as RESUME_GAS, WRAP as WRAP_GAS,
+    shared as shared_default, ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, RESUME as RESUME_GAS,
 };
 
 /// Method name and argument bytes of the receipts near-flow creates, for
@@ -57,8 +56,9 @@ const CALL_FEE: u64 = fees::receipt(false, METHOD_BYTES);
 
 /// The contract-wide receipts' static gas: their code, profiled from any
 /// test that creates them (`flow-gas.lock`'s `note`, `reject` and `wrap`) or
-/// near-flow's defaults, and the longest line each logs, by size. Their code
-/// is near-flow's, the same in every contract, so a default isn't a gap.
+/// near-flow's default for the contract's profiled code size, and the
+/// longest line each logs, by size. Their code is near-flow's, the same in
+/// every contract, so a default isn't a gap.
 #[derive(Clone, Copy, Debug)]
 pub struct Shared {
     pub note: u64,
@@ -67,14 +67,26 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn from_lock(lock: &Lockfile) -> Shared {
+    /// `max_code_size` is the contract's declared largest Wasm, used when
+    /// no test recorded its size.
+    pub fn from_lock(lock: &Lockfile, max_code_size: Option<u64>) -> Shared {
         const LINE: u64 = MAX_LINE as u64 * prices::LINE_BYTE;
+        let default = shared_default(lock.code_size.or(max_code_size));
         Shared {
-            note: lock.note.unwrap_or(NOTE_GAS) + LINE,
+            note: lock.note.unwrap_or(default) + LINE,
             // Logged, then panicked with.
-            reject: lock.reject.unwrap_or(REJECT_GAS) + 2 * LINE,
-            wrap: lock.wrap.unwrap_or(WRAP_GAS) + LINE,
+            reject: lock.reject.unwrap_or(default) + 2 * LINE,
+            wrap: lock.wrap.unwrap_or(default) + LINE,
         }
+    }
+
+    /// Whether a default is planned for a contract of the protocol's
+    /// largest size: one of the receipts is unprofiled, and neither a
+    /// recorded nor a declared size is known.
+    pub fn assumes_max_code_size(lock: &Lockfile, max_code_size: Option<u64>) -> bool {
+        lock.code_size.is_none()
+            && max_code_size.is_none()
+            && (lock.note.is_none() || lock.reject.is_none() || lock.wrap.is_none())
     }
 
     /// `__flow_note`, which a flow ending may create: its static gas and
@@ -1003,7 +1015,7 @@ mod tests {
     const NO_CAPS: SizeCaps = SizeCaps { result: 0, args: 0, continuation: 0 };
 
     fn shared() -> Shared {
-        Shared::from_lock(&Lockfile::new())
+        Shared::from_lock(&Lockfile::new(), None)
     }
 
     fn flow_sizes() -> FlowSizes {
@@ -1026,6 +1038,23 @@ mod tests {
     #[allow(non_snake_case)]
     fn NOTE() -> u64 {
         shared().note_cost()
+    }
+
+    #[test]
+    fn shared_defaults_use_the_recorded_size_then_the_declared_one() {
+        use near_flow_profile::costs::defaults::shared as default;
+        let mut lock = Lockfile::new();
+        let line = |s: Shared| s.note - MAX_LINE as u64 * prices::LINE_BYTE;
+        assert_eq!(line(Shared::from_lock(&lock, None)), default(None));
+        assert!(Shared::assumes_max_code_size(&lock, None));
+        assert_eq!(line(Shared::from_lock(&lock, Some(300_000))), default(Some(300_000)));
+        assert!(!Shared::assumes_max_code_size(&lock, Some(300_000)));
+        lock.code_size = Some(200_000);
+        assert_eq!(line(Shared::from_lock(&lock, Some(300_000))), default(Some(200_000)), "recorded wins");
+        // All three profiled: no default is used, whatever the size.
+        lock.code_size = None;
+        (lock.note, lock.reject, lock.wrap) = (Some(1), Some(1), Some(1));
+        assert!(!Shared::assumes_max_code_size(&lock, None));
     }
 
     #[test]
