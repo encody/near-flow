@@ -1,5 +1,8 @@
 //! Unprofiled flows (ADR 0007): no lockfile bounds; calls get the gas their
 //! settings ask for, and resume steps share unused gas with them.
+// This contract has no recorded or declared code size: its budgets include
+// the 4 MiB fallback near-flow warns about.
+#![allow(deprecated)]
 
 use near_flow::FlowTester;
 use near_sdk::test_utils::VMContextBuilder;

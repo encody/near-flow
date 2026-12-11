@@ -1,6 +1,9 @@
 //! Size caps (ADR 0002, C): every size the budget charges is a ceiling.
 //! Arguments or a continuation over theirs fail the flow; a result is read at
 //! most at its own, whatever cap the call sets.
+// This contract has no recorded or declared code size, and its budgets are
+// pinned with the 4 MiB fallback near-flow warns about.
+#![allow(deprecated)]
 
 use near_flow::{BoundedString, FlowTester};
 use near_sdk::test_utils::VMContextBuilder;
