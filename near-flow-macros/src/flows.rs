@@ -1195,7 +1195,6 @@ fn expand_flow(
                     &__flow_sizes,
                     __flow_costs[Self::#entry_at],
                     __flow_with_args,
-                    __flow_entry_len.is_some(),
                 );
                 #without_args
                 let __flow_need = __flow_budget(&Self::#costs_fn(&__flow_sizes));

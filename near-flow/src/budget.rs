@@ -11,11 +11,12 @@
 //!
 //! [`FlowRun::budget`](crate::FlowRun::budget) gives the breakdown of the
 //! run's entry. With [`OUT_ENV`] set, every entry also appends its
-//! breakdown to that file, which `cargo near-flow budget` reads.
+//! breakdown to that file.
 //!
-//! The parameters are charged at their length, as the entry charges them;
-//! everything else at its bound, the arguments of the calls the entry's own
-//! receipt makes included (the entry checks those again at what they send).
+//! Everything is charged at its bound: the parameters too, which a wasm
+//! entry charges at their length, and the arguments of the calls the
+//! entry's own receipt makes (the entry checks those again at what they
+//! send). So a native budget can be larger than the one on chain.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -65,7 +66,7 @@ impl fmt::Display for Budget {
 
 /// `gas` in Tgas, to the thousandth.
 fn tgas(gas: u64) -> String {
-    let thousandths = (gas + TGAS / 2000) / (TGAS / 1000);
+    let thousandths = gas.saturating_add(TGAS / 2000) / (TGAS / 1000);
     format!("{}.{:03} Tgas", thousandths / 1000, thousandths % 1000)
 }
 
@@ -107,7 +108,7 @@ pub struct Plan {
     /// `__flow_reject`, which the outermost finalizer may create.
     pub reject: u64,
     /// Where the flow's parameters are in the sizes table: the term
-    /// decoding them is labelled with how they were charged.
+    /// decoding them is labelled with their bound.
     pub params: usize,
 }
 
@@ -115,7 +116,7 @@ struct Eval<'a> {
     plan: &'a Plan,
     sizes: &'a [Size],
     values: Vec<u64>,
-    /// How the parameters were charged, for their term's label.
+    /// The parameters' bound, for their term's label.
     params_charged: String,
 }
 
@@ -181,25 +182,10 @@ impl Eval<'_> {
 /// Records the entry's breakdown at `sizes`. `entry_cost` is the entry
 /// receipt's cost as the generated costs function computed it, and
 /// `required` the prepaid gas its check asks for, `min_prepaid_gas`
-/// included. `params_at_length`: the entry charged its parameters at their
-/// length (as a wasm build does), not at their bound (as when a native test
-/// calls the method directly).
+/// included.
 #[doc(hidden)]
-pub fn record(
-    package: &str,
-    flow: &str,
-    plan: Plan,
-    sizes: &[Size],
-    entry_cost: u64,
-    required: u64,
-    params_at_length: bool,
-) {
-    let len = sizes[plan.params].len;
-    let params_charged = if params_at_length {
-        format!("at their {len} bytes")
-    } else {
-        format!("at their bound of {len} bytes")
-    };
+pub fn record(package: &str, flow: &str, plan: Plan, sizes: &[Size], entry_cost: u64, required: u64) {
+    let params_charged = format!("at their bound of {} bytes", sizes[plan.params].len);
     let mut eval = Eval { plan: &plan, sizes, values: Vec::with_capacity(plan.nodes.len()), params_charged };
     for node in &plan.nodes {
         let value = eval.value(node);
@@ -215,12 +201,17 @@ pub fn record(
     let budget = Budget { package: package.to_owned(), flow: flow.to_owned(), total: required, lines };
     if let Some(path) = std::env::var_os(OUT_ENV) {
         use std::io::Write;
-        let line = serde_json::to_string(&budget).expect("a budget serializes");
+        // Tests run on parallel threads: each line is written whole, one
+        // writer at a time.
+        static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let mut line = serde_json::to_string(&budget).expect("a budget serializes");
+        line.push('\n');
+        let _guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut f| writeln!(f, "{line}"))
+            .and_then(|mut f| f.write_all(line.as_bytes()))
             .unwrap_or_else(|e| panic!("near-flow: writing to {OUT_ENV} ({}): {e}", path.to_string_lossy()));
     }
     LAST.with(|l| *l.borrow_mut() = Some(budget));
@@ -258,7 +249,7 @@ mod tests {
             reject: 1,
             params: 1,
         };
-        record("pkg", "f", plan, &[size(0, 0), size(0, 4)], 23, 24, false);
+        record("pkg", "f", plan, &[size(0, 0), size(0, 4)], 23, 24);
         let budget = take_last().unwrap();
         let shown: Vec<(usize, &str, u64)> =
             budget.lines.iter().map(|l| (l.depth, l.label.as_str(), l.gas)).collect();

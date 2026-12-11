@@ -1042,8 +1042,8 @@ impl<'a> Planner<'a> {
                 own.push(G::term("loading and saving the state, with headroom", G::Recv(STATE)));
             }
             if s == 0 {
-                // `near_flow::budget` completes this label with how they
-                // were charged (`Plan::params`).
+                // `near_flow::budget` completes this label with their bound
+                // (`Plan::params`).
                 own.push(G::term("decoding the parameters", G::Recv(PARAMS)));
             }
             let label = match mode {

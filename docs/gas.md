@@ -50,11 +50,11 @@ flow `ft_on_transfer` (near-flow-example-swap): 41.081 Tgas of prepaid gas
   `__flow_reject`, if the flow fails                          2.084 Tgas
 ```
 
-Each line's terms follow it, indented, and add up to it. Where the flow can continue in
-several ways, the breakdown follows the most expensive, as the budget does. A wasm entry
-charges the parameters at their length; a native test that calls the method directly
-charges them at their bound, so a native budget can be larger than the one on chain. The
-breakdown says which.
+Each line's terms follow it, indented, and add up to it; a loop's, once per iteration of its
+bound. The top lines add up to the budget, unless a `min_prepaid_gas` is more. Where the
+flow can continue in several ways, the breakdown follows the most expensive, as the budget
+does. A native build charges the parameters at their bound, where a wasm entry charges
+them at their length, so a native budget can be larger than the one on chain.
 
 ## Profiling: `flow-gas.lock`
 
