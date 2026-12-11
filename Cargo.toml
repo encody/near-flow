@@ -19,7 +19,7 @@ members = [
     "examples/sandbox-tests",
 ]
 # The sandbox tests download a NEAR sandbox node; run them explicitly with
-# `cargo test -p near-flow-sandbox-tests` (see README).
+# `cargo test -p near-flow-sandbox-tests` (see docs/testing.md).
 default-members = [
     "borsh-bounded",
     "borsh-bounded-derive",
