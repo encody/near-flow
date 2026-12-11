@@ -35,7 +35,6 @@ A flow that has to refuse a second caller writes that state itself: a pool check
 
 - One concurrency model, the one compensation already uses: what a flow holds is in its carried locals, bounded and visible in the continuation, and what it gives back is in the branch under the call.
 - A panic in a resume step after the move-out leaves the moved state out (the step reverts; the values in its continuation are gone). This is the exposure ADR 0001 already accepts for a panic inside an `else` branch, and it is recovered the same way, by an administrative method. A lock would have been released, but over state whose compensation never ran, which is not safer.
-- A contract that used `Locks` (none outside this repository) has to migrate when it upgrades. `Locks<K>` was a field of its state struct, stored as its prefix, so the new struct without it doesn't decode the old state: its `migrate` reads the old layout and writes the new one, without the field. Its lock records stay in storage as dead keys (under each `Locks` prefix, and `__nf:held:<id>`), costing staking until the migration deletes them; near-flow can't, since the prefixes are the contract's.
 - The finalizer does less: ending a flow drops one in-flight record. Where earlier ADRs say that ending a flow, or a finalizer, "releases the flow's locks", read "ends the flow". The finalizer still exists to report a panicked step as a failure, which is why ADR 0001's rejection of an optional finalizer stands.
 
 ## Alternatives considered

@@ -36,11 +36,3 @@ flows ([ADR 0005](adr/0005-flow-compatibility-is-declared.md)):
 Bumping it rejects every continuation the impl block's flows wrote before. It is per impl
 block: a contract with several `#[flow]` blocks bumps each block whose flows the change
 affects.
-
-## Contracts that used `Locks`
-
-near-flow no longer has `Locks` ([ADR 0009](adr/0009-no-locks.md)). A contract that kept one in its
-state struct changes that struct's layout when it drops the field, so its `migrate` reads the old
-state (a copy of the old struct, with a `Vec<u8>` where each `Locks` was) and writes the new one.
-It can delete the lock records there too: they sit under each `Locks` prefix, and the list of a
-flow's locks under `__nf:held:` followed by the flow id.
