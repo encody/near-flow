@@ -801,8 +801,6 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
 
 use near_flow_gas::costs;
 
-pub use costs::messages::MAX_LINE;
-
 #[cfg(feature = "sandbox")]
 mod rpc {
     use near_jsonrpc_primitives::types::transactions::TransactionInfo;
@@ -811,10 +809,10 @@ mod rpc {
     use near_workspaces::network::Sandbox;
     use near_workspaces::Worker;
 
-    /// Fails unless the node charges [`super::fees`] for the receipts
+    /// Fails unless the node charges [`costs::fees`] for the receipts
     /// near-flow creates and the host functions it prices.
     pub async fn check_fees(worker: &Worker<Sandbox>) {
-        use near_flow_gas::costs::fees::*;
+        use crate::costs::fees::*;
         let config = worker
             .protocol_config(BlockReference::Finality(Finality::Final))
             .await
@@ -1324,7 +1322,7 @@ mod tests {
     #[test]
     fn the_shared_receipts_default_scales_with_the_code() {
         use costs::defaults::{shared, SHARED_CODE};
-        use near_flow_gas::costs::fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
+        use crate::costs::fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
         assert_eq!(shared(Some(1000)), SHARED_CODE + CONTRACT_LOADING_BASE + 1000 * CONTRACT_LOADING_BYTE);
         // Unknown: the largest contract the protocol allows.
         assert_eq!(shared(None), shared(Some(MAX_CONTRACT_SIZE)));

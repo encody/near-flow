@@ -58,7 +58,7 @@ use proc_macro::TokenStream;
 ///
 /// A flow may carry `#[flow(unprofiled)]` or `#[flow(unprofiled,
 /// min_prepaid_gas = Gas::from_tgas(200))]` (ADR 0007): it needs no `flow-gas.lock` bounds. Its receipts
-/// get near-flow's defaults (`near_flow::config::costs::defaults`), its calls the gas their own settings
+/// get near-flow's defaults (`near_flow_gas::costs::defaults`), its calls the gas their own settings
 /// ask for, and its resume steps share unused gas with the calls, as a
 /// hand-written callback does. Finalizers keep their fixed reservations, so
 /// a failure is always reported, but a resume step may run out of gas: its

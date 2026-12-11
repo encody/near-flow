@@ -10,5 +10,6 @@
 /// (`near_flow::budget`) and `cargo near-flow budget` reads it.
 pub mod budget;
 /// near-flow's cost model: protocol fees, calibrated prices and the
-/// defaults unprofiled flows get.
+/// defaults unprofiled flows get. The one table the planner, the runtime,
+/// the profiler's fee check and the calibration test all read.
 pub mod costs;
