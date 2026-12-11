@@ -201,17 +201,18 @@ pub fn record(package: &str, flow: &str, plan: Plan, sizes: &[Size], entry_cost:
     let budget = Budget { package: package.to_owned(), flow: flow.to_owned(), total: required, lines };
     if let Some(path) = std::env::var_os(OUT_ENV) {
         use std::io::Write;
-        // Tests run on parallel threads: each line is written whole, one
-        // writer at a time.
-        static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // Tests run on parallel threads, and in parallel processes: each
+        // line is written whole, one writer at a time.
         let mut line = serde_json::to_string(&budget).expect("a budget serializes");
         line.push('\n');
-        let _guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .and_then(|mut f| {
+                f.lock()?;
+                f.write_all(line.as_bytes())
+            })
             .unwrap_or_else(|e| panic!("near-flow: writing to {OUT_ENV} ({}): {e}", path.to_string_lossy()));
     }
     LAST.with(|l| *l.borrow_mut() = Some(budget));
