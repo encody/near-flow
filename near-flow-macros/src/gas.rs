@@ -398,10 +398,15 @@ impl Plan {
         self.numbers.receipts[&(Mode::Flow, 0)].saturating_add(self.shared.reject_cost())
     }
 
-    /// Whether [`Plan::min_budget`] counts a loop bound written as a
-    /// constant expression as 1.
-    pub fn has_expr_bounds(&self) -> bool {
-        self.receipts.values().chain(self.loops.values()).any(G::has_expr_bound)
+    /// [`Plan::min_budget`], with what it leaves out, for messages:
+    /// "at least 35.8 Tgas before sizes".
+    pub fn min_budget_shown(&self) -> String {
+        let mut shown = format!("at least {} before sizes", tgas(self.min_budget()));
+        // A loop bound written as a constant expression, counted as 1.
+        if self.receipts.values().chain(self.loops.values()).any(G::has_expr_bound) {
+            shown.push_str(", counting loop bounds written as constants as 1");
+        }
+        shown
     }
 
     /// `const` items for every receipt's and loop iteration's cost with

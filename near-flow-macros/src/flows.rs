@@ -911,7 +911,7 @@ fn expand_flow(
     if gas.min_budget() > crate::gas::MAX_PREPAID_GAS {
         return Err(syn::Error::new(
             f.sig.ident.span(),
-            format!("near-flow: {cap_message} (it needs {})", crate::gas::tgas(gas.min_budget())),
+            format!("near-flow: {cap_message} (it needs {})", gas.min_budget_shown()),
         ));
     }
     let names = crate::gas::Names { prefix: &prefix };
@@ -992,12 +992,7 @@ fn expand_flow(
     // expressions): a deprecated item the compiler picks only when its
     // condition holds.
     let mut checks = TokenStream::new();
-    // The figure the macro knows: sizes, and loop bounds only the compiler
-    // evaluates, come on top.
-    let mut known = format!("at least {} before sizes", crate::gas::tgas(gas.min_budget()));
-    if gas.has_expr_bounds() {
-        known.push_str(", counting loop bounds written as constants as 1");
-    }
+    let mut known = gas.min_budget_shown();
     if flow_opts.min_prepaid_gas.is_some() {
         known.push_str("; its `min_prepaid_gas` may be more");
     }
@@ -1523,14 +1518,18 @@ mod tests {
         assert_ne!(canonical("a b"), canonical("ab"));
     }
 
-    fn expand_err(body: proc_macro2::TokenStream) -> String {
-        let item = quote! {
+    /// A contract with one flow, whose body is `body`.
+    fn contract(body: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        quote! {
             #[near]
             impl C {
                 pub async fn f(&mut self, a: u64) -> Result<u64, String> { #body }
             }
-        };
-        match super::expand(proc_macro2::TokenStream::new(), item) {
+        }
+    }
+
+    fn expand_err(body: proc_macro2::TokenStream) -> String {
+        match super::expand(proc_macro2::TokenStream::new(), contract(body)) {
             Ok(_) => String::new(),
             Err(e) => e.to_string(),
         }
@@ -1543,13 +1542,7 @@ mod tests {
 
     /// The expansion of a contract whose flow has `body`, under `attr`.
     fn expand_body(attr: proc_macro2::TokenStream, body: proc_macro2::TokenStream) -> String {
-        let item = quote! {
-            #[near]
-            impl C {
-                pub async fn f(&mut self, a: u64) -> Result<u64, String> { #body }
-            }
-        };
-        super::expand(attr, item).unwrap().to_string()
+        super::expand(attr, contract(body)).unwrap().to_string()
     }
 
     /// The `warn_prepaid_gas_above` warning gives the figure the macro
@@ -1741,7 +1734,7 @@ mod tests {
         let err = expand_err(quote! { #(#awaits)* Ok(a) });
         assert!(
             err.contains("more than the 1000.0 Tgas prepaid gas limit")
-                && err.contains("it needs 1001.2 Tgas"),
+                && err.contains("it needs at least 1001.2 Tgas before sizes"),
             "{err}"
         );
         let awaits = (0..44).map(|_| quote! { let _ = X::at(&t).go().await; });
