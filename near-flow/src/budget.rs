@@ -146,22 +146,22 @@ impl Eval<'_> {
 pub fn record(package: &str, flow: &str, plan: Plan, sizes: &[Size], entry_cost: u64, required: u64) {
     let budget = breakdown(package, flow, plan, sizes, entry_cost, required);
     if let Some(path) = std::env::var_os(OUT_ENV) {
-        use std::io::Write;
-        // Tests run on parallel threads, and in parallel processes: each
-        // line is written whole, one writer at a time.
-        let mut line = serde_json::to_string(&budget).expect("a budget serializes");
-        line.push('\n');
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| {
-                f.lock()?;
-                f.write_all(line.as_bytes())
-            })
+        append(std::path::Path::new(&path), &budget)
             .unwrap_or_else(|e| panic!("near-flow: writing to {OUT_ENV} ({}): {e}", path.to_string_lossy()));
     }
     LAST.with(|l| *l.borrow_mut() = Some(budget));
+}
+
+/// Appends `budget` to the file at `path`, as a line of JSON. Tests run on
+/// parallel threads, and in parallel processes: each line is written whole,
+/// one writer at a time.
+fn append(path: &std::path::Path, budget: &Budget) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut line = serde_json::to_string(budget).expect("a budget serializes");
+    line.push('\n');
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    file.lock()?;
+    file.write_all(line.as_bytes())
 }
 
 /// The breakdown [`record`] records.
@@ -222,6 +222,19 @@ mod tests {
             params: 1,
         };
         let budget = breakdown("pkg", "f", plan, &[size(0, 0), size(0, 4)], 23, 24);
+
+        // As `cargo near-flow budget` reads it: one line of JSON each.
+        let path = std::env::temp_dir().join(format!("near-flow-budget-test-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        append(&path, &budget).unwrap();
+        append(&path, &budget).unwrap();
+        let read: Vec<Budget> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read, [budget.clone(), budget.clone()]);
         let shown: Vec<(usize, &str, u64)> =
             budget.lines.iter().map(|l| (l.depth, l.label.as_str(), l.gas)).collect();
         assert_eq!(

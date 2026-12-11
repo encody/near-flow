@@ -56,7 +56,8 @@ enum NearFlow {
 
 #[derive(clap::Args)]
 struct BudgetArgs {
-    /// Only this package's flows; also passed to `cargo test`.
+    /// Runs only this package's tests (`cargo test --package`); the list has
+    /// every flow they started, whichever package defines it.
     #[arg(short, long, value_name = "SPEC")]
     package: Option<String>,
     /// The flow to break down.
@@ -352,9 +353,7 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
     // Each flow's runs.
     let mut flows: BTreeMap<(String, String), Vec<Budget>> = BTreeMap::new();
     for b in recorded {
-        if args.package.as_ref().is_none_or(|p| *p == b.package) {
-            flows.entry((b.package.clone(), b.flow.clone())).or_default().push(b);
-        }
+        flows.entry((b.package.clone(), b.flow.clone())).or_default().push(b);
     }
     if flows.is_empty() {
         return Err(if tests_failed {
@@ -371,7 +370,12 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
             let matching: Vec<_> = flows.iter().filter(|((_, f), _)| f == flow).collect();
             if matching.is_empty() {
                 let known: Vec<String> = flows.keys().map(|(p, f)| format!("{p}: {f}")).collect();
-                return Err(format!("no test ran flow `{flow}`; these did run:\n  {}", known.join("\n  ")));
+                let mut message =
+                    format!("no test ran flow `{flow}`; these did run:\n  {}", known.join("\n  "));
+                if tests_failed {
+                    message = format!("{failed}, and {message}");
+                }
+                return Err(message);
             }
             for (_, runs) in matching {
                 println!("{}", largest(runs));
@@ -381,7 +385,7 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
             }
         }
         None => {
-            let width = flows.keys().map(|(_, f)| f.len()).max().unwrap_or(0);
+            let width = flows.keys().map(|(_, f)| f.chars().count()).max().unwrap_or(0);
             let mut package = None;
             for ((p, f), runs) in &flows {
                 if package != Some(p) {

@@ -1,6 +1,6 @@
 [package]
 name = "cargo-near-flow"
-description = "`cargo near-flow profile`: measure near-flow contracts' gas into flow-gas.lock"
+description = "`cargo near-flow profile`, `budget` and `check-wasm`: measure near-flow contracts' gas into flow-gas.lock, and show what each flow's budget is made of"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
