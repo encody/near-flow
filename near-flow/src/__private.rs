@@ -700,12 +700,13 @@ pub struct StepGas {
     /// Static gas of the finalizer after it (plus `ContractMeta::reject_cost`
     /// when outermost).
     pub finalize: u64,
-    /// Minimum static gas of each awaited call the step resumes from.
-    pub calls: &'static [u64],
+    /// Minimum static gas of each awaited call the step resumes from; `None`
+    /// for one never profiled, which is built with its own settings.
+    pub calls: &'static [Option<u64>],
     /// Minimum static gas of each call the step's receipt detaches.
-    pub detached: &'static [u64],
+    pub detached: &'static [Option<u64>],
     /// Minimum static gas of a call the step's receipt forwards to.
-    pub forward: u64,
+    pub forward: Option<u64>,
     /// The step's layout hash, which `flow-gas.lock` records.
     pub layout: u64,
 }
@@ -768,23 +769,24 @@ impl FlowMeta {
     /// the call was never profiled, so its settings apply unchecked.
     pub(crate) fn planned_call(&self, next: &Continuation, i: usize) -> Option<near_sdk::Gas> {
         let g = self.gas.get(next.step as usize)?;
-        self.enforces(g.calls.get(i).copied().unwrap_or(0)).then(|| planned_call_gas(g, next, i))
+        let bound = self.enforced(g.calls.get(i).copied().flatten())?;
+        Some(planned_call_gas(bound, next, i))
     }
 
     /// The static gas planned for `step`'s forwarded call, as
     /// [`FlowMeta::planned_call`].
     /// Returning the flow's outcome is included.
     pub(crate) fn planned_forward(&self, step: u16) -> Option<near_sdk::Gas> {
-        let bound = self.gas.get(step as usize).map_or(0, |g| g.forward);
-        self.enforces(bound).then(|| near_sdk::Gas::from_gas(bound.saturating_add((self.outcome)().send)))
+        let bound = self.enforced(self.gas.get(step as usize)?.forward)?;
+        Some(near_sdk::Gas::from_gas(bound.saturating_add((self.outcome)().send)))
     }
 
-    /// Whether a call is built within its profiled `bound` rather than with
-    /// its own settings. A profiled bound is never 0: 0 is "never profiled".
-    /// A profiling build observes settings rather than enforcing the bounds
-    /// it is replacing.
-    fn enforces(&self, bound: u64) -> bool {
-        !self.unprofiled && !PROFILE && bound > 0
+    /// The profiled `bound` a call is built within, rather than with its own
+    /// settings: `None` when it was never profiled, or the flow is
+    /// unprofiled. A profiling build observes settings rather than enforcing
+    /// the bounds it is replacing.
+    fn enforced(&self, bound: Option<u64>) -> Option<u64> {
+        bound.filter(|_| !self.unprofiled && !PROFILE)
     }
 
     /// Whether this flow's receipts log profiling tags: an unprofiled flow
@@ -1733,9 +1735,9 @@ fn own_call(method: &str, args: Vec<u8>, gas: near_sdk::Gas, weight: u64) -> Pro
 /// The static gas the `i`th call awaited into `next` is built with: its
 /// planned gas, and returning its result at its cap. The tester builds calls
 /// with this too.
-fn planned_call_gas(gas: &StepGas, next: &Continuation, i: usize) -> near_sdk::Gas {
+fn planned_call_gas(bound: u64, next: &Continuation, i: usize) -> near_sdk::Gas {
     let result = u64::from(next.caps.get(i).copied().unwrap_or(0)) * config::prices::RESULT_SEND_BYTE;
-    near_sdk::Gas::from_gas(gas.calls.get(i).copied().unwrap_or(0).saturating_add(result))
+    near_sdk::Gas::from_gas(bound.saturating_add(result))
 }
 
 /// `calls` (joined), then resume with `next`, then a finalizer for it.
@@ -2097,9 +2099,9 @@ pub(crate) fn detach(p: Pending) {
             s.detached_settings.push(p.setting());
         }
         let plans = s.meta.gas.get(s.step as usize).map_or(&[][..], |g| g.detached);
-        let floor = plans.get(index).copied().unwrap_or(0);
-        let cap = plans.iter().copied().max().unwrap_or(0);
-        s.meta.enforces(cap).then(|| (near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
+        let floor = plans.get(index).copied().flatten().unwrap_or(0);
+        let cap = s.meta.enforced(plans.iter().copied().flatten().max())?;
+        Some((near_sdk::Gas::from_gas(floor), near_sdk::Gas::from_gas(cap)))
     });
     let p = match planned {
         Some((floor, cap)) => p.build_within(floor, cap),

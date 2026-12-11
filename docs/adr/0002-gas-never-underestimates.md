@@ -68,7 +68,7 @@ So the tests no longer have to take the worst path, only to **reach every region
 
 What stays empirical is straight-line code and what it calls: helper functions, near-sdk, and branches inside them. Each `used_gas()` call costs about 0.27 Ggas, so profile builds are slightly costlier than production, which only raises estimates.
 
-Each region's lockfile entry is keyed by a hash of its code, like steps today (lockfile format version 3).
+Each region's lockfile entry is keyed by a hash of its code, like steps today (lockfile format version 3 at the time).
 
 ### B. Every gap is a compile error
 

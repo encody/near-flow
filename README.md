@@ -171,7 +171,8 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   would only be guesses. Moving a flow
   within its file doesn't count as a change. Native builds (unit tests) get a warning instead
   and use near-flow's defaults. `--check` writes nothing and fails if a
-  measurement exceeds its bound or a gas setting does, for CI. In this repository:
+  measurement exceeds its bound or a gas setting does, for CI. A lockfile of another
+  format version fails the build; `cargo near-flow profile` replaces it. In this repository:
   `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
   tests must cooperate: build the contracts with `--features near-flow/profile` when
   `near_flow_profile::profiling()` is true, and pass every transaction result to
@@ -187,7 +188,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   | --- | --- | --- |
   | `.reserve_gas(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
   | `#[reserve_gas(g)]` | an `ext` interface method | each of its calls starts with `.reserve_gas(g)`, for a callee that needs more gas than it uses |
-  | `.exact_gas(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled |
+  | `.exact_gas(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled; 0 for a call whose gas is the caller's to attach |
   | `near_flow::reserve_gas!(g);` | the step it's in | the step's receipt needs at least `g` |
   | `near_flow::exact_gas!(g);` | the step it's in | the step's receipt gets exactly `g` |
 
@@ -207,6 +208,13 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   scheduled, reverting the step, rather than taking gas the rest of the flow needs. An
   `exact_gas` below the gas used gives a profiling warning. A setting doesn't stand in for a
   measurement: a call or step no test reaches is still a gap.
+
+  A call into a contract the flow doesn't know, such as a NEP-141 receiver's `ft_on_transfer`,
+  shouldn't reserve what the tests' receivers happened to use: every caller would pay for
+  it. `.exact_gas(Gas::from_gas(0))` reserves nothing; with the default weight, the call
+  gets whatever the caller attached beyond the flow's budget (near-flow's own receipts take
+  no share), as `ft_transfer_call` does by convention. Profiling warns that it is below the
+  gas used, which is the point.
 
   Costs that grow with a size are charged at the size's bound, so no input the tests didn't
   use can exceed the budget: a call's arguments and result at their types' bounds

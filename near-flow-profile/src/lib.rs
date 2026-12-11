@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "flow-gas.lock";
 
 /// Lockfile format version.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
@@ -105,17 +105,19 @@ pub struct StepGas {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalize: Option<u64>,
     /// The awaited calls this step resumes from, in order: what each call's
-    /// static gas pays for, its receipt and every receipt it causes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub calls: Vec<u64>,
+    /// static gas pays for, its receipt and every receipt it causes. `None`
+    /// for a call no test made (written `"unprofiled"`): any number, 0
+    /// included, is a bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "bounds")]
+    pub calls: Vec<Option<u64>>,
     /// Indices into `calls` of calls built with near-sdk's builder
     /// (`.returns::<R>()` and friends), whose static gas near-flow can't set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prebuilt: Vec<usize>,
     /// Calls this step's receipt detaches, in order, with every receipt each
     /// one causes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detached: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "bounds")]
+    pub detached: Vec<Option<u64>>,
     /// A call this step's receipt forwards to, with every receipt it causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<u64>,
@@ -123,16 +125,92 @@ pub struct StepGas {
     pub forward_prebuilt: bool,
 }
 
+impl StepGas {
+    /// Awaited call `i`'s bound, if profiled.
+    pub fn call(&self, i: usize) -> Option<u64> {
+        self.calls.get(i).copied().flatten()
+    }
+
+    /// Detached call `i`'s bound, if profiled.
+    pub fn detached_call(&self, i: usize) -> Option<u64> {
+        self.detached.get(i).copied().flatten()
+    }
+}
+
+/// A list of bounds in which some items may be unprofiled: TOML has no null,
+/// so those are written as the string `"unprofiled"`, which no bound can be
+/// mistaken for.
+mod bounds {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const UNPROFILED: &str = "unprofiled";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Bound(u64),
+        Unprofiled(String),
+    }
+
+    pub fn serialize<S: Serializer>(v: &[Option<u64>], s: S) -> Result<S::Ok, S::Error> {
+        let items: Vec<Item> =
+            v.iter().map(|b| b.map_or_else(|| Item::Unprofiled(UNPROFILED.into()), Item::Bound)).collect();
+        items.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Option<u64>>, D::Error> {
+        Vec::<Item>::deserialize(d)?
+            .into_iter()
+            .map(|i| match i {
+                Item::Bound(b) => Ok(Some(b)),
+                Item::Unprofiled(s) if s == UNPROFILED => Ok(None),
+                Item::Unprofiled(s) => Err(serde::de::Error::custom(format!(
+                    "expected a bound or \"{UNPROFILED}\", got \"{s}\""
+                ))),
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug)]
-pub struct ParseError(String);
+pub struct ParseError {
+    message: String,
+    other_version: bool,
+}
+
+impl ParseError {
+    /// The file is a lockfile of another format version: profiling replaces
+    /// it rather than reading it.
+    pub fn is_other_version(&self) -> bool {
+        self.other_version
+    }
+}
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for ParseError {}
+
+/// What [`Lockfile::load`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Loaded {
+    Missing,
+    /// A lockfile of another format version, which profiling replaces.
+    Replaced,
+    Current(Lockfile),
+}
+
+impl Loaded {
+    pub fn lockfile(self) -> Option<Lockfile> {
+        match self {
+            Loaded::Current(lock) => Some(lock),
+            Loaded::Missing | Loaded::Replaced => None,
+        }
+    }
+}
 
 const HEADER: &str =
     "# Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:\n\
@@ -144,14 +222,44 @@ impl Lockfile {
     }
 
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        let lock: Lockfile = toml::from_str(text).map_err(|e| ParseError(e.to_string()))?;
-        if lock.version != VERSION {
-            return Err(ParseError(format!(
-                "unsupported {FILE_NAME} version {} (expected {VERSION}); regenerate it with `cargo near-flow profile`",
-                lock.version
-            )));
+        let error = |message: String, other_version: bool| ParseError { message, other_version };
+        let full = match toml::from_str::<Lockfile>(text) {
+            Ok(lock) if lock.version == VERSION => return Ok(lock),
+            full => full,
+        };
+        // Another version's fields may not parse: its version says why.
+        #[derive(Deserialize)]
+        struct Version {
+            #[serde(default)]
+            version: u32,
         }
-        Ok(lock)
+        let version = toml::from_str::<Version>(text).map_err(|e| error(e.to_string(), false))?.version;
+        if version != VERSION {
+            return Err(error(
+                format!(
+                    "unsupported {FILE_NAME} version {version} (expected {VERSION}); regenerate it with \
+                     `cargo near-flow profile`"
+                ),
+                true,
+            ));
+        }
+        full.map_err(|e| error(e.to_string(), false))
+    }
+
+    /// The lockfile at `path`. One of another format version is `Replaced`
+    /// (read as none) when `replace_other_version`: while profiling, which
+    /// regenerates it.
+    pub fn load(path: &std::path::Path, replace_other_version: bool) -> Result<Loaded, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::Missing),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        match Lockfile::parse(&text) {
+            Ok(lock) => Ok(Loaded::Current(lock)),
+            Err(e) if replace_other_version && e.is_other_version() => Ok(Loaded::Replaced),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     pub fn render(&self) -> String {
@@ -221,10 +329,8 @@ impl Lockfile {
                     step.forward_prebuilt = worst.prebuilt;
                 }
                 Measured::Call { index } => {
-                    {
-                        let b = bound(step.calls.get(index).copied());
-                        set_index(&mut step.calls, index, b)
-                    };
+                    let b = bound(step.call(index));
+                    set_index(&mut step.calls, index, b);
                     step.prebuilt.retain(|&i| i != index);
                     if worst.prebuilt {
                         step.prebuilt.push(index);
@@ -232,7 +338,7 @@ impl Lockfile {
                     }
                 }
                 Measured::Detached { index } => {
-                    let b = bound(step.detached.get(index).copied());
+                    let b = bound(step.detached_call(index));
                     set_index(&mut step.detached, index, b)
                 }
                 Measured::Code | Measured::Note | Measured::Reject | Measured::Wrap => {}
@@ -261,8 +367,8 @@ impl Lockfile {
                 Measured::Receipt => step.and_then(|s| s.receipt),
                 Measured::Finalize => step.and_then(|s| s.finalize),
                 Measured::Forward => step.and_then(|s| s.forward),
-                Measured::Call { index } => step.and_then(|s| s.calls.get(index).copied()),
-                Measured::Detached { index } => step.and_then(|s| s.detached.get(index).copied()),
+                Measured::Call { index } => step.and_then(|s| s.call(index)),
+                Measured::Detached { index } => step.and_then(|s| s.detached_call(index)),
                 Measured::Note => self.note,
                 Measured::Reject => self.reject,
                 Measured::Wrap => self.wrap,
@@ -271,7 +377,12 @@ impl Lockfile {
             let gas = worst.gas;
             match (bound, worst.setting) {
                 (None, _) => out.push(format!("{key}: used {gas} gas, and {FILE_NAME} has no bound for it")),
-                (Some(b), _) if gas > b => out.push(format!("{key}: used {gas} gas, over its bound of {b}")),
+                // An exact setting is its bound whatever was used: below
+                // the usage, it's a warning (`settings_below_usage`), which
+                // profiling again wouldn't change.
+                (Some(b), _) if gas > b && !worst.exact => {
+                    out.push(format!("{key}: used {gas} gas, over its bound of {b}"))
+                }
                 // A run would panic asking for more than its plan, or a
                 // changed exact setting would be reserved at its old value.
                 (Some(b), Some(setting)) if setting > b || (worst.exact && setting != b) => {
@@ -285,37 +396,48 @@ impl Lockfile {
     }
 }
 
-/// Gas settings below the gas actually used: a floor there has no effect, and
-/// an exact setting leaves the item short of what it used.
-pub fn weak_settings(observations: &[Observation]) -> Vec<String> {
+/// A gas setting below the gas its item used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BelowUsage {
+    pub message: String,
+    /// Every run's setting was an `exact_gas`: exact means "whatever was
+    /// profiled", so this is a warning only, the developer's call
+    /// (`.exact_gas(0)` is how a call says its gas is the caller's to
+    /// attach). Otherwise `--check` rejects it: a floor there has no effect,
+    /// and an `exact_gas` written on only some paths falls back to a floor
+    /// on the others.
+    pub exact: bool,
+}
+
+/// Settings below the gas their item used. An exact one drew on its weight
+/// share of unused gas, which a transaction attaching exactly the budget
+/// doesn't leave.
+pub fn settings_below_usage(observations: &[Observation]) -> Vec<BelowUsage> {
     worst(observations)
         .into_iter()
         .filter_map(|(key, worst)| {
-            let setting = worst.setting?;
-            (setting < worst.gas).then(|| {
-                if worst.exact {
-                    format!("{key}: `exact_gas` of {setting} is below the {} gas it used", worst.gas)
-                } else if worst.any_exact {
-                    format!(
-                        "{key}: `exact_gas` of {setting}, on some runs, is below the {} gas a run used",
-                        worst.gas
-                    )
-                } else {
-                    format!(
-                        "{key}: `reserve_gas` of {setting} is below the {} gas it used, so it has no effect",
-                        worst.gas
-                    )
-                }
-            })
+            let setting = worst.setting.filter(|&s| s < worst.gas)?;
+            let gas = worst.gas;
+            let message = if worst.exact {
+                format!("{key}: `exact_gas` of {setting} is below the {gas} gas it used")
+            } else if worst.any_exact {
+                format!("{key}: `exact_gas` of {setting}, on some runs, is below the {gas} gas a run used")
+            } else {
+                format!(
+                    "{key}: `reserve_gas` of {setting} is below the {gas} gas it used, so it has no effect"
+                )
+            };
+            Some(BelowUsage { message, exact: worst.exact })
         })
         .collect()
 }
 
-fn set_index(v: &mut Vec<u64>, index: usize, value: u64) {
+/// Items before `index` that no test reached stay unprofiled.
+fn set_index(v: &mut Vec<Option<u64>>, index: usize, value: u64) {
     if v.len() <= index {
-        v.resize(index + 1, 0);
+        v.resize(index + 1, None);
     }
-    v[index] = value;
+    v[index] = Some(value);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -501,8 +623,10 @@ impl Tag {
     }
 }
 
-fn setting(value: u64) -> Option<u64> {
-    (value != 0).then_some(value)
+/// What an item's settings ask for, as logged: a floor of 0 is no floor, but
+/// an `exact_gas` of 0 is a setting like any other.
+fn setting(value: u64, exact: bool) -> Option<u64> {
+    (exact || value != 0).then_some(value)
 }
 
 /// One receipt's execution outcome, as far as profiling needs it.
@@ -584,10 +708,11 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     // The receipt's own settings are known when it ends, on
                     // its own schedule tag. A receipt that panicked first has
                     // none: its settings are unknown, not absent.
+                    let exact = end.is_some_and(|t| t.number("exact") == 1);
                     out.push(Observation {
                         layout: tag.get("layout").map(str::to_owned),
-                        setting: end.and_then(|t| setting(t.number("setting"))),
-                        exact: end.is_some_and(|t| t.number("exact") == 1),
+                        setting: end.and_then(|t| setting(t.number("setting"), exact)),
+                        exact,
                         settings_unknown: end.is_none(),
                         ..observation(tag.step, Measured::Receipt, r.code())
                     })
@@ -613,17 +738,19 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     let detached_exact = tag.numbers("detached_exact");
                     for index in 0..tag.number("detached") as usize {
                         let Some(child) = children.next() else { break };
+                        let exact = detached_exact.contains(&(index as u64));
                         out.push(Observation {
-                            setting: setting(detached_settings.get(index).copied().unwrap_or(0)),
-                            exact: detached_exact.contains(&(index as u64)),
+                            setting: setting(detached_settings.get(index).copied().unwrap_or(0), exact),
+                            exact,
                             ..observation(tag.step, Measured::Detached { index }, subtree(child))
                         });
                     }
                     if tag.number("forward") == 1 {
                         if let Some(child) = children.next() {
+                            let exact = tag.number("forward_exact") == 1;
                             out.push(Observation {
-                                setting: setting(tag.number("forward_setting")),
-                                exact: tag.number("forward_exact") == 1,
+                                setting: setting(tag.number("forward_setting"), exact),
+                                exact,
                                 prebuilt: tag.number("forward_prebuilt") == 1,
                                 ..observation(tag.step, Measured::Forward, subtree(child))
                             });
@@ -636,9 +763,10 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     let call_exact = tag.numbers("call_exact");
                     for index in 0..tag.number("calls") as usize {
                         let Some(child) = children.next() else { break };
+                        let exact = call_exact.contains(&(index as u64));
                         out.push(Observation {
-                            setting: setting(call_settings.get(index).copied().unwrap_or(0)),
-                            exact: call_exact.contains(&(index as u64)),
+                            setting: setting(call_settings.get(index).copied().unwrap_or(0), exact),
+                            exact,
                             prebuilt: prebuilt.contains(&(index as u64)),
                             ..observation(next, Measured::Call { index }, subtree(child))
                         });
@@ -982,6 +1110,54 @@ mod tests {
         assert_eq!(Lockfile::parse(&lock.render()).unwrap(), lock);
     }
 
+    /// `.exact_gas(0)`: the call gets only its weight share of unused gas.
+    /// Its setting is kept, and its bound is 0, a bound like any other.
+    #[test]
+    fn an_exact_setting_of_0_is_a_bound_of_0() {
+        let receipts = vec![
+            receipt(
+                1,
+                &[
+                    "near-flow-profile: pkg f entry 0 layout=00000000000000aa",
+                    "near-flow-profile: pkg f schedule 0 setting=0 exact=0 next=1 calls=2 prebuilt= detached=0 forward=0 call_settings=0,0 call_exact=1 detached_settings= detached_exact=",
+                ],
+                &[2, 3],
+                10,
+            ),
+            receipt(2, &[], &[], 20),
+            receipt(3, &[], &[], 17_000),
+        ];
+        let got = observe(&receipts);
+        let call = |index| got.iter().find(|o| o.measured == Measured::Call { index }).unwrap();
+        assert_eq!((call(0).setting, call(0).exact), (None, false), "a floor of 0 is no floor");
+        assert_eq!((call(1).setting, call(1).exact), (Some(0), true));
+
+        let mut lock = Lockfile::new();
+        lock.apply(&got, Margin { percent: 20, min: 0 });
+        assert_eq!(lock.step("f", 1).unwrap().calls, vec![Some(24), Some(0)]);
+        assert!(lock.violations(&got).is_empty(), "{:?}", lock.violations(&got));
+        let low = settings_below_usage(&got);
+        assert!(low.len() == 1 && low[0].exact, "{low:?}");
+        assert!(low[0].message.contains("`exact_gas` of 0 is below the 17000 gas"), "{low:?}");
+    }
+
+    /// TOML has no null: a call no test reached is written `"unprofiled"`,
+    /// and 0 stays a bound.
+    #[test]
+    fn unprofiled_items_are_written_by_name() {
+        let mut lock = Lockfile::new();
+        let step = lock.flows.entry("f".into()).or_default().steps.entry("1".into()).or_default();
+        step.calls = vec![None, Some(0), Some(5)];
+        step.detached = vec![Some(0), None];
+        let text = lock.render();
+        assert!(text.contains(r#"calls = ["unprofiled", 0, 5]"#), "{text}");
+        assert!(text.contains(r#"detached = [0, "unprofiled"]"#), "{text}");
+        assert_eq!(Lockfile::parse(&text).unwrap(), lock);
+        let bad = text.replace("\"unprofiled\", 0", "\"none\", 0");
+        let err = Lockfile::parse(&bad).unwrap_err().to_string();
+        assert!(err.contains(r#"expected a bound or "unprofiled", got "none""#), "{err}");
+    }
+
     #[test]
     fn apply_takes_the_worst_plus_margin_and_round_trips() {
         let mut lock = Lockfile::new();
@@ -1000,7 +1176,7 @@ mod tests {
         );
         assert_eq!(lock.step("f", 0).unwrap().receipt, Some(240));
         let step = lock.step("f", 1).unwrap();
-        assert_eq!(step.calls, vec![0, 12]);
+        assert_eq!(step.calls, vec![None, Some(12)]);
         assert_eq!(step.prebuilt, vec![1]);
         assert_eq!(step.receipt, Some(9));
         assert_eq!(step.layout.as_deref(), Some("01"));
@@ -1027,9 +1203,12 @@ mod tests {
         let mut low_reserve = obs("f", 1, Measured::Call { index: 2 }, 10);
         low_reserve.setting = Some(3);
         lock.apply(&[reserved, exact.clone(), low_reserve], Margin { percent: 20, min: 0 });
-        assert_eq!(lock.step("f", 1).unwrap().calls, vec![50, 5, 12]);
-        let weak = weak_settings(&[exact]);
-        assert!(weak[0].contains("`exact_gas` of 5 is below the 10 gas it used"), "{weak:?}");
+        assert_eq!(lock.step("f", 1).unwrap().calls, vec![Some(50), Some(5), Some(12)]);
+        let low = settings_below_usage(&[exact]);
+        assert!(
+            low[0].exact && low[0].message.contains("`exact_gas` of 5 is below the 10 gas it used"),
+            "{low:?}"
+        );
     }
 
     /// An exact setting sets a bound only when every run had it: a run without
@@ -1041,7 +1220,7 @@ mod tests {
         exact.exact = true;
         let mut lock = Lockfile::new();
         lock.apply(&[exact, obs("f", 1, Measured::Call { index: 0 }, 20)], Margin { percent: 0, min: 0 });
-        assert_eq!(lock.step("f", 1).unwrap().calls, vec![20]);
+        assert_eq!(lock.step("f", 1).unwrap().calls, vec![Some(20)]);
     }
 
     /// A receipt that panicked before logging its settings neither has nor
@@ -1132,18 +1311,21 @@ mod tests {
         low.setting = Some(40);
         let mut high = obs("f", 2, Measured::Receipt, 50);
         high.setting = Some(60);
-        let weak = weak_settings(&[low, high]);
-        assert_eq!(weak.len(), 1, "{weak:?}");
+        let weak = settings_below_usage(&[low, high]);
+        assert!(weak.len() == 1 && !weak[0].exact, "{weak:?}");
         assert!(
-            weak[0].contains("step 1 call 0: `reserve_gas` of 40 is below the 50 gas it used"),
-            "{}",
-            weak[0]
+            weak[0].message.contains("step 1 call 0: `reserve_gas` of 40 is below the 50 gas it used"),
+            "{weak:?}"
         );
     }
 
     #[test]
     fn rejects_other_versions() {
-        assert!(Lockfile::parse("version = 2\n").is_err());
-        assert!(Lockfile::parse("version = 3\n").is_ok());
+        // Version 3 wrote 0 for an unprofiled call, which now reads as a bound.
+        let old = Lockfile::parse("version = 3\n[flows.f.steps.1]\ncalls = [0]\n").unwrap_err();
+        assert!(old.is_other_version(), "{old}");
+        assert!(Lockfile::parse(&format!("version = {VERSION}\n")).is_ok());
+        let unreadable = Lockfile::parse(&format!("version = {VERSION}\nflows = 1\n")).unwrap_err();
+        assert!(!unreadable.is_other_version(), "{unreadable}");
     }
 }

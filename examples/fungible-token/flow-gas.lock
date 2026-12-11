@@ -1,15 +1,15 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 3
-code_size = 288185
+version = 4
+code_size = 288209
 
 [flows.ft_transfer_call.steps.0]
 layout = "a747ee51f06744a8"
-receipt = 2687596264374
+receipt = 2687627636070
 
 [flows.ft_transfer_call.steps.1]
 layout = "892684631af2c036"
-receipt = 2044117841916
-finalize = 709518881388
+receipt = 2044149213612
+finalize = 709545024468
 calls = [714727703458]
