@@ -63,7 +63,7 @@ callee's stated gas requirement, state larger than in tests), set gas at the cos
 | --- | --- | --- |
 | `.reserve_gas(g)` | an `ext_awaitable` call | at least `g`: the larger of `g` and the profiled bound |
 | `#[reserve_gas(g)]` | an `ext` interface method | each of its calls starts with `.reserve_gas(g)`, for a callee that needs more gas than it uses |
-| `#[exact_gas(g)]` | an `ext` interface method | each of its calls starts with `.exact_gas(g)`, for a callee the caller chooses: near-flow-standards' receiver hooks (`ft_on_transfer` and the like) declare 0, so their caller supplies the gas |
+| `#[exact_gas(g)]` | an `ext` interface method | each of its calls starts with `.exact_gas(g)`, for a callee the caller chooses: near-flow-ext-standards' receiver hooks (`ft_on_transfer` and the like) declare 0, so their caller supplies the gas |
 | `.exact_gas(g)` | an `ext_awaitable` call | exactly `g`, whatever was profiled; 0 for a call whose gas is the caller's to attach |
 | `near_flow::reserve_gas!(g);` | the step it's in | the step's receipt needs at least `g` |
 | `near_flow::exact_gas!(g);` | the step it's in | the step's receipt gets exactly `g` |
@@ -89,7 +89,7 @@ A call into a contract the flow doesn't know, such as a NEP-141 receiver's `ft_o
 shouldn't reserve what the tests' receivers happened to use: every caller would pay for
 it. `.exact_gas(Gas::from_gas(0))` reserves nothing; with the default weight, the call
 gets whatever the caller attached beyond the flow's budget (near-flow's own receipts take
-no share), as `ft_transfer_call` does by convention. near-flow-standards' receiver hooks
+no share), as `ft_transfer_call` does by convention. near-flow-ext-standards' receiver hooks
 declare it in their interfaces (`#[exact_gas]`), so their calls need nothing written.
 Profiling warns that it is below the gas used, which is the point.
 

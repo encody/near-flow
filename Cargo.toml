@@ -6,8 +6,8 @@ members = [
     "near-flow",
     "near-flow-macros",
     "near-flow-profile",
-    "near-flow-standards",
-    "near-flow-mpc-signer",
+    "near-flow-ext-standards",
+    "near-flow-ext-mpc-signer",
     "cargo-near-flow",
     "examples/exchange",
     "examples/fungible-token",
@@ -26,8 +26,8 @@ default-members = [
     "near-flow",
     "near-flow-macros",
     "near-flow-profile",
-    "near-flow-standards",
-    "near-flow-mpc-signer",
+    "near-flow-ext-standards",
+    "near-flow-ext-mpc-signer",
     "cargo-near-flow",
     "examples/exchange",
     "examples/fungible-token",
@@ -51,8 +51,8 @@ borsh-bounded = { path = "borsh-bounded", version = "0.1.0" }
 near-flow = { path = "near-flow", version = "0.1.0" }
 near-flow-macros = { path = "near-flow-macros", version = "=0.1.0" }
 near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }
-near-flow-standards = { path = "near-flow-standards", version = "0.1.0" }
-near-flow-mpc-signer = { path = "near-flow-mpc-signer", version = "0.1.0" }
+near-flow-ext-standards = { path = "near-flow-ext-standards", version = "0.1.0" }
+near-flow-ext-mpc-signer = { path = "near-flow-ext-mpc-signer", version = "0.1.0" }
 
 [profile.release]
 codegen-units = 1

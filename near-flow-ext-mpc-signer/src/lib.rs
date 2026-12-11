@@ -4,7 +4,7 @@
 //! <https://github.com/near/mpc> (`crates/contract/src/api`).
 //!
 //! ```ignore
-//! use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
+//! use near_flow_ext_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
 //!
 //! let request = SignRequest { path: "ethereum-1".try_into().unwrap(), payload: Payload::ecdsa(hash), domain_id: 0 };
 //! let Ok(Ok(SignatureResponse::Secp256k1 { big_r, s, recovery_id })) = ext_mpc_signer::ext_awaitable(signer)
@@ -18,7 +18,7 @@
 //! has signed, some blocks later, or the call fails with "Request has timed
 //! out." if it doesn't. A flow simply awaits it.
 //!
-//! **Bounds.** Like `near-flow-standards`, every argument and result is
+//! **Bounds.** Like `near-flow-ext-standards`, every argument and result is
 //! bounded, so a flow's budget charges them at their bounds.
 //!
 //! **Gas.** `sign` refuses a call with less than 15 Tgas attached, which is

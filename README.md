@@ -104,7 +104,7 @@ Not on crates.io yet:
 [dependencies]
 near-sdk = "5.30"
 near-flow = { git = "https://github.com/encody/near-flow" }
-near-flow-standards = { git = "https://github.com/encody/near-flow" } # NEP interfaces, optional
+near-flow-ext-standards = { git = "https://github.com/encody/near-flow" } # NEP interfaces, optional
 
 [dev-dependencies]
 near-flow = { git = "https://github.com/encody/near-flow", features = ["tester"] }
@@ -121,7 +121,7 @@ cargo install --git https://github.com/encody/near-flow cargo-near-flow
   can be one method at a time.
 - Declare interfaces with `#[near_flow::ext(ext_ft)]` in place of `#[ext_contract(ext_ft)]`,
   and `.await` calls made with `ext_ft::ext_awaitable(account)`.
-  [`near-flow-standards`](near-flow-standards) ships them for NEP-141, 145, 171 and 245.
+  [`near-flow-ext-standards`](near-flow-ext-standards) ships them for NEP-141, 145, 171 and 245.
 - An awaited call is `Result<Result<T, Unreadable>, Reverted>`. Recover in a `let ... else` or
   `match` on it; that code commits with its step. A panic reverts only its own step.
 - `join!(a, b)` and `join_at_most::<N, _>(calls)` run calls in parallel; `call.forward()` is a
@@ -147,8 +147,8 @@ reach, use `.reserve_gas(g)` / `.exact_gas(g)`; to opt a flow out, `#[flow(unpro
 | --- | --- |
 | [`near-flow`](near-flow) | The runtime: `Call`, `join!`, `drain`, `FlowTester`, and the macros |
 | [`near-flow-macros`](near-flow-macros) | `#[flow]` and `#[ext]` (use them through `near-flow`) |
-| [`near-flow-standards`](near-flow-standards) | Bounded `#[ext]` interfaces for NEAR's token and storage standards |
-| [`near-flow-mpc-signer`](near-flow-mpc-signer) | A bounded `#[ext]` interface for the MPC signer (chain signatures) |
+| [`near-flow-ext-standards`](near-flow-ext-standards) | Bounded `#[ext]` interfaces for NEAR's token and storage standards |
+| [`near-flow-ext-mpc-signer`](near-flow-ext-mpc-signer) | A bounded `#[ext]` interface for the MPC signer (chain signatures) |
 | [`near-flow-profile`](near-flow-profile) | The `flow-gas.lock` format, and `record` for sandbox tests |
 | [`cargo-near-flow`](cargo-near-flow) | `cargo near-flow profile` |
 | [`borsh-bounded`](borsh-bounded) | `MaxBorshSize`, `MaxJsonLen` and the bounded collections (derives in `borsh-bounded-derive`) |
