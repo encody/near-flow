@@ -25,12 +25,6 @@ use serde::{Deserialize, Serialize};
 use crate::__private::bound::Size;
 use crate::config::costs::fees::TGAS;
 
-/// The label the macro gives decoding the flow's parameters, which
-/// [`record`] completes with how they were charged.
-const PARAMS_LABEL: &str = "decoding the parameters";
-/// Where the flow's parameters are in the sizes table.
-const PARAMS: usize = 1;
-
 /// Set to a file's path, every flow entry run natively appends its
 /// [`Budget`] to it, as a line of JSON.
 pub const OUT_ENV: &str = "NEAR_FLOW_BUDGET";
@@ -112,12 +106,17 @@ pub struct Plan {
     pub entry: usize,
     /// `__flow_reject`, which the outermost finalizer may create.
     pub reject: u64,
+    /// Where the flow's parameters are in the sizes table: the term
+    /// decoding them is labelled with how they were charged.
+    pub params: usize,
 }
 
 struct Eval<'a> {
     plan: &'a Plan,
     sizes: &'a [Size],
     values: Vec<u64>,
+    /// How the parameters were charged, for their term's label.
+    params_charged: String,
 }
 
 impl Eval<'_> {
@@ -138,20 +137,25 @@ impl Eval<'_> {
     fn lines(&self, node: &Node, depth: usize, out: &mut Vec<Line>) {
         match node {
             Node::Sum(v) => v.iter().for_each(|n| self.lines(n, depth, out)),
+            // The first of the most expensive, as the budget takes it
+            // (`max_by_key` keeps the last of equals).
             Node::Max(v) => {
-                // The first of the most expensive, as the budget takes it.
-                let best = v.iter().map(|n| self.value(n)).max().unwrap_or(0);
-                if let Some(n) = v.iter().find(|n| self.value(n) == best) {
+                if let Some(n) = v.iter().rev().max_by_key(|n| self.value(n)) {
                     self.lines(n, depth, out);
                 }
             }
             Node::Times(_, n) => self.lines(n, depth, out),
             Node::Ref(i) => self.lines(&self.plan.nodes[*i], depth, out),
-            Node::Term(label, n) => self.line(depth, label, self.value(n), out),
-            Node::Group(label, n) => {
+            Node::Term(label, n) => {
                 let gas = self.value(n);
-                if gas > 0 {
+                if matches!(**n, Node::Recv(i) if i == self.plan.params) {
+                    self.line(depth, &format!("{label}, {}", self.params_charged), gas, out);
+                } else {
                     self.line(depth, label, gas, out);
+                }
+            }
+            Node::Group(label, n) => {
+                if self.line(depth, label, self.value(n), out) {
                     self.lines(n, depth + 1, out);
                 }
             }
@@ -164,10 +168,13 @@ impl Eval<'_> {
         }
     }
 
-    fn line(&self, depth: usize, label: &str, gas: u64, out: &mut Vec<Line>) {
-        if gas > 0 {
+    /// Adds a line unless it costs nothing; whether it did.
+    fn line(&self, depth: usize, label: &str, gas: u64, out: &mut Vec<Line>) -> bool {
+        let shown = gas > 0;
+        if shown {
             out.push(Line { depth, label: label.to_owned(), gas });
         }
+        shown
     }
 }
 
@@ -187,7 +194,13 @@ pub fn record(
     required: u64,
     params_at_length: bool,
 ) {
-    let mut eval = Eval { plan: &plan, sizes, values: Vec::with_capacity(plan.nodes.len()) };
+    let len = sizes[plan.params].len;
+    let params_charged = if params_at_length {
+        format!("at their {len} bytes")
+    } else {
+        format!("at their bound of {len} bytes")
+    };
+    let mut eval = Eval { plan: &plan, sizes, values: Vec::with_capacity(plan.nodes.len()), params_charged };
     for node in &plan.nodes {
         let value = eval.value(node);
         eval.values.push(value);
@@ -198,14 +211,6 @@ pub fn record(
     );
     let mut lines = Vec::new();
     eval.lines(&plan.nodes[plan.entry], 0, &mut lines);
-    let len = sizes.get(PARAMS).map_or(0, |s| s.len);
-    for line in lines.iter_mut().filter(|l| l.label == PARAMS_LABEL) {
-        line.label = if params_at_length {
-            format!("{PARAMS_LABEL}, at their {len} bytes")
-        } else {
-            format!("{PARAMS_LABEL}, at their bound of {len} bytes")
-        };
-    }
     eval.line(0, "`__flow_reject`, if the flow fails", plan.reject, &mut lines);
     let budget = Budget { package: package.to_owned(), flow: flow.to_owned(), total: required, lines };
     if let Some(path) = std::env::var_os(OUT_ENV) {
@@ -251,6 +256,7 @@ mod tests {
             ],
             entry: 1,
             reject: 1,
+            params: 1,
         };
         record("pkg", "f", plan, &[size(0, 0), size(0, 4)], 23, 24, false);
         let budget = take_last().unwrap();

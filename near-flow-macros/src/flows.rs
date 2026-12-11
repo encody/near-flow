@@ -185,7 +185,7 @@ fn gas_expr(key: &str, value: &syn::Expr) -> syn::Result<syn::Expr> {
 
 /// An expression as a message shows it: `Gas::from_tgas(500)`, not
 /// `TokenStream`'s `Gas :: from_tgas (500)`.
-fn shown(tokens: &TokenStream) -> String {
+pub(crate) fn shown(tokens: &TokenStream) -> String {
     let mut text = tokens.to_string();
     for (spaced, tight) in [
         (" :: ", "::"),

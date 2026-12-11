@@ -273,20 +273,20 @@ impl G {
     /// budget breakdown: references by their index in the costs table `at`.
     fn node(&self, at: &HashMap<Key, usize>) -> TokenStream {
         let b = quote!(::near_flow::__private::budget::Node);
-        let all = |v: &[G]| v.iter().map(|g| g.node(at)).collect::<Vec<_>>();
+        let boxed = |g: &G| {
+            let g = g.node(at);
+            quote!(::std::boxed::Box::new(#g))
+        };
         match self {
             G::Lit(v) => quote!(#b::Lit(#v)),
-            G::Sum(v) => {
-                let v = all(v);
-                quote!(#b::Sum(::std::vec![#(#v),*]))
-            }
-            G::Max(v) => {
-                let v = all(v);
-                quote!(#b::Max(::std::vec![#(#v),*]))
+            G::Sum(v) | G::Max(v) => {
+                let kind = if matches!(self, G::Sum(_)) { quote!(Sum) } else { quote!(Max) };
+                let v = v.iter().map(|g| g.node(at));
+                quote!(#b::#kind(::std::vec![#(#v),*]))
             }
             G::Times(c, g) => {
-                let (c, g) = (c.tokens(), g.node(at));
-                quote!(#b::Times(#c, ::std::boxed::Box::new(#g)))
+                let (c, g) = (c.tokens(), boxed(g));
+                quote!(#b::Times(#c, #g))
             }
             G::Receipt(mode, s) => {
                 let i = at[&Key::Receipt(*mode, *s)];
@@ -299,12 +299,12 @@ impl G {
             G::Send(i) => quote!(#b::Send(#i)),
             G::Recv(i) => quote!(#b::Recv(#i)),
             G::Term(label, g) => {
-                let g = g.node(at);
-                quote!(#b::Term(#label, ::std::boxed::Box::new(#g)))
+                let g = boxed(g);
+                quote!(#b::Term(#label, #g))
             }
             G::Group(label, g) => {
-                let g = g.node(at);
-                quote!(#b::Group(#label, ::std::boxed::Box::new(#g)))
+                let g = boxed(g);
+                quote!(#b::Group(#label, #g))
             }
         }
     }
@@ -576,6 +576,7 @@ impl Plan {
             nodes: ::std::vec![#(#nodes),*],
             entry: #entry,
             reject: #reject,
+            params: #PARAMS,
         })
     }
 
@@ -697,7 +698,7 @@ impl Count {
     fn shown(&self) -> String {
         match self {
             Count::Lit(n) => n.to_string(),
-            Count::Expr(e) => format!("`{}`", quote::ToTokens::to_token_stream(e)),
+            Count::Expr(e) => format!("`{}`", crate::flows::shown(&quote::ToTokens::to_token_stream(e))),
         }
     }
 }
@@ -906,12 +907,10 @@ impl<'a> Planner<'a> {
                     .collect();
                 let shared: Vec<G> = (0..count).filter(|&i| prebuilt(i)).map(|i| items[i].clone()).collect();
                 // Creating each call, and the resume's wait for it.
-                if count > 0 {
-                    path.push(G::term(
-                        "creating the calls",
-                        G::Lit(count as u64 * (CALL_FEE + fees::DEPENDENCY)),
-                    ));
-                }
+                path.push(G::term(
+                    "creating the calls",
+                    G::Lit(count as u64 * (CALL_FEE + fees::DEPENDENCY)),
+                ));
                 path.push(G::Sum(own));
                 if !shared.is_empty() {
                     // Calls near-sdk built get only a weight share of the
@@ -1007,9 +1006,7 @@ impl<'a> Planner<'a> {
         }
         options.push(end);
         let mut parts = vec![G::Sum(detached_items.clone())];
-        if detached_count > 0 {
-            parts.push(G::term("creating the detached calls", G::Lit(detached_count as u64 * CALL_FEE)));
-        }
+        parts.push(G::term("creating the detached calls", G::Lit(detached_count as u64 * CALL_FEE)));
         for i in 0..detached_count {
             let at = detached_sizes.get(i).copied().unwrap_or(self.unseen_args);
             parts.push(G::term(format!("detached call {i}'s arguments"), G::Send(at)));
@@ -1045,8 +1042,8 @@ impl<'a> Planner<'a> {
                 own.push(G::term("loading and saving the state, with headroom", G::Recv(STATE)));
             }
             if s == 0 {
-                // `near_flow::budget` completes this label with how the
-                // parameters were charged.
+                // `near_flow::budget` completes this label with how they
+                // were charged (`Plan::params`).
                 own.push(G::term("decoding the parameters", G::Recv(PARAMS)));
             }
             let label = match mode {
