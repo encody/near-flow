@@ -1,6 +1,6 @@
 # ADR 0009: No locks
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-11
 - **Amends:** [ADR 0001](0001-near-flow.md), Compensation and locks; [ADR 0005](0005-flow-compatibility-is-declared.md), [ADR 0006](0006-carried-values-carry-their-layout.md) and [ADR 0007](0007-gas-settings-are-profiled.md), where they say a flow's locks are released
 
