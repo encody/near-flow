@@ -1,14 +1,15 @@
-// A flow's budget breakdown, as near-flow records it in native builds and
-// `cargo near-flow budget` reads it: `near-flow` embeds this file through
-// `near_flow_macros::budget_format!()`. Keep it free of dependencies but
-// serde, and of paths outside it.
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::costs::fees::TGAS;
 
 /// Set to a file's path, every flow entry run natively appends its
 /// [`Budget`] to it, as a line of JSON.
 pub const OUT_ENV: &str = "NEAR_FLOW_BUDGET";
 
 /// A flow's budget as one entry planned it.
-#[derive(Clone, Debug, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
     /// The contract's package.
     pub package: String,
@@ -21,15 +22,15 @@ pub struct Budget {
 }
 
 /// One term of a [`Budget`], in gas.
-#[derive(Clone, Debug, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub depth: usize,
     pub label: String,
     pub gas: u64,
 }
 
-impl ::std::fmt::Display for Budget {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+impl fmt::Display for Budget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
             "flow `{}` ({}): {} of prepaid gas",
@@ -50,7 +51,6 @@ impl ::std::fmt::Display for Budget {
 /// `gas` in Tgas, to the thousandth, as a breakdown shows it: its smallest
 /// terms are a few hundredths.
 pub fn tgas_thousandths(gas: u64) -> String {
-    // A thousandth of a Tgas is 10^9 gas.
-    let thousandths = gas.saturating_add(500_000_000) / 1_000_000_000;
+    let thousandths = gas.saturating_add(TGAS / 2000) / (TGAS / 1000);
     format!("{}.{:03} Tgas", thousandths / 1000, thousandths % 1000)
 }

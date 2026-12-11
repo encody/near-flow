@@ -5,6 +5,7 @@ members = [
     "borsh-bounded-derive",
     "near-flow",
     "near-flow-macros",
+    "near-flow-gas",
     "near-flow-profile",
     "near-flow-ext-standards",
     "near-flow-ext-mpc-signer",
@@ -25,6 +26,7 @@ default-members = [
     "borsh-bounded-derive",
     "near-flow",
     "near-flow-macros",
+    "near-flow-gas",
     "near-flow-profile",
     "near-flow-ext-standards",
     "near-flow-ext-mpc-signer",
@@ -50,6 +52,7 @@ near-sdk = { version = "5.30", default-features = false }
 borsh-bounded = { path = "borsh-bounded", version = "0.1.0" }
 near-flow = { path = "near-flow", version = "0.1.0" }
 near-flow-macros = { path = "near-flow-macros", version = "=0.1.0" }
+near-flow-gas = { path = "near-flow-gas", version = "0.1.0" }
 near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }
 near-flow-ext-standards = { path = "near-flow-ext-standards", version = "0.1.0" }
 near-flow-ext-mpc-signer = { path = "near-flow-ext-mpc-signer", version = "0.1.0" }

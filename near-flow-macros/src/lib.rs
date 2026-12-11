@@ -106,20 +106,3 @@ const FORMAT_VERSION: u32 = 5;
 pub fn format_version(_: TokenStream) -> TokenStream {
     quote::quote!(#FORMAT_VERSION).into()
 }
-
-/// near-flow's cost model, `near_flow_profile::costs`, as items: one source
-/// for the planner, the runtime and the profiler.
-#[doc(hidden)]
-#[proc_macro]
-pub fn costs(_: TokenStream) -> TokenStream {
-    near_flow_profile::COSTS_SOURCE.parse().expect("near-flow-profile's costs.rs parses")
-}
-
-/// The format of a flow's budget breakdown, `near_flow_profile::budget`, as
-/// items: one source for near-flow, which records it, and
-/// `cargo near-flow budget`, which reads it.
-#[doc(hidden)]
-#[proc_macro]
-pub fn budget_format(_: TokenStream) -> TokenStream {
-    near_flow_profile::BUDGET_SOURCE.parse().expect("near-flow-profile's budget.rs parses")
-}

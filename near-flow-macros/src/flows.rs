@@ -6,7 +6,7 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
 
-use near_flow_profile::costs::defaults;
+use near_flow_gas::costs::defaults;
 
 use crate::analysis::{check_forbidden, Rewriter};
 use crate::lower::{lower, Param};
@@ -124,7 +124,7 @@ fn parse_args(attr: TokenStream) -> syn::Result<Args> {
         } else if key == "max_code_size" {
             let lit: syn::LitInt = syn::parse2(nv.value.to_token_stream())?;
             let size: u64 = lit.base10_parse()?;
-            let max = near_flow_profile::fees::MAX_CONTRACT_SIZE;
+            let max = near_flow_gas::costs::fees::MAX_CONTRACT_SIZE;
             if !(1..=max).contains(&size) {
                 return Err(syn::Error::new(
                     lit.span(),
@@ -312,8 +312,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                  `__flow_wrap` each reserve {} in every flow's budget: enough for a contract of the protocol's \
                  {} bytes. Run `cargo near-flow profile`, which records the size, or declare the largest your \
                  Wasm will be: `#[near_flow::flow(max_code_size = <bytes>)]`",
-                crate::gas::tgas(near_flow_profile::costs::defaults::shared(None)),
-                near_flow_profile::fees::MAX_CONTRACT_SIZE,
+                crate::gas::tgas(near_flow_gas::costs::defaults::shared(None)),
+                near_flow_gas::costs::fees::MAX_CONTRACT_SIZE,
             );
             (note, item.self_ty.span())
         });

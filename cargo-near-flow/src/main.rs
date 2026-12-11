@@ -325,13 +325,13 @@ fn fresh_out(meta: &Metadata, dir: &str, file: &str) -> Result<PathBuf, String> 
 }
 
 /// The largest budget of a flow's runs.
-fn largest(runs: &[near_flow_profile::budget::Budget]) -> &near_flow_profile::budget::Budget {
+fn largest(runs: &[near_flow_gas::budget::Budget]) -> &near_flow_gas::budget::Budget {
     runs.iter().max_by_key(|b| b.total).expect("a flow ran")
 }
 
 /// `cargo near-flow budget`.
 fn budget(args: BudgetArgs) -> Result<(), String> {
-    use near_flow_profile::budget::{tgas_thousandths, Budget, OUT_ENV};
+    use near_flow_gas::budget::{tgas_thousandths, Budget, OUT_ENV};
     let out = fresh_out(&metadata()?, "near-flow-budget", "budgets.jsonl")?;
     let mut test = cargo();
     test.arg("test");
