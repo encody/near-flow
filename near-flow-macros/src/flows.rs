@@ -911,7 +911,7 @@ fn expand_flow(
     if gas.min_budget() > crate::gas::MAX_PREPAID_GAS {
         return Err(syn::Error::new(
             f.sig.ident.span(),
-            format!("near-flow: {cap_message} (it needs {})", crate::gas::tgas(gas.min_budget())),
+            format!("near-flow: {cap_message} (it needs {})", gas.min_budget_shown().0),
         ));
     }
     let names = crate::gas::Names { prefix: &prefix };
@@ -988,14 +988,22 @@ fn expand_flow(
             },
         )
     };
-    // The budget depends on loop bounds only the compiler knows (constant
+    // The budget depends on bounds only the compiler knows (constant
     // expressions): a deprecated item the compiler picks only when its
     // condition holds.
     let mut checks = TokenStream::new();
+    // The figure the macro knows, and what the compiler adds to it.
+    let (known, rest) = gas.min_budget_shown();
+    let floor = if flow_opts.min_prepaid_gas.is_some() {
+        // A floor, not a term: the budget is the larger.
+        ", unless its `min_prepaid_gas` is more"
+    } else {
+        ""
+    };
     let budget_note = format!(
         "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
-         a calling contract little room",
-        args.warn_prepaid_gas_above.1
+         a calling contract little room: {known}; {rest} make up the rest{floor}",
+        args.warn_prepaid_gas_above.1,
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
@@ -1514,14 +1522,18 @@ mod tests {
         assert_ne!(canonical("a b"), canonical("ab"));
     }
 
-    fn expand_err(body: proc_macro2::TokenStream) -> String {
-        let item = quote! {
+    /// A contract with one flow, whose body is `body`.
+    fn contract(body: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        quote! {
             #[near]
             impl C {
                 pub async fn f(&mut self, a: u64) -> Result<u64, String> { #body }
             }
-        };
-        match super::expand(proc_macro2::TokenStream::new(), item) {
+        }
+    }
+
+    fn expand_err(body: proc_macro2::TokenStream) -> String {
+        match super::expand(proc_macro2::TokenStream::new(), contract(body)) {
             Ok(_) => String::new(),
             Err(e) => e.to_string(),
         }
@@ -1529,13 +1541,68 @@ mod tests {
 
     /// The expansion of a contract with one flow, under `attr`.
     fn expand_ok(attr: proc_macro2::TokenStream) -> String {
-        let item = quote! {
-            #[near]
-            impl C {
-                pub async fn f(&mut self, a: u64) -> Result<u64, String> { Ok(a) }
-            }
-        };
-        super::expand(attr, item).unwrap().to_string()
+        expand_body(attr, quote!(Ok(a)))
+    }
+
+    /// The expansion of a contract whose flow has `body`, under `attr`.
+    fn expand_body(attr: proc_macro2::TokenStream, body: proc_macro2::TokenStream) -> String {
+        super::expand(attr, contract(body)).unwrap().to_string()
+    }
+
+    /// The `warn_prepaid_gas_above` warning gives the figure the macro
+    /// knows, and says what it leaves out.
+    #[test]
+    fn the_budget_warning_gives_a_figure() {
+        let attr = quote!(unprofiled, max_code_size = 300_000, warn_prepaid_gas_above = Gas::from_tgas(1));
+        let plain = expand_body(attr.clone(), quote! { let _ = X::at(&t).go().await; Ok(a) });
+        assert!(plain.contains("little room: at least "), "{plain}");
+        assert!(plain.contains(" Tgas before sizes; sizes make up the rest\""), "{plain}");
+        // A constant join bound multiplies the fee for creating each call.
+        let joined = expand_body(attr.clone(), quote! { let _ = join_at_most::<MAX, _>(calls).await; Ok(a) });
+        assert!(joined.contains("as constants as 1; sizes or those bounds make up the rest\""), "{joined}");
+        let looped = expand_body(
+            attr.clone(),
+            quote! {
+                #[max_iterations(MAX)]
+                for i in items { let _ = X::at(&t).go().await; }
+                Ok(a)
+            },
+        );
+        assert!(
+            looped.contains(
+                "counting bounds written as constants as 1; sizes or those bounds make up the rest"
+            ),
+            "{looped}"
+        );
+        // A constant bound on a way on that loses to another when it is small.
+        let hidden = expand_body(
+            attr.clone(),
+            quote! {
+                if c {
+                    let _ = X::at(&t).go().await;
+                    let _ = X::at(&t).go().await;
+                    let _ = X::at(&t).go().await;
+                } else {
+                    let _ = join_at_most::<MAX, _>(calls).await;
+                }
+                Ok(a)
+            },
+        );
+        assert!(hidden.contains("sizes or those bounds make up the rest"), "{hidden}");
+        // `min_prepaid_gas` is a floor: it replaces the budget, not adds to it.
+        let floor = super::expand(
+            attr,
+            quote! {
+                #[near]
+                impl C {
+                    #[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(400))]
+                    pub async fn f(&mut self, a: u64) -> Result<u64, String> { Ok(a) }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(floor.contains("sizes make up the rest, unless its `min_prepaid_gas` is more\""), "{floor}");
     }
 
     /// Without a recorded or declared code size, the contract-wide
@@ -1708,7 +1775,7 @@ mod tests {
         let err = expand_err(quote! { #(#awaits)* Ok(a) });
         assert!(
             err.contains("more than the 1000.0 Tgas prepaid gas limit")
-                && err.contains("it needs 1001.2 Tgas"),
+                && err.contains("it needs at least 1001.2 Tgas before sizes"),
             "{err}"
         );
         let awaits = (0..44).map(|_| quote! { let _ = X::at(&t).go().await; });

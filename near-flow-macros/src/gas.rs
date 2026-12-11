@@ -178,11 +178,12 @@ impl Count {
         }
     }
 
-    /// A constant's value isn't known here: count it as 1, a lower bound.
-    fn lower_bound(&self) -> u64 {
+    /// Its value, counting a constant's, which isn't known here, as
+    /// `constant`: 1 for a lower bound.
+    fn counting(&self, constant: u64) -> u64 {
         match self {
             Count::Lit(n) => *n,
-            Count::Expr(_) => 1,
+            Count::Expr(_) => constant,
         }
     }
 }
@@ -236,13 +237,18 @@ impl G {
         G::Times(Count::Lit(n), Box::new(g))
     }
 
-    /// A lower bound of the compiled value.
+    /// A lower bound of the compiled value, counting constant bounds as 1.
     fn eval(&self, n: &Numbers) -> u64 {
+        self.eval_counting(n, 1)
+    }
+
+    /// Its value with sizes as zero and constant bounds as `constant`.
+    fn eval_counting(&self, n: &Numbers, constant: u64) -> u64 {
         match self {
             G::Lit(v) => *v,
-            G::Sum(v) => v.iter().fold(0u64, |a, g| a.saturating_add(g.eval(n))),
-            G::Max(v) => v.iter().map(|g| g.eval(n)).max().unwrap_or(0),
-            G::Times(c, g) => c.lower_bound().saturating_mul(g.eval(n)),
+            G::Sum(v) => v.iter().fold(0u64, |a, g| a.saturating_add(g.eval_counting(n, constant))),
+            G::Max(v) => v.iter().map(|g| g.eval_counting(n, constant)).max().unwrap_or(0),
+            G::Times(c, g) => c.counting(constant).saturating_mul(g.eval_counting(n, constant)),
             G::Receipt(mode, s) => n.receipts[&(*mode, *s)],
             G::Loop(l) => n.loops[l],
             G::Send(_) | G::Recv(_) => 0,
@@ -386,6 +392,41 @@ impl Plan {
     /// The budget with sizes as zero and constant bounds as 1.
     pub fn min_budget(&self) -> u64 {
         self.numbers.receipts[&(Mode::Flow, 0)].saturating_add(self.shared.reject_cost())
+    }
+
+    /// [`Plan::min_budget`] for messages, and what makes up the rest of the
+    /// budget: ("at least 35.8 Tgas before sizes", "sizes").
+    pub fn min_budget_shown(&self) -> (String, &'static str) {
+        let mut shown = format!("at least {} before sizes", tgas(self.min_budget()));
+        if self.counts_constant_bounds() {
+            shown.push_str(", counting bounds written as constants as 1");
+            (shown, "sizes or those bounds")
+        } else {
+            (shown, "sizes")
+        }
+    }
+
+    /// Whether a bound written as a constant expression (`max_iterations`,
+    /// `join_at_most`), which
+    /// [`Plan::min_budget`] counts as 1, changes it: counted as
+    /// [`u32::MAX`], the entry costs more. (A larger count can make a choice
+    /// that lost win, so a small one isn't enough.)
+    fn counts_constant_bounds(&self) -> bool {
+        const HUGE: u64 = u32::MAX as u64;
+        let mut n = Numbers::default();
+        for key in &self.order {
+            match *key {
+                Key::Receipt(mode, s) => {
+                    let value = self.receipts[&(mode, s)].eval_counting(&n, HUGE);
+                    n.receipts.insert((mode, s), value);
+                }
+                Key::Loop(l) => {
+                    let value = self.loops[&l].eval_counting(&n, HUGE);
+                    n.loops.insert(l, value);
+                }
+            }
+        }
+        n.receipts[&(Mode::Flow, 0)] > self.numbers.receipts[&(Mode::Flow, 0)]
     }
 
     /// `const` items for every receipt's and loop iteration's cost with
