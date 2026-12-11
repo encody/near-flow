@@ -12,6 +12,10 @@ pub trait Svc {
     /// Needs 15 Tgas, more than it uses.
     #[reserve_gas(Gas::from_tgas(15))]
     fn demanding(&self) -> u64;
+
+    /// A receiver hook: its caller supplies its gas.
+    #[exact_gas(Gas::from_gas(0))]
+    fn on_notify(&mut self, msg: String) -> u64;
 }
 
 #[near(contract_state)]
@@ -35,6 +39,18 @@ impl Unprofiled {
     pub async fn demand(&mut self, svc: AccountId, extra: Option<u64>, exact: Option<u64>) -> u64 {
         let mut call = ext_svc::ext_awaitable(svc).demanding();
         if let Some(tgas) = extra {
+            call = call.reserve_gas(Gas::from_tgas(tgas));
+        }
+        if let Some(tgas) = exact {
+            call = call.exact_gas(Gas::from_tgas(tgas));
+        }
+        call.await.ok().and_then(|r| r.ok()).unwrap_or(0)
+    }
+
+    /// `on_notify`, with the interface's exact 0, `floor` and `exact`.
+    pub async fn notify(&mut self, svc: AccountId, floor: Option<u64>, exact: Option<u64>) -> u64 {
+        let mut call = ext_svc::ext_awaitable(svc).on_notify("hi".into());
+        if let Some(tgas) = floor {
             call = call.reserve_gas(Gas::from_tgas(tgas));
         }
         if let Some(tgas) = exact {
@@ -140,6 +156,21 @@ fn an_interface_floor_is_a_call_floor() {
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(20).as_gas(), "floors add up");
     let run = t.start(|c| c.demand(svc(), Some(5), Some(3)));
     assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(3).as_gas(), "exact gas wins");
+}
+
+/// An interface method's `#[exact_gas]` starts each call with that exact
+/// setting: a floor at the call site doesn't change it, and the call site's
+/// own `exact_gas`, the last, wins.
+#[test]
+fn an_interface_exact_setting_is_a_call_exact_setting() {
+    let mut t = tester(300);
+    let run = t.start(|c| c.notify(svc(), None, None));
+    let call = &run.pending_calls()[0];
+    assert_eq!((call.static_gas, call.gas_weight), (0, 1), "the call lives on its share of unused gas");
+    let run = t.start(|c| c.notify(svc(), Some(5), None));
+    assert_eq!(run.pending_calls()[0].static_gas, 0, "exact wins over a floor");
+    let run = t.start(|c| c.notify(svc(), None, Some(3)));
+    assert_eq!(run.pending_calls()[0].static_gas, Gas::from_tgas(3).as_gas(), "the call site's wins");
 }
 
 /// Without a declared minimum, the entry checks for the defaults (entry 10,

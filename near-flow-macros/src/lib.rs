@@ -88,6 +88,9 @@ pub fn flow(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// result length cap, in place of the contract's. `#[reserve_gas(expr)]` on a
 /// method, any `Gas` expression, starts each of its calls with that
 /// `.reserve_gas(expr)`: for a callee that needs more gas than it uses.
+/// `#[exact_gas(expr)]` instead starts them with `.exact_gas(expr)`: for a
+/// callee the caller chooses, such as a receiver hook, whose gas its caller
+/// supplies (`Gas::from_gas(0)`, with the call's weight share of unused gas).
 #[proc_macro_attribute]
 pub fn ext(attr: TokenStream, item: TokenStream) -> TokenStream {
     ext::expand(attr.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()

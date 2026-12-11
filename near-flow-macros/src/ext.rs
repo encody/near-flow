@@ -7,7 +7,7 @@
 //!
 //! // expands to, roughly:
 //! #[near_sdk::ext_contract(__near_sdk_ext_ft)]
-//! pub trait FungibleToken { /* unchanged, minus #[max_result_len] and #[reserve_gas] */ }
+//! pub trait FungibleToken { /* unchanged, minus #[max_result_len], #[reserve_gas] and #[exact_gas] */ }
 //! pub mod ext_ft {
 //!     pub use super::__near_sdk_ext_ft::*;             // near-sdk's ext(), ext_on(), builder
 //!     pub fn ext_awaitable(account_id: AccountId) -> FungibleTokenAwaitable { .. }
@@ -16,8 +16,9 @@
 //!
 //! Each typed method returns a `Call<R>` with its arguments encoded as
 //! near-sdk's generated method encodes them, and builds the promise as it
-//! does, starting with the method's `#[reserve_gas(..)]`, if it has one, as if
-//! the call site had written `.reserve_gas(..)`. `ext_ft::__flow_bounds::<method>()` gives the bounds of the method's
+//! does, starting with the method's `#[reserve_gas(..)]` or `#[exact_gas(..)]`,
+//! if it has one, as if the call site had written `.reserve_gas(..)` or
+//! `.exact_gas(..)`. `ext_ft::__flow_bounds::<method>()` gives the bounds of the method's
 //! argument and result types, for the gas plan.
 
 use proc_macro2::TokenStream;
@@ -86,15 +87,29 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let TraitItem::Fn(m) = item else { continue };
         let cap: Option<syn::LitInt> = take_attr(&mut m.attrs, "max_result_len")?;
         let reserve_gas: Option<syn::Expr> = take_attr(&mut m.attrs, "reserve_gas")?;
+        let exact_gas: Option<syn::Expr> = take_attr(&mut m.attrs, "exact_gas")?;
         let method = m.sig.ident.clone();
         let method_str = method.to_string();
         let mut docs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
-        // The method's floor: what the callee needs, recorded by profiling
-        // as a `.reserve_gas(..)` at the call site is.
-        let reserve = reserve_gas.as_ref().map(|gas| {
-            let line = format!(" Reserves at least `{}` (the interface's `reserve_gas`).", quote!(#gas));
+        // The method's gas setting, recorded by profiling as the same
+        // setting at the call site is: a floor, for what the callee needs;
+        // exact, for a callee the caller chooses (a receiver hook), whose
+        // profiled use would be only the tests' callee.
+        let setting = match (&reserve_gas, &exact_gas) {
+            (Some(_), Some(gas)) => {
+                return Err(syn::Error::new(
+                    gas.span(),
+                    "near-flow: `#[exact_gas]` replaces `#[reserve_gas]`; give one",
+                ))
+            }
+            (Some(gas), None) => Some((quote!(reserve_gas), "Reserves at least", gas)),
+            (None, Some(gas)) => Some((quote!(exact_gas), "Reserves exactly", gas)),
+            (None, None) => None,
+        };
+        let setting = setting.map(|(setter, what, gas)| {
+            let line = format!(" {what} `{}` (the interface's `{setter}`).", quote!(#gas));
             docs.extend([syn::parse_quote!(#[doc = ""]), syn::parse_quote!(#[doc = #line])]);
-            quote!(.reserve_gas(#gas))
+            quote!(.#setter(#gas))
         });
         let cfgs: Vec<_> = m.attrs.iter().filter(|a| a.path().is_ident("cfg")).cloned().collect();
         if !m.sig.generics.params.is_empty() {
@@ -182,7 +197,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #(#cfgs)*
             #(#docs)*
             pub fn #method(&self, #(#arg_names: #arg_tys),*) -> ::near_flow::Call<#ret, #format> {
-                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())#reserve
+                ::near_flow::Call::__ext(self.account_id.clone(), #method_str, #args, __flow_bounds::#method())#setting
             }
         });
     }
