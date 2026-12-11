@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [features]
 # `record`, for sandbox tests built on near-workspaces.
-sandbox = ["dep:near-workspaces", "dep:near-primitives", "dep:near-jsonrpc-primitives"]
+sandbox = ["dep:near-workspaces", "dep:near-primitives", "dep:near-jsonrpc-primitives", "dep:tokio"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -19,3 +19,5 @@ near-workspaces = { version = "0.24", default-features = false, features = ["exp
 # near-workspaces' RPC types.
 near-primitives = { version = "0.38", optional = true }
 near-jsonrpc-primitives = { version = "0.38", optional = true }
+# Backoff between RPC retries; near-workspaces already runs on tokio.
+tokio = { version = "1", features = ["time"], optional = true }

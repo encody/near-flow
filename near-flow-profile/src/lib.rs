@@ -856,6 +856,10 @@ mod rpc {
         }
     }
 
+    /// How many times [`receipts`] asks the node for a transaction's status:
+    /// 200 ms apart at first, doubling, so it waits about 3 s in all.
+    const RPC_ATTEMPTS: u32 = 5;
+
     /// One transaction's receipts, with their gas profiles.
     pub async fn receipts(
         worker: &Worker<Sandbox>,
@@ -865,10 +869,22 @@ mod rpc {
             tx_hash: near_primitives::hash::CryptoHash(outcome.transaction_hash.0),
             sender_account_id: outcome.executor_id.clone(),
         };
-        let response = worker
-            .tx_status(tx, TxExecutionStatus::Final)
-            .await
-            .unwrap_or_else(|e| panic!("near-flow-profile: reading the transaction's receipts: {e}"));
+        // A sandbox node under load (several in parallel, one per test) can
+        // turn a status query down ("unable to fulfill the query request"):
+        // ask again a few times before failing the test.
+        let mut attempt = 0;
+        let response = loop {
+            match worker.tx_status(tx.clone(), TxExecutionStatus::Final).await {
+                Ok(response) => break response,
+                Err(e) if attempt + 1 == RPC_ATTEMPTS => {
+                    panic!("near-flow-profile: reading the transaction's receipts ({RPC_ATTEMPTS} attempts): {e}")
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis((1 << attempt) * 200)).await;
+                    attempt += 1;
+                }
+            }
+        };
         let Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(tx)) =
             response.final_execution_outcome
         else {
