@@ -911,7 +911,7 @@ fn expand_flow(
     if gas.min_budget() > crate::gas::MAX_PREPAID_GAS {
         return Err(syn::Error::new(
             f.sig.ident.span(),
-            format!("near-flow: {cap_message} (it needs {})", gas.min_budget_shown()),
+            format!("near-flow: {cap_message} (it needs {})", gas.min_budget_shown().0),
         ));
     }
     let names = crate::gas::Names { prefix: &prefix };
@@ -993,17 +993,17 @@ fn expand_flow(
     // condition holds.
     let mut checks = TokenStream::new();
     // The figure the macro knows, and what the compiler adds to it.
-    let mut rest = if gas.counts_constant_bounds() { "sizes or those bounds" } else { "sizes" }.to_owned();
-    rest.push_str(" make up the rest");
-    if flow_opts.min_prepaid_gas.is_some() {
+    let (known, rest) = gas.min_budget_shown();
+    let floor = if flow_opts.min_prepaid_gas.is_some() {
         // A floor, not a term: the budget is the larger.
-        rest.push_str("; its `min_prepaid_gas` may be more");
-    }
+        ", unless its `min_prepaid_gas` is more"
+    } else {
+        ""
+    };
     let budget_note = format!(
         "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
-         a calling contract little room: {}; {rest}",
+         a calling contract little room: {known}; {rest} make up the rest{floor}",
         args.warn_prepaid_gas_above.1,
-        gas.min_budget_shown(),
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
@@ -1602,7 +1602,7 @@ mod tests {
         )
         .unwrap()
         .to_string();
-        assert!(floor.contains("sizes make up the rest; its `min_prepaid_gas` may be more\""), "{floor}");
+        assert!(floor.contains("sizes make up the rest, unless its `min_prepaid_gas` is more\""), "{floor}");
     }
 
     /// Without a recorded or declared code size, the contract-wide

@@ -394,14 +394,16 @@ impl Plan {
         self.numbers.receipts[&(Mode::Flow, 0)].saturating_add(self.shared.reject_cost())
     }
 
-    /// [`Plan::min_budget`], with what it leaves out, for messages:
-    /// "at least 35.8 Tgas before sizes".
-    pub fn min_budget_shown(&self) -> String {
+    /// [`Plan::min_budget`] for messages, and what makes up the rest of the
+    /// budget: ("at least 35.8 Tgas before sizes", "sizes").
+    pub fn min_budget_shown(&self) -> (String, &'static str) {
         let mut shown = format!("at least {} before sizes", tgas(self.min_budget()));
         if self.counts_constant_bounds() {
             shown.push_str(", counting bounds written as constants as 1");
+            (shown, "sizes or those bounds")
+        } else {
+            (shown, "sizes")
         }
-        shown
     }
 
     /// Whether a bound written as a constant expression (`max_iterations`,
@@ -409,7 +411,7 @@ impl Plan {
     /// [`Plan::min_budget`] counts as 1, changes it: counted as
     /// [`u32::MAX`], the entry costs more. (A larger count can make a choice
     /// that lost win, so a small one isn't enough.)
-    pub fn counts_constant_bounds(&self) -> bool {
+    fn counts_constant_bounds(&self) -> bool {
         const HUGE: u64 = u32::MAX as u64;
         let mut n = Numbers::default();
         for key in &self.order {
