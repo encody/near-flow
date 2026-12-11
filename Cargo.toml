@@ -11,6 +11,7 @@ default-members = [
     "examples/mock-ft",
     "examples/mock-receiver",
     "examples/mock-signer",
+    "examples/portfolio",
     "examples/probe",
     "examples/swap",
 ]

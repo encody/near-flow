@@ -161,8 +161,10 @@ contract's source changes when that contract does, so it gets its own crate and 
 releases.
 
 Examples: [`exchange`](examples/exchange) (withdrawals, `join!`, upgrades),
-[`fungible-token`](examples/fungible-token) (NEP-141 with `ft_transfer_call` as a flow) and
-[`swap`](examples/swap) (atomic swaps between two tokens), with end-to-end tests in
+[`fungible-token`](examples/fungible-token) (NEP-141 with `ft_transfer_call` as a flow),
+[`swap`](examples/swap) (atomic swaps between two tokens) and
+[`portfolio`](examples/portfolio) (balances across many tokens, read at once with `join_all`),
+with end-to-end tests in
 [`examples/sandbox-tests`](examples/sandbox-tests).
 
 ## Documentation

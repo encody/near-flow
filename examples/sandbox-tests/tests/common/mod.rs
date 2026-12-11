@@ -51,6 +51,7 @@ pub fn wasm(package: &str) -> Vec<u8> {
                 "near-flow-example-mock-ft",
                 "near-flow-example-mock-receiver",
                 "near-flow-example-mock-signer",
+                "near-flow-example-portfolio",
                 "near-flow-example-swap",
             ],
             None,
