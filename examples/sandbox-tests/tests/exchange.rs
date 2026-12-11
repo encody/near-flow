@@ -369,12 +369,12 @@ async fn nothing_is_reported_within_the_default_threshold() -> anyhow::Result<()
 }
 
 /// near-flow prices sizes at the costliest shapes per byte it measures, plus
-/// a margin for other builds (`near_flow_profile::costs::prices`, which
+/// a margin for other builds (`near_flow_gas::costs::prices`, which
 /// near-flow embeds). Each must stay at or above what these shapes measure on
 /// the probe.
 #[tokio::test]
 async fn decoding_ceilings_cover_costly_shapes() -> anyhow::Result<()> {
-    use near_flow_profile::costs::prices::{
+    use near_flow_gas::costs::prices::{
         BORSH_DECODE_BYTE as BORSH_DECODE, BORSH_ENCODE_BYTE as BORSH_ENCODE,
         JSON_DECODE_BYTE as JSON_DECODE, JSON_ENCODE_BYTE as JSON_ENCODE,
     };

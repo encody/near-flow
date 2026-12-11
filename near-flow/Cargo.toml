@@ -20,6 +20,7 @@ trace = []
 profile = ["trace"]
 
 [dependencies]
+near-flow-gas.workspace = true
 near-flow-macros.workspace = true
 near-sdk.workspace = true
 borsh-bounded = { workspace = true, features = ["near-sdk", "schema"] }

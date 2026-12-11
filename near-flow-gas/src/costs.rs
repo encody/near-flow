@@ -1,8 +1,3 @@
-// near-flow's cost model, the one table the planner, the runtime, the
-// profiler's fee check and the calibration test all read: `near-flow`
-// embeds this file through `near_flow_macros::costs!()`. Keep it free of
-// dependencies and of paths outside it.
-
 /// `gas` in Tgas, to the nearest tenth, for messages.
 pub fn tgas(gas: u64) -> String {
     let tenths = (gas + fees::TGAS / 20) / (fees::TGAS / 10);

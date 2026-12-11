@@ -20,12 +20,7 @@
 
 use std::cell::RefCell;
 
-pub use format::{Budget, Line, OUT_ENV};
-
-/// The format `cargo near-flow budget` reads (`near_flow_profile::budget`).
-mod format {
-    near_flow_macros::budget_format!();
-}
+pub use near_flow_gas::budget::{Budget, Line, OUT_ENV};
 
 use crate::__private::bound::Size;
 

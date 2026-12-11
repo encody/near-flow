@@ -799,23 +799,7 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
     out
 }
 
-/// near-flow's cost model: protocol fees, calibrated prices and the
-/// defaults unprofiled flows get. `near-flow` embeds this same source ([`COSTS_SOURCE`]).
-pub mod costs;
-pub use costs::fees;
-
-/// The source of [`costs`], for `near_flow_macros::costs!()`.
-pub const COSTS_SOURCE: &str = include_str!("costs.rs");
-
-/// A flow's budget breakdown, as near-flow records it in native builds
-/// (`near_flow::budget`) and `cargo near-flow budget` reads it with
-/// [`read_lines`]. `near-flow` embeds this same source ([`BUDGET_SOURCE`]).
-pub mod budget;
-
-/// The source of [`budget`], for `near_flow_macros::budget_format!()`.
-pub const BUDGET_SOURCE: &str = include_str!("budget.rs");
-
-pub use costs::messages::MAX_LINE;
+use near_flow_gas::costs;
 
 #[cfg(feature = "sandbox")]
 mod rpc {
@@ -825,10 +809,10 @@ mod rpc {
     use near_workspaces::network::Sandbox;
     use near_workspaces::Worker;
 
-    /// Fails unless the node charges [`super::fees`] for the receipts
+    /// Fails unless the node charges [`costs::fees`] for the receipts
     /// near-flow creates and the host functions it prices.
     pub async fn check_fees(worker: &Worker<Sandbox>) {
-        use super::fees::*;
+        use crate::costs::fees::*;
         let config = worker
             .protocol_config(BlockReference::Finality(Finality::Final))
             .await
@@ -836,7 +820,7 @@ mod rpc {
         let mismatch = |what: &str| {
             format!(
                 "near-flow-profile: the sandbox (protocol version {}) has another {what} than near-flow knows \
-                 (protocol version 88): update `near_flow_profile::fees`",
+                 (protocol version 88): update `near_flow_gas::costs::fees`",
                 config.protocol_version
             )
         };
@@ -1337,8 +1321,8 @@ mod tests {
 
     #[test]
     fn the_shared_receipts_default_scales_with_the_code() {
+        use crate::costs::fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
         use costs::defaults::{shared, SHARED_CODE};
-        use fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
         assert_eq!(shared(Some(1000)), SHARED_CODE + CONTRACT_LOADING_BASE + 1000 * CONTRACT_LOADING_BYTE);
         // Unknown: the largest contract the protocol allows.
         assert_eq!(shared(None), shared(Some(MAX_CONTRACT_SIZE)));

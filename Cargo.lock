@@ -335,6 +335,7 @@ name = "cargo-near-flow"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "near-flow-gas",
  "near-flow-profile",
  "serde",
  "serde_json",
@@ -1963,6 +1964,7 @@ dependencies = [
  "borsh",
  "borsh-bounded",
  "near-flow",
+ "near-flow-gas",
  "near-flow-macros",
  "near-sdk",
  "near-sys",
@@ -2044,9 +2046,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "near-flow-gas"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "near-flow-macros"
 version = "0.1.0"
 dependencies = [
+ "near-flow-gas",
  "near-flow-profile",
  "proc-macro2",
  "quote",
@@ -2057,6 +2067,7 @@ dependencies = [
 name = "near-flow-profile"
 version = "0.1.0"
 dependencies = [
+ "near-flow-gas",
  "near-jsonrpc-primitives",
  "near-primitives",
  "near-workspaces",
@@ -2072,6 +2083,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
+ "near-flow-gas",
  "near-flow-profile",
  "near-workspaces",
  "serde_json",

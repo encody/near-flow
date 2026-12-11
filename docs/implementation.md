@@ -558,8 +558,8 @@ number of iterations still to come.
   continuations. Each reservation is evaluated from that table. Every size has a runtime
   check that refuses a value over its bound, so the plan can't be exceeded silently.
 - **Protocol fees** (receipt creation, per-byte costs, dependencies) come from
-  `near_flow_profile::costs`, one source shared by the planner, the runtime and the
-  profiler.
+  `near_flow_gas::costs`, one crate the planner, the runtime and the profiler all
+  depend on.
 
 ## 9. Invariants
 

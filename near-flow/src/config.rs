@@ -10,12 +10,9 @@
 //! fees all come from one table, [`costs`](crate::config::costs), which `near-flow-macros` plans
 //! with too.
 
-/// near-flow's cost model, shared with its macros and profiler
-/// (`near_flow_profile::costs`).
+/// near-flow's cost model, shared with its macros and profiler.
 #[doc(hidden)]
-pub mod costs {
-    near_flow_macros::costs!();
-}
+pub use near_flow_gas::costs;
 
 pub(crate) use costs::fees;
 pub use costs::prices;

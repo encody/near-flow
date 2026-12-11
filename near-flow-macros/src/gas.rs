@@ -26,10 +26,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-pub use near_flow_profile::costs::fees::{MAX_PREPAID_GAS, TGAS};
-use near_flow_profile::costs::messages::{FINALIZE_ARGS_LEN, MAX_LINE, WRAP_ARGS_LEN};
-use near_flow_profile::costs::prices;
-use near_flow_profile::{fees, layout_hex, FlowGas, Lockfile, StepGas};
+use near_flow_gas::costs::fees;
+pub use near_flow_gas::costs::fees::{MAX_PREPAID_GAS, TGAS};
+use near_flow_gas::costs::messages::{FINALIZE_ARGS_LEN, MAX_LINE, WRAP_ARGS_LEN};
+use near_flow_gas::costs::prices;
+use near_flow_profile::{layout_hex, FlowGas, Lockfile, StepGas};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use syn::Expr;
@@ -37,7 +38,7 @@ use syn::Expr;
 use crate::call_sites::CallSite;
 use crate::lower::{Edges, LoopInfo};
 
-use near_flow_profile::costs::defaults::{
+use near_flow_gas::costs::defaults::{
     shared as shared_default, ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, RESUME as RESUME_GAS,
 };
 
@@ -188,7 +189,7 @@ impl Count {
     }
 }
 
-pub use near_flow_profile::costs::tgas;
+pub use near_flow_gas::costs::tgas;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Mode {
@@ -1250,7 +1251,7 @@ mod tests {
 
     #[test]
     fn shared_defaults_use_the_recorded_size_then_the_declared_one() {
-        use near_flow_profile::costs::defaults::shared as default;
+        use near_flow_gas::costs::defaults::shared as default;
         let mut lock = Lockfile::new();
         let line = |s: Shared| s.note - MAX_LINE as u64 * prices::LINE_BYTE;
         assert_eq!(line(Shared::from_lock(&lock, None)), default(None));

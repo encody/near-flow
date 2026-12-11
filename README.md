@@ -151,7 +151,8 @@ reach, use `.reserve_gas(g)` / `.exact_gas(g)`; to opt a flow out, `#[flow(unpro
 | [`near-flow-ext-standards`](near-flow-ext-standards) | Bounded `#[ext]` interfaces for NEAR's token and storage standards |
 | [`near-flow-ext-mpc-signer`](near-flow-ext-mpc-signer) | A bounded `#[ext]` interface for the MPC signer (chain signatures) |
 | [`near-flow-profile`](near-flow-profile) | The `flow-gas.lock` format, and `record` for sandbox tests |
-| [`cargo-near-flow`](cargo-near-flow) | `cargo near-flow profile` |
+| [`near-flow-gas`](near-flow-gas) | The gas cost model and the budget breakdown format, shared by the crates above |
+| [`cargo-near-flow`](cargo-near-flow) | `cargo near-flow profile`, `budget` and `check-wasm` |
 | [`borsh-bounded`](borsh-bounded) | `MaxBorshSize`, `MaxJsonLen` and the bounded collections (derives in `borsh-bounded-derive`) |
 
 Examples: [`exchange`](examples/exchange) (withdrawals, `join!`, upgrades),
