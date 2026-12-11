@@ -18,7 +18,7 @@
 //! has signed, some blocks later, or the call fails with "Request has timed
 //! out." if it doesn't. A flow simply awaits it.
 //!
-//! **Bounds.** Like `near-flow-ext-standards`, every argument and result is
+//! **Bounds.** Like `near-flow-ext-nep`, every argument and result is
 //! bounded, so a flow's budget charges them at their bounds.
 //!
 //! **Gas.** `sign` refuses a call with less than 15 Tgas attached, which is

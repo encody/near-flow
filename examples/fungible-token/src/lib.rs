@@ -12,7 +12,7 @@
 //! unchanged.
 //!
 //! `msg` and `memo` are bounded (`Msg`, 4 KiB, and `Memo`, 256 bytes, from
-//! `near-flow-ext-standards`), so a flow's gas budget charges them at those
+//! `near-flow-ext-nep`), so a flow's gas budget charges them at those
 //! bounds instead of at the 64 KiB default cap for an unbounded `String`.
 //! A longer `msg` is refused when the arguments are read.
 //!
@@ -24,8 +24,8 @@
 //! receiver that runs out of gas reverts, and the sender is refunded.
 
 use near_flow::prelude::*;
-use near_flow_ext_standards::ft::{ext_ft_receiver, FungibleTokenMetadata, Memo, Msg};
-use near_flow_ext_standards::storage::{StorageBalance, StorageBalanceBounds};
+use near_flow_ext_nep::ft::{ext_ft_receiver, FungibleTokenMetadata, Memo, Msg};
+use near_flow_ext_nep::storage::{StorageBalance, StorageBalanceBounds};
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::store::LookupMap;

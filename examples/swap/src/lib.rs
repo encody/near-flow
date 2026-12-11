@@ -34,7 +34,7 @@
 //! offers use, which a deployed contract would (NEP-145).
 
 use near_flow::prelude::*;
-use near_flow_ext_standards::ft::{ext_ft_core as ext_ft, Msg};
+use near_flow_ext_nep::ft::{ext_ft_core as ext_ft, Msg};
 use near_sdk::json_types::U128;
 use near_sdk::store::LookupMap;
 use near_sdk::{assert_one_yocto, env, near, serde_json, AccountId, PanicOnDefault};

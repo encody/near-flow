@@ -7,7 +7,7 @@ members = [
     "near-flow-macros",
     "near-flow-gas",
     "near-flow-profile",
-    "near-flow-ext-standards",
+    "near-flow-ext-nep",
     "near-flow-ext-mpc-signer",
     "cargo-near-flow",
     "examples/exchange",
@@ -28,7 +28,7 @@ default-members = [
     "near-flow-macros",
     "near-flow-gas",
     "near-flow-profile",
-    "near-flow-ext-standards",
+    "near-flow-ext-nep",
     "near-flow-ext-mpc-signer",
     "cargo-near-flow",
     "examples/exchange",
@@ -54,7 +54,7 @@ near-flow = { path = "near-flow", version = "0.1.0" }
 near-flow-macros = { path = "near-flow-macros", version = "=0.1.0" }
 near-flow-gas = { path = "near-flow-gas", version = "0.1.0" }
 near-flow-profile = { path = "near-flow-profile", version = "0.1.0" }
-near-flow-ext-standards = { path = "near-flow-ext-standards", version = "0.1.0" }
+near-flow-ext-nep = { path = "near-flow-ext-nep", version = "0.1.0" }
 near-flow-ext-mpc-signer = { path = "near-flow-ext-mpc-signer", version = "0.1.0" }
 
 [profile.release]

@@ -1,4 +1,4 @@
-//! `#[near_flow::ext]` interfaces for NEAR's token standards, so a flow can
+//! `#[near_flow::ext]` interfaces for NEAR's token and storage NEPs, so a flow can
 //! `.await` a standard contract without declaring the interface itself:
 //!
 //! | Module | Standard | Interfaces |
@@ -8,10 +8,13 @@
 //! | [`nft`] | NEP-171 non-fungible token, with NEP-177 metadata, NEP-178 approvals, NEP-181 enumeration, NEP-199 payouts | [`nft::ext_nft_core`], [`nft::ext_nft_metadata`], [`nft::ext_nft_approval`], [`nft::ext_nft_enumeration`], [`nft::ext_nft_payout`], [`nft::ext_nft_receiver`] |
 //! | [`mt`] | NEP-245 multi token | [`mt::ext_mt_core`], [`mt::ext_mt_receiver`] |
 //!
-//! The MPC signer, which has no NEP, is in `near-flow-ext-mpc-signer`.
+//! NEPs are frozen, so every NEP interface shares this crate and one version.
+//! An interface that follows a deployed contract's source instead, whose API
+//! changes on that contract's schedule, gets its own crate: the MPC signer's
+//! is `near-flow-ext-mpc-signer`.
 //!
 //! ```ignore
-//! use near_flow_ext_standards::ft::{ext_ft_core, Memo};
+//! use near_flow_ext_nep::ft::{ext_ft_core, Memo};
 //!
 //! let Ok(Ok(())) = ext_ft_core::ext_awaitable(token)
 //!     .ft_transfer(receiver_id, amount, None)

@@ -5,9 +5,9 @@
 
 use near_flow::prelude::*;
 use near_flow::FlowTester;
-use near_flow_ext_standards::ft::ext_ft_core;
-use near_flow_ext_standards::mt::{ext_mt_core, Batch};
-use near_flow_ext_standards::TokenId;
+use near_flow_ext_nep::ft::ext_ft_core;
+use near_flow_ext_nep::mt::{ext_mt_core, Batch};
+use near_flow_ext_nep::TokenId;
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;

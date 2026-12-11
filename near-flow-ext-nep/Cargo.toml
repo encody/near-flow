@@ -1,6 +1,6 @@
 [package]
-name = "near-flow-ext-standards"
-description = "near-flow interfaces for NEAR standards: NEP-141, NEP-145, NEP-171 and NEP-245"
+name = "near-flow-ext-nep"
+description = "near-flow interfaces for NEAR's NEPs: NEP-141, NEP-145, NEP-171 and NEP-245"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
