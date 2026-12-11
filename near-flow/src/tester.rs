@@ -269,7 +269,7 @@ struct Inner<C> {
 /// Each step runs on the in-memory contract, and storage goes to near-sdk's
 /// mocked blockchain, so set up `testing_env!` as for any unit test. When a
 /// step panics (really, or via [`FlowTester::panic_next_step`]) its changes to
-/// the contract struct are reverted, the flow's locks are released and the
+/// the contract struct are reverted and the
 /// run fails, just as on chain. A flow that returns `Err` in step 0 reverts
 /// the contract struct too. Changes made directly to mocked storage (for
 /// example through near-sdk collections) are *not* rolled back by the tester.
@@ -357,8 +357,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
         self.record(f)
     }
 
-    /// The next step to run panics: its changes revert, the flow's locks are
-    /// released and the run fails.
+    /// The next step to run panics: its changes revert and the run fails.
     pub fn panic_next_step(&mut self) {
         self.inner.borrow_mut().panic_next_step = true;
     }
@@ -511,11 +510,6 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
             Err(p) => {
                 inner.contract =
                     C::try_from_slice(&snapshot).expect("near-flow: contract state must deserialize");
-                // Mocked storage isn't rolled back: free locks under an id this step allocated.
-                let allocated = crate::__private::current_flow();
-                if allocated != next.flow {
-                    crate::drain::end_flow(allocated);
-                }
                 Some(panic_message(&*p))
             }
         }
@@ -523,11 +517,11 @@ fn step_run<C: BorshSerialize + BorshDeserialize>(inner: &Rc<RefCell<Inner<C>>>,
 
     line.push_str(&take_notes());
     if let Some(reason) = &failure {
-        line.push_str(&format!(" -> panicked: {reason}; locks released"));
+        line.push_str(&format!(" -> panicked: {reason}"));
     }
     inner.trace.push(line);
     if let Some(reason) = failure {
-        // As the finalizer does on chain: release the flow's locks.
+        // As the finalizer does on chain: end the flow.
         crate::drain::end_flow(next.flow);
         inner.runs[id].state = RunState::Finished(RunOutcome::Failed(format!(
             "near-flow: flow `{flow}` failed: step {step} panicked: {reason}"

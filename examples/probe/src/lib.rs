@@ -1,6 +1,5 @@
 //! Probe contract for near-flow's failure semantics in sandbox tests: a
-//! panicking step reverts alone, `Err` in a later step commits it, and the
-//! flow's locks are released on every exit.
+//! panicking step reverts alone, and `Err` in a later step commits it.
 
 use near_flow::prelude::*;
 use near_flow_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
@@ -29,7 +28,6 @@ pub struct Probe {
     reserved: u128,
     refunded: u128,
     writes: u64,
-    locks: Locks<AccountId>,
 }
 
 #[near_flow::flow]
@@ -37,7 +35,7 @@ pub struct Probe {
 impl Probe {
     #[init]
     pub fn new() -> Self {
-        Self { reserved: 0, refunded: 0, writes: 0, locks: Locks::new(b"l".to_vec()) }
+        Self { reserved: 0, refunded: 0, writes: 0 }
     }
 
     /// The sandbox tests deploy the probe's code onto another contract in one
@@ -53,8 +51,9 @@ impl Probe {
         (U128(self.reserved), U128(self.refunded), self.writes)
     }
 
-    pub fn is_locked(&self, token: AccountId) -> bool {
-        self.locks.is_locked(&token)
+    /// How many flows are in flight: 0 once every flow has ended.
+    pub fn in_flight(&self) -> u32 {
+        near_flow::drain::in_flight().len() as u32
     }
 
     /// Reserves `amount`, reads the token balance, then ends according to
@@ -66,7 +65,6 @@ impl Probe {
         amount: U128,
         end: BoundedString<8>,
     ) -> Result<U128, String> {
-        self.locks.acquire(&token).map_err(|e| e.to_string())?;
         self.reserved += amount.0;
 
         let Ok(held) = ext_token::ext_awaitable(token.clone()).ft_balance_of(env::current_account_id()).await

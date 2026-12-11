@@ -1,6 +1,6 @@
 # ADR 0005: Flow compatibility outside the flow is declared, not fingerprinted
 
-- **Status:** Accepted; amended by [ADR 0006](0006-carried-values-carry-their-layout.md)
+- **Status:** Accepted; amended by [ADR 0006](0006-carried-values-carry-their-layout.md) and [ADR 0009](0009-no-locks.md) (no locks)
 - **Date:** 2026-12-04
 - **Supersedes:** [ADR 0004](0004-schema-hash-covers-the-crate.md)
 - **Amends:** [ADR 0001](0001-near-flow.md), section Upgrades (strict detection)

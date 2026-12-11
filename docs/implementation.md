@@ -85,8 +85,7 @@ The generated items, for a flow `f`:
 - Constants and functions for the gas plan, and compile-time checks (for example: the
   budget is under the protocol's 1 Pgas prepaid gas cap, and the flow has been profiled).
 
-The runtime support lives in `near-flow/src/__private.rs`. Locks are in `locks.rs` and
-draining in `drain.rs`.
+The runtime support lives in `near-flow/src/__private.rs`, and draining in `drain.rs`.
 
 ## 3. From a flow to continuations
 
@@ -447,7 +446,7 @@ depends on it (`finish_resume`):
 
 **Finalizers** turn failure into data. A finalizer reads its resume's result. If the
 resume panicked, its state changes are reverted (receipts are atomic), so there is nothing
-to undo. The finalizer then ends the flow (releasing its locks) and produces
+to undo. The finalizer then ends the flow (dropping its in-flight record) and produces
 `Failed{exit: PANICKED}`. A finalizer that isn't outermost returns the outcome to the one
 below it. The outermost one, attached by the entry method, returns the value to the
 original caller, or creates a `__flow_reject` receipt that panics with the error. The
@@ -463,7 +462,7 @@ panics. Nothing external has happened yet, so reverting everything is exactly ri
 |---|---|
 | A step returns `Err(e)` in step 0 | The entry panics: the whole transaction reverts |
 | A step returns `Err(e)` later | The step commits (including compensation written in it), and the caller sees a failure |
-| A step panics | Only that step reverts. The finalizer releases the flow's locks and reports the failure |
+| A step panics | Only that step reverts. The finalizer ends the flow and reports the failure |
 | An awaited call fails | The step resumes with `Err(..)` in its `CallResult`. Handling it is ordinary code |
 | A continuation from other code or types | `check_layout` panics, so the step fails (§4.6) |
 | A continuation of an abandoned flow | `check_alive` panics, so the step fails |
@@ -472,7 +471,7 @@ panics. Nothing external has happened yet, so reverting everything is exactly ri
 
 At most one flow's step may run in a receipt (ADR 0008). `begin_step` sets a
 receipt-global flag and panics if it was already set. This keeps a receipt's gas plan and
-its calls under one flow, and makes the "current flow" (used by locks and detached calls)
+its calls under one flow, and makes the "current flow" (used by detached calls and draining)
 well defined. On wasm, globals die with the receipt. In native tests, the tester resets
 them for each simulated receipt, and `StepGuard` resets them when a step unwinds.
 
@@ -480,26 +479,21 @@ them for each simulated receipt, and `StepGuard` resets them when a step unwinds
 
 The entry method borrows `&mut self` from near-sdk. A resume receipt uses
 `State::Lazy`, which reads the state from storage on the first use of `self` and writes
-it back after the step. Between steps, other transactions may change the state. That is
-the reason locks exist.
+it back after the step. Between steps, other transactions may change the state. near-flow
+has no locks: a flow moves what it works on out of shared state before an `.await`, carries
+it in its locals, and puts it back if the call reverts ([ADR 0009](adr/0009-no-locks.md)).
 
-### 7.5 Flow identity, locks and draining
+### 7.5 Flow identity and draining
 
-**Flow ids** are allocated from a counter in storage when a flow first needs one: when it
-takes a lock, or when it awaits for the first time. A flow that ends in step 0 without
-locking has no id.
-
-**Locks** (`Locks<K>`) record `holder = flow id` under a key. A second flow gets
-`Err(Locked)` (with an optional expiry, after which a lock can be taken over). Each flow
-also has a list of the keys it holds, so ending a flow releases every lock it holds without
-the flow having to carry anything. A flow ends in one of four ways:
+**Flow ids** are allocated from a counter in storage when a flow first awaits. A flow that
+ends in step 0 has no id. A flow ends in one of four ways:
 
 - `end_step`, when the flow returns, fails or forwards;
 - the finalizer, when a step panics;
 - `drain::abandon`;
 - (in step 0) the transaction reverting.
 
-So a lock is released on every way a flow can end.
+The first three drop its in-flight record; in the fourth there is none.
 
 **Draining.** A flow is recorded *in flight* from its first `.await` until it ends. The
 records form a doubly linked list in storage. The head is stored under `__nf:in_flight`,
@@ -578,7 +572,7 @@ The code maintains the following invariants. Each is listed with what enforces i
 | 3 | **A continuation resumes only the code and types that created it.** | Schema = hash(code of the step, layout of the carried values), checked by `check_layout` (§4.6) |
 | 4 | **Every loop containing `.await` terminates within `N` iterations.** | `iter` is checked before the condition. `for` buffers at most `N` items (§6) |
 | 5 | **A receipt runs at most one flow.** | `FLOW_RAN` in `begin_step` (§7.3) |
-| 6 | **Every flow ends exactly once, and ending it releases its locks and its in-flight record.** | `end_step` on Return/Fail/Forward, the finalizer on panic, `abandon`. `check_alive` refuses a flow that has already ended |
+| 6 | **Every flow ends exactly once, and ending it drops its in-flight record.** | `end_step` on Return/Fail/Forward, the finalizer on panic, `abandon`. `check_alive` refuses a flow that has already ended |
 | 7 | **The caller sees exactly one outcome, after every step has committed or reverted.** | The finalizer chain: only the outermost finalizer reports (§7.1) |
 | 8 | **No size exceeds its bound unnoticed.** | `await_exit` (continuations), `check_args` (arguments), result caps (`promise_result_checked`), `finish_resume` (outcomes) |
 | 9 | **near-flow's own work per receipt has a fixed cost.** Gas never depends on how many *other* flows exist. | The in-flight list is linked: O(1) to add or remove a flow (§7.5) |
@@ -596,12 +590,10 @@ These are deliberate restrictions, or residual approximations, of the implementa
   naming conventions assume. A local named `N` that lives across an `.await` isn't carried.
   The next segment then fails to compile; it never silently reads something else, unless
   an uppercase `fn` item of the same name is in scope, which is vanishingly rare.
-- **Interleaving.** Between two steps, other transactions run. Locks provide mutual
-  exclusion; nothing else does.
+- **Interleaving.** Between two steps, other transactions run. near-flow provides no mutual
+  exclusion (§7.4).
 - **Data-dependent user code** (a plain loop over stored data, for example) is only as
   bounded as its profile. ADR 0002 lists these cases.
-- **The lock list per flow** grows with the number of locks that flow holds. This is the
-  flow's own data, which is why it is profiled like user code.
 - **`#[private]` resume methods** accept any continuation signed by the contract's own
   account. That account can already deploy arbitrary code, so this grants nothing new.
 

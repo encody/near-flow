@@ -24,7 +24,6 @@ pub enum WithdrawError {
 #[near(serializers = [json])]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditError {
-    Busy,
     Reverted,
     Unreadable(Unreadable),
 }
@@ -48,8 +47,6 @@ impl From<Unreadable> for AuditError {
 pub struct Exchange {
     /// (user, token) → amount.
     balances: BTreeMap<(AccountId, AccountId), u128>,
-    /// One audit at a time per token.
-    audits: Locks<AccountId>,
 }
 
 #[near_flow::flow]
@@ -57,7 +54,7 @@ pub struct Exchange {
 impl Exchange {
     #[init]
     pub fn new() -> Self {
-        Self { balances: BTreeMap::new(), audits: Locks::new(b"a".to_vec()) }
+        Self { balances: BTreeMap::new() }
     }
 
     /// NEP-141 receiver: credits the sender with the tokens it sent.
@@ -163,15 +160,12 @@ impl Exchange {
         Ok(amount)
     }
 
-    /// Reads the exchange's holdings of two tokens in parallel. Only one
-    /// audit of `token_a` may run at a time; the lock is released when the
-    /// flow ends, however it ends.
+    /// Reads the exchange's holdings of two tokens in parallel.
     pub async fn audit(
         &mut self,
         token_a: AccountId,
         token_b: AccountId,
     ) -> Result<(U128, U128), AuditError> {
-        self.audits.acquire(&token_a).map_err(|_| AuditError::Busy)?;
         let me = env::current_account_id();
         let (a, b) = join!(
             ext_ft::ext_awaitable(token_a.clone()).ft_balance_of(me.clone()),

@@ -18,7 +18,7 @@ serialized and handed to another receipt): an awaiting step schedules the call, 
 after it and a finalizer after that, and returns the finalizer. Finalizers nest; when the
 flow ends they unwind one per block, passing a `FlowOutcome` up, and only the outermost
 one (attached by the entry method) returns the value or schedules `__flow_reject`. A
-finalizer that sees its resume step panic releases the flow's locks and reports a failure.
+finalizer that sees its resume step panic ends the flow and reports a failure.
 `.forward()` after an `.await` goes through the contract-wide `__flow_wrap`.
 
 ## The API
@@ -54,7 +54,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
   is not a concurrency limit. `N` times the receipts per call is at most 128, and the budget
   covers all `N` calls however many are sent. Write it in the `.await` itself.
-  **`return call.forward()`** is a tail call (the flow's locks are released first).
+  **`return call.forward()`** is a tail call.
   **`call.detach()`** is fire-and-forget.
 - **Loops.** A loop containing `.await` states how many times it may run, and stops there:
 
@@ -84,11 +84,15 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).
+- **Concurrency.** Between two steps, other transactions run, and `self` is read again
+  after each `.await`. near-flow has no locks: before an `.await`, take what the flow
+  works on out of shared state (debit the balance, remove the offer from the book) and
+  carry it across in a local; put it back in the branch that handles a revert. Nothing
+  else can reach state that isn't there. The `withdraw` in the [README](../README.md) and
+  the [`swap`](../examples/swap) example work this way ([ADR 0009](adr/0009-no-locks.md)).
 - **`Err`**: in step 0 it reverts the transaction (like near-sdk's `#[handle_result]`);
   in a later step the step commits (including any refund), then the flow fails through
   `__flow_reject`.
-- **Locks.** `self.locks.acquire(&k)?` records the current flow as the holder. Locks are
-  released when the flow ends (`Ok`, `Err` or a panic); `release(&k)` frees one early.
 - **Debug tracing.** With near-flow's `trace` feature, every generated receipt writes one
   log line, before any user code runs, naming the source location (entry, the `.await` a
   step resumed from, the exit a flow ended on), the callee and whether it committed, and
@@ -104,8 +108,7 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   across one `cargo build`, so build a traced contract on its own.
 - **Plain methods.** Methods that aren't `async` are near-sdk methods, untouched, for
   anything that needs control of every receipt. An `ext` interface's `Call` converts into a
-  `Promise` for them. They don't take near-flow's locks: one that touches state a flow
-  locks checks `locks.is_locked(&k)` itself. Drains don't affect them.
+  `Promise` for them. Drains don't affect them.
 - **Gas.** Every flow has a budget, measured by `cargo near-flow profile` into
   `flow-gas.lock` and checked by the entry before anything runs: see [gas.md](gas.md).
 - **Upgrades.** Drain a contract's flows before deploying new code, or bump its schema
@@ -172,5 +175,5 @@ finalizer that sees its resume step panic releases the flow's locks and reports 
   as the tests exercise it. A `join_at_most`'s calls share one bound: the most any of them used.
 - `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id
   and call labels, in addition to the ADR's fields. The flow id is allocated from a storage
-  counter the first time a flow acquires a lock or awaits. The trace id is the entry
+  counter the first time a flow awaits. The trace id is the entry
   receipt's random seed.
