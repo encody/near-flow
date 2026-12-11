@@ -167,14 +167,7 @@ struct Pass {
 /// run may have stopped before an item's worst path, so then bounds only
 /// rise.
 fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
-    let dir = meta.target_directory.join("near-flow-profile");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let out = dir.join("observations.jsonl");
-    match std::fs::remove_file(&out) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", out.display())),
-    }
+    let out = fresh_out(meta, "near-flow-profile", "observations.jsonl")?;
 
     let status = cargo()
         .arg("test")
@@ -317,18 +310,28 @@ fn check_wasm(wasm: &[PathBuf]) -> Result<(), String> {
     ))
 }
 
+/// A file for the tests to write to, `<target>/<dir>/<file>`, without what
+/// an earlier run wrote.
+fn fresh_out(meta: &Metadata, dir: &str, file: &str) -> Result<PathBuf, String> {
+    let dir = meta.target_directory.join(dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let out = dir.join(file);
+    match std::fs::remove_file(&out) {
+        Ok(()) => Ok(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(out),
+        Err(e) => Err(format!("{}: {e}", out.display())),
+    }
+}
+
+/// The largest budget of a flow's runs.
+fn largest(runs: &[near_flow_profile::budget::Budget]) -> &near_flow_profile::budget::Budget {
+    runs.iter().max_by_key(|b| b.total).expect("a flow ran")
+}
+
 /// `cargo near-flow budget`.
 fn budget(args: BudgetArgs) -> Result<(), String> {
-    use near_flow_profile::budget::{read, tgas, Budget, OUT_ENV};
-    let meta = metadata()?;
-    let dir = meta.target_directory.join("near-flow-budget");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let out = dir.join("budgets.jsonl");
-    match std::fs::remove_file(&out) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", out.display())),
-    }
+    use near_flow_profile::budget::{tgas_thousandths, Budget, OUT_ENV};
+    let out = fresh_out(&metadata()?, "near-flow-budget", "budgets.jsonl")?;
     let mut test = cargo();
     test.arg("test");
     if let Some(package) = &args.package {
@@ -341,31 +344,28 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
         .stdout(std::io::stderr())
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
+    let tests_failed = !status.success();
+    let failed = "`cargo test` failed; the budgets shown are from the tests that ran";
 
-    let recorded = read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    // Per flow, the largest budget recorded and how many runs recorded one.
-    let mut flows: BTreeMap<(String, String), (Budget, usize)> = BTreeMap::new();
+    let recorded: Vec<Budget> =
+        near_flow_profile::read_lines(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // Each flow's runs.
+    let mut flows: BTreeMap<(String, String), Vec<Budget>> = BTreeMap::new();
     for b in recorded {
-        if args.package.as_ref().is_some_and(|p| *p != b.package) {
-            continue;
-        }
-        let entry = flows.entry((b.package.clone(), b.flow.clone())).or_insert((b.clone(), 0));
-        entry.1 += 1;
-        if b.total > entry.0.total {
-            entry.0 = b;
+        if args.package.as_ref().is_none_or(|p| *p == b.package) {
+            flows.entry((b.package.clone(), b.flow.clone())).or_default().push(b);
         }
     }
-    let tests_failed = || {
-        (!status.success())
-            .then(|| "`cargo test` failed; the budgets shown are from the tests that ran".to_owned())
-    };
     if flows.is_empty() {
-        return Err(tests_failed().unwrap_or_else(|| {
+        return Err(if tests_failed {
+            failed.to_owned()
+        } else {
             "no flow entry ran natively. Budgets are recorded by unit tests that start a flow, with \
              `FlowTester` or by calling its method"
                 .to_owned()
-        }));
+        });
     }
+
     match &args.flow {
         Some(flow) => {
             let matching: Vec<_> = flows.iter().filter(|((_, f), _)| f == flow).collect();
@@ -373,28 +373,35 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
                 let known: Vec<String> = flows.keys().map(|(p, f)| format!("{p}: {f}")).collect();
                 return Err(format!("no test ran flow `{flow}`; these did run:\n  {}", known.join("\n  ")));
             }
-            for (_, (budget, runs)) in matching {
-                println!("{budget}");
-                if *runs > 1 {
-                    println!("(the largest of {runs} runs)\n");
+            for (_, runs) in matching {
+                println!("{}", largest(runs));
+                if runs.len() > 1 {
+                    println!("(the largest of {} runs)\n", runs.len());
                 }
             }
         }
         None => {
             let width = flows.keys().map(|(_, f)| f.len()).max().unwrap_or(0);
             let mut package = None;
-            for ((p, f), (budget, runs)) in &flows {
+            for ((p, f), runs) in &flows {
                 if package != Some(p) {
                     println!("{p}");
                     package = Some(p);
                 }
-                let runs = if *runs == 1 { "1 run".to_owned() } else { format!("largest of {runs} runs") };
-                println!("  {f:<width$}  {:>12}  ({runs})", tgas(budget.total));
+                let shown = if runs.len() == 1 {
+                    "1 run".to_owned()
+                } else {
+                    format!("largest of {} runs", runs.len())
+                };
+                println!("  {f:<width$}  {:>12}  ({shown})", tgas_thousandths(largest(runs).total));
             }
             println!("\nRun `cargo near-flow budget <flow>` for what one is made of.");
         }
     }
-    tests_failed().map_or(Ok(()), Err)
+    if tests_failed {
+        return Err(failed.to_owned());
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
