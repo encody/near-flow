@@ -1321,8 +1321,8 @@ mod tests {
 
     #[test]
     fn the_shared_receipts_default_scales_with_the_code() {
-        use costs::defaults::{shared, SHARED_CODE};
         use crate::costs::fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
+        use costs::defaults::{shared, SHARED_CODE};
         assert_eq!(shared(Some(1000)), SHARED_CODE + CONTRACT_LOADING_BASE + 1000 * CONTRACT_LOADING_BYTE);
         // Unknown: the largest contract the protocol allows.
         assert_eq!(shared(None), shared(Some(MAX_CONTRACT_SIZE)));
