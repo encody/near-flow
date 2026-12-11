@@ -121,7 +121,7 @@ cargo install --git https://github.com/encody/near-flow cargo-near-flow
   can be one method at a time.
 - Declare interfaces with `#[near_flow::ext(ext_ft)]` in place of `#[ext_contract(ext_ft)]`,
   and `.await` calls made with `ext_ft::ext_awaitable(account)`.
-  [`near-flow-ext-nep`](near-flow-ext-nep) ships them for NEP-141, 145, 171 and 245.
+  [`near-flow-ext-nep`](ext/near-flow-ext-nep) ships them for NEP-141, 145, 171 and 245.
 - An awaited call is `Result<Result<T, Unreadable>, Reverted>`. Recover in a `let ... else` or
   `match` on it; that code commits with its step. A panic reverts only its own step.
 - `join!(a, b)` and `join_at_most::<N, _>(calls)` run calls in parallel; `call.forward()` is a
@@ -146,16 +146,16 @@ reach, use `.reserve_gas(g)` / `.exact_gas(g)`; to opt a flow out, `#[flow(unpro
 
 | Crate | What |
 | --- | --- |
-| [`near-flow`](near-flow) | The runtime: `Call`, `join!`, `drain`, `FlowTester`, and the macros |
-| [`near-flow-macros`](near-flow-macros) | `#[flow]` and `#[ext]` (use them through `near-flow`) |
-| [`near-flow-ext-nep`](near-flow-ext-nep) | Bounded `#[ext]` interfaces for NEAR's token and storage NEPs |
-| [`near-flow-ext-mpc-signer`](near-flow-ext-mpc-signer) | A bounded `#[ext]` interface for the MPC signer (chain signatures) |
-| [`near-flow-profile`](near-flow-profile) | The `flow-gas.lock` format, and `record` for sandbox tests |
-| [`near-flow-gas`](near-flow-gas) | The gas cost model and the budget breakdown format, shared by the crates above |
-| [`cargo-near-flow`](cargo-near-flow) | `cargo near-flow profile`, `budget` and `check-wasm` |
-| [`borsh-bounded`](borsh-bounded) | `MaxBorshSize`, `MaxJsonLen` and the bounded collections (derives in `borsh-bounded-derive`) |
+| [`near-flow`](crates/near-flow) | The runtime: `Call`, `join!`, `drain`, `FlowTester`, and the macros |
+| [`near-flow-macros`](crates/near-flow-macros) | `#[flow]` and `#[ext]` (use them through `near-flow`) |
+| [`near-flow-ext-nep`](ext/near-flow-ext-nep) | Bounded `#[ext]` interfaces for NEAR's token and storage NEPs |
+| [`near-flow-ext-mpc-signer`](ext/near-flow-ext-mpc-signer) | A bounded `#[ext]` interface for the MPC signer (chain signatures) |
+| [`near-flow-profile`](crates/near-flow-profile) | The `flow-gas.lock` format, and `record` for sandbox tests |
+| [`near-flow-gas`](crates/near-flow-gas) | The gas cost model and the budget breakdown format, shared by the crates above |
+| [`cargo-near-flow`](crates/cargo-near-flow) | `cargo near-flow profile`, `budget` and `check-wasm` |
+| [`borsh-bounded`](crates/borsh-bounded) | `MaxBorshSize`, `MaxJsonLen` and the bounded collections (derives in `borsh-bounded-derive`) |
 
-The `near-flow-ext-*` crates are split by what each one follows. NEPs are frozen, so every
+The `near-flow-ext-*` crates, in `ext/`, are split by what each one follows. NEPs are frozen, so every
 NEP interface shares `near-flow-ext-nep` and one version. An interface that follows a deployed
 contract's source changes when that contract does, so it gets its own crate and its own
 releases.

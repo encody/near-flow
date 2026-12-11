@@ -650,14 +650,22 @@ fn tester_trace_shows_locations_and_values() {
     t.settle();
     let trace = t.trace();
     assert_eq!(trace.len(), 3, "{trace:#?}");
-    assert!(trace[0].starts_with("reserve #0: started at near-flow/tests/lowering.rs:"), "{}", trace[0]);
+    assert!(
+        trace[0].starts_with("reserve #0: started at crates/near-flow/tests/lowering.rs:"),
+        "{}",
+        trace[0]
+    );
     assert!(trace[0].contains("awaiting svc.near put({\"key\":\"k\",\"value\":5})"), "{}", trace[0]);
     assert!(
-        trace[1].contains("step 1 at near-flow/tests/lowering.rs:") && trace[1].contains("committed"),
+        trace[1].contains("step 1 at crates/near-flow/tests/lowering.rs:") && trace[1].contains("committed"),
         "{}",
         trace[1]
     );
-    assert!(trace[2].contains("committed 7 -> ok: tail at near-flow/tests/lowering.rs:"), "{}", trace[2]);
+    assert!(
+        trace[2].contains("committed 7 -> ok: tail at crates/near-flow/tests/lowering.rs:"),
+        "{}",
+        trace[2]
+    );
     assert!(trace[2].ends_with("returned 7"), "{}", trace[2]);
 }
 
