@@ -1,4 +1,4 @@
-//! Loops containing `.await`, and `join_at_most`.
+//! Loops containing `.await`, and `join_all`.
 
 // These contracts have no `flow-gas.lock`, so every flow warns of its gaps.
 #![allow(deprecated)]
@@ -141,17 +141,17 @@ impl Loops {
     }
 
     /// All keys at once.
-    pub async fn read_all(&mut self, svc: AccountId, keys: Vec<Key>) -> u64 {
-        let results =
-            join_at_most::<3, _>(keys.into_iter().map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
+    pub async fn read_all(&mut self, svc: AccountId, keys: BoundedVec<Key, 3>) -> u64 {
+        let results = join_all::<3, _>(keys.map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
         results.into_iter().map(val).sum()
     }
 
-    /// Debits before reading, and refunds each read that reverted.
+    /// Debits before reading the first three keys, and refunds each read
+    /// that reverted.
     pub async fn charge_and_read(&mut self, svc: AccountId, keys: Vec<Key>) -> usize {
         self.log.push("debit".to_owned());
-        let results =
-            join_at_most::<3, _>(keys.into_iter().map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
+        let first = BoundedVec::<Key, 3>::truncating(keys);
+        let results = join_all::<3, _>(first.map(|k| ext_svc::ext_awaitable(svc.clone()).get(k))).await;
         for r in &results {
             if r.is_err() {
                 self.log.push("refund".to_owned());
@@ -310,9 +310,9 @@ fn nested_loops_and_labeled_break() {
 }
 
 #[test]
-fn join_at_most_awaits_every_call_at_once() {
+fn join_all_awaits_every_call_at_once() {
     let mut t = tester();
-    let run = t.start(|c| c.read_all(svc(), keys(&["a", "b", "c"])));
+    let run = t.start(|c| c.read_all(svc(), keys(&["a", "b", "c"]).try_into().unwrap()));
     assert_eq!(run.pending_calls().len(), 3);
     for (i, v) in [1, 2, 3].into_iter().enumerate() {
         run.resolve(i, Ok(json!(v)));
@@ -320,13 +320,15 @@ fn join_at_most_awaits_every_call_at_once() {
     t.settle();
     assert_eq!(run.result::<u64>(), Some(6));
 
-    let run = t.start(|c| c.read_all(svc(), Vec::new()));
+    let run = t.start(|c| c.read_all(svc(), BoundedVec::new()));
     t.settle();
-    assert_eq!(run.result::<u64>(), Some(0), "an empty join_at_most resumes at once");
+    assert_eq!(run.result::<u64>(), Some(0), "an empty join_all resumes at once");
 }
 
+/// A list longer than the bound doesn't fit a `join_all`: a flow that wants
+/// the first `N` says so, with `BoundedVec::truncating`.
 #[test]
-fn join_at_most_sends_only_the_first_n_calls() {
+fn join_all_sends_the_calls_its_list_holds() {
     let mut t = tester();
     let run = t.start(|c| c.charge_and_read(svc(), keys(&["a", "b", "c", "d", "e"])));
     let sent: Vec<_> = run.pending_calls().iter().map(|c| c.args_json()).collect();
@@ -337,13 +339,5 @@ fn join_at_most_sends_only_the_first_n_calls() {
     t.settle();
     assert_eq!(run.result::<usize>(), Some(3));
     assert_eq!(t.contract().log(), vec!["debit", "refund"]);
-    let bound = |l: &&String| l.contains("join_at_most at") && l.contains("reached its bound (3)");
-    assert_eq!(t.trace().iter().filter(bound).count(), 1, "{:#?}", t.trace());
-
-    let run = t.start(|c| c.read_all(svc(), keys(&["a", "b"])));
-    run.resolve(0, Ok(json!(1)));
-    run.resolve(1, Ok(json!(1)));
-    t.settle();
-    assert_eq!(run.result::<u64>(), Some(2));
-    assert_eq!(t.trace().iter().filter(bound).count(), 1, "two calls are under the bound");
+    assert!(BoundedVec::<Key, 3>::try_from(keys(&["a", "b", "c", "d"])).is_err());
 }

@@ -1,5 +1,5 @@
 //! Where a flow creates cross-contract calls: the calls an `.await` waits
-//! for, a `join_at_most`'s bound, and `.detach()` sites, with what the plan
+//! for, a `join_all`'s bound, and `.detach()` sites, with what the plan
 //! reads from each call's chain to size it (ADR 0002 C). Settings on them
 //! are runtime values: profiling records gas settings (ADR 0007), and a
 //! size setting can only lower what the plan charged.
@@ -72,14 +72,14 @@ pub fn call_site(call: &Expr) -> CallSite {
     }
 }
 
-/// What the plan sees of the calls a `join_at_most` joins: their interface
+/// What the plan sees of the calls a `join_all` joins: their interface
 /// method, as for any other call.
 pub fn join_call(operand: &Expr) -> CallSite {
     CallSite { ext: sole_ext_call(operand), raw: contains_raw(operand) }
 }
 
 /// The one `#[near_flow::ext]` call written anywhere in `operand` (in a
-/// `join_at_most`'s iterator, say), when there is exactly one.
+/// `join_all`'s iterator, say), when there is exactly one.
 fn sole_ext_call(operand: &Expr) -> Option<ExtMethod> {
     struct Finder(Vec<Expr>);
     impl<'ast> Visit<'ast> for Finder {
@@ -111,13 +111,13 @@ fn contains_raw(e: &Expr) -> bool {
     f.0
 }
 
-/// The bound `N` of an awaited `join_at_most::<N, _>(..)`: `None` for other
+/// The bound `N` of an awaited `join_all::<N, _>(..)`: `None` for other
 /// operands, an error when `N` isn't written.
-pub fn join_at_most_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
+pub fn join_all_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
     let Expr::Call(call) = operand else { return None };
     let Expr::Path(path) = &*call.func else { return None };
     let last = path.path.segments.last()?;
-    if last.ident != "join_at_most" {
+    if last.ident != "join_all" {
         return None;
     }
     let bound = match &last.arguments {
@@ -135,7 +135,7 @@ pub fn join_at_most_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
     Some(bound.ok_or_else(|| {
         syn::Error::new_spanned(
             &call.func,
-            "near-flow: write `join_at_most`'s bound in the call: `join_at_most::<N, _>(..)`",
+            "near-flow: write `join_all`'s bound in the call: `join_all::<N, _>(..)`",
         )
     }))
 }

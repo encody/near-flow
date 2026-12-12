@@ -1326,19 +1326,19 @@ mod tests {
     /// edit above it does, must not change it, though the trace's locations do.
     #[test]
     fn moving_a_flow_keeps_its_step_layouts() {
-        let f = "pub async fn f(&mut self, t: AccountId, xs: Vec<u64>) -> u64 {
+        let f = "pub async fn f(&mut self, t: AccountId, xs: Vec<u64>, ys: BoundedVec<u64, 2>) -> u64 {
             let mut n = 0;
             #[max_iterations(3)]
             for x in xs { n += X::at(&t).go(x).await.unwrap_or(0); }
-            let all = join_at_most::<2, _>(xs.iter().map(|x| X::at(&t).go(*x))).await;
+            let all = join_all::<2, _>(ys.map(|y| X::at(&t).go(y))).await;
             n + all.len() as u64
         }";
         let (a, b) = (lowered(f, 0), lowered(f, 7));
         let codes = |l: &crate::lower::Lowered| l.edges.iter().map(|e| e.code.clone()).collect::<Vec<_>>();
         assert_eq!(codes(&a), codes(&b));
-        assert_eq!(a.bounds.len(), 2, "{:?}", a.bounds);
+        assert_eq!(a.bounds.len(), 1, "a `join_all` can't reach a bound: {:?}", a.bounds);
         assert_ne!(a.bounds, b.bounds, "the trace still says where");
-        assert!(a.bounds[0].starts_with("loop at ") && a.bounds[1].starts_with("join_at_most at "));
+        assert!(a.bounds[0].starts_with("loop at "));
     }
 
     /// A step that panics before anything else needs no measurement; one
@@ -1389,7 +1389,7 @@ mod tests {
     #[test]
     fn gas_settings_can_be_any_expression() {
         for body in [
-            quote! { let r = join_at_most::<3, _>(ks.map(|k| X::at(&t).get(k).reserve_gas(Gas::from_tgas(k.len() as u64)))).await; Ok(a) },
+            quote! { let r = join_all::<3, _>(ks.map(|k| X::at(&t).get(k).reserve_gas(Gas::from_tgas(k.len() as u64)))).await; Ok(a) },
             quote! { let r = X::at(&t).get().reserve_gas(Gas::from_tgas(a)).await; Ok(a) },
             quote! { let g = Gas::from_tgas(5); X::at(&t).go().exact_gas(g).detach(); Ok(a) },
             quote! { if a > 1 { near_flow::reserve_gas!(Gas::from_tgas(self.n)); } Ok(a) },
@@ -1570,7 +1570,7 @@ mod tests {
         assert!(plain.contains("little room: at least "), "{plain}");
         assert!(plain.contains(" Tgas before sizes; sizes make up the rest\""), "{plain}");
         // A constant join bound multiplies the fee for creating each call.
-        let joined = expand_body(attr.clone(), quote! { let _ = join_at_most::<MAX, _>(calls).await; Ok(a) });
+        let joined = expand_body(attr.clone(), quote! { let _ = join_all::<MAX, _>(calls).await; Ok(a) });
         assert!(joined.contains("as constants as 1; sizes or those bounds make up the rest\""), "{joined}");
         let looped = expand_body(
             attr.clone(),
@@ -1595,7 +1595,7 @@ mod tests {
                     let _ = X::at(&t).go().await;
                     let _ = X::at(&t).go().await;
                 } else {
-                    let _ = join_at_most::<MAX, _>(calls).await;
+                    let _ = join_all::<MAX, _>(calls).await;
                 }
                 Ok(a)
             },
@@ -1764,16 +1764,16 @@ mod tests {
     }
 
     #[test]
-    fn join_at_most_bounds_are_written_and_at_most_128() {
-        let err = expand_err(quote! { let r = join_at_most(calls).await; Ok(a) });
-        assert!(err.contains("write `join_at_most`'s bound"), "{err}");
-        let err = expand_err(quote! { let r = join_at_most::<200, _>(calls).await; Ok(a) });
+    fn join_all_bounds_are_written_and_at_most_128() {
+        let err = expand_err(quote! { let r = join_all(calls).await; Ok(a) });
+        assert!(err.contains("write `join_all`'s bound"), "{err}");
+        let err = expand_err(quote! { let r = join_all::<200, _>(calls).await; Ok(a) });
         assert!(err.contains("at most 128 receipts"), "{err}");
-        assert_eq!(expand_err(quote! { let r = join_at_most::<MAX, _>(calls).await; Ok(a) }), "");
-        let err = expand_err(quote! { let j = join_at_most::<3, _>(calls); let r = j.await; Ok(a) });
-        assert!(err.contains("await a `join!` or `join_at_most` where it's built"), "{err}");
+        assert_eq!(expand_err(quote! { let r = join_all::<MAX, _>(calls).await; Ok(a) }), "");
+        let err = expand_err(quote! { let j = join_all::<3, _>(calls); let r = j.await; Ok(a) });
+        assert!(err.contains("await a `join!` or `join_all` where it's built"), "{err}");
         let shadowed = quote! {
-            let j = join_at_most::<3, _>(calls);
+            let j = join_all::<3, _>(calls);
             let j = X::at(&t).go();
             let r = j.await;
             Ok(a)

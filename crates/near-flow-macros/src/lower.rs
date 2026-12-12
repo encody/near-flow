@@ -51,7 +51,7 @@ pub struct Options<'a> {
 struct Var {
     ident: Ident,
     mutable: bool,
-    /// Initialized with a `join!` or `join_at_most`, which must be awaited
+    /// Initialized with a `join!` or `join_all`, which must be awaited
     /// where it's built.
     join: bool,
     /// Marked `#[flow(unbounded)]`: carried without a size bound.
@@ -89,9 +89,9 @@ pub struct Edges {
     pub forwards: Vec<CallSite>,
     /// The calls awaited to resume into this segment.
     pub calls: Vec<CallSite>,
-    /// When this segment resumes from `join_at_most::<N, _>(..)`: `N`, and
+    /// When this segment resumes from `join_all::<N, _>(..)`: `N`, and
     /// the call it joins.
-    pub join_at_most: Option<Count>,
+    pub join_all: Option<Count>,
     pub join_call: CallSite,
     /// The segment panics before it can do anything else, so its receipt
     /// reverts whatever it spent.
@@ -151,7 +151,7 @@ pub struct Lowered {
     /// The `.await`s (by the segment each resumes into) outside every loop:
     /// in the entry's receipt, those charge their calls' arguments as sent.
     pub outside_loops: BTreeSet<u16>,
-    /// What each bounded loop and `join_at_most` is, with its location, for
+    /// What each bounded loop is, with its location, for
     /// the trace line when it reaches its bound. Kept out of the steps' code,
     /// so that moving a flow in its file doesn't change its lockfile keys.
     pub bounds: Vec<String>,
@@ -208,7 +208,7 @@ impl Scope {
 }
 
 impl<'a> Lowerer<'a> {
-    /// Records a bounded loop's or `join_at_most`'s label, returning its
+    /// Records a bounded loop's label, returning its
     /// index in [`Lowered::bounds`].
     fn bound(&mut self, label: String) -> usize {
         self.bounds.push(label);
@@ -530,13 +530,12 @@ impl<'a> Lowerer<'a> {
             if stored.is_some_and(|id| self.vars[id].join) {
                 self.errors.push(syn::Error::new_spanned(
                     &operand,
-                    "near-flow: await a `join!` or `join_at_most` where it's built, \
-                     `join_at_most::<N, _>(calls).await`, so the gas plan sees its calls",
+                    "near-flow: await a `join!` or `join_all` where it's built, \
+                     `join_all::<N, _>(calls).await`, so the gas plan sees its calls",
                 ));
             }
         }
-        let meta = self.opts.meta;
-        let calls_check = match crate::call_sites::join_at_most_bound(&operand) {
+        let calls_check = match crate::call_sites::join_all_bound(&operand) {
             Some(Err(e)) => {
                 self.errors.push(e);
                 TokenStream::new()
@@ -545,11 +544,11 @@ impl<'a> Lowerer<'a> {
                 if matches!(Count::new(&bound), Count::Lit(n) if n > 128) {
                     self.errors.push(syn::Error::new_spanned(
                         &bound,
-                        "near-flow: `join_at_most` can wait for at most 128 receipts (the most a callback can wait for)",
+                        "near-flow: `join_all` can wait for at most 128 receipts (the most a callback can wait for)",
                     ));
                 }
-                let at = self.bound(format!("join_at_most at {await_location}"));
-                quote!(::near_flow::__private::trace_join_bound(&#meta, #at, &__flow_call);)
+                // Its `BoundedVec` holds at most `N` calls: none is dropped.
+                TokenStream::new()
             }
             None => {
                 let planned = crate::call_sites::awaited_calls(&operand).len();
@@ -956,7 +955,7 @@ fn take_bound(attrs: &mut Vec<syn::Attribute>, loop_span: Span) -> syn::Result<B
 fn is_join(e: &Expr) -> bool {
     match e {
         Expr::Macro(m) => m.mac.path.segments.last().is_some_and(|s| s.ident == "join"),
-        e => crate::call_sites::join_at_most_bound(e).is_some(),
+        e => crate::call_sites::join_all_bound(e).is_some(),
     }
 }
 
@@ -1228,8 +1227,8 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
         .enumerate()
         .map(|(n, (awaits, labels))| {
             let operand = l.operands[n].as_ref();
-            let join_at_most = operand
-                .and_then(crate::call_sites::join_at_most_bound)
+            let join_all = operand
+                .and_then(crate::call_sites::join_all_bound)
                 .and_then(Result::ok)
                 .map(|e| Count::new(&e));
             let jumped = jumps.iter().filter(|(seg, _)| *seg as usize == n).map(|(_, label)| label);
@@ -1241,17 +1240,17 @@ pub fn lower(params: &[Param], body: &syn::Block, rw: &Rewriter, opts: &Options)
                     .map(|&label| l.join_labels[label].expect("join label"))
                     .collect(),
                 forwards: forwards.get(&(n as u16)).cloned().unwrap_or_default(),
-                calls: match (operand, &join_at_most) {
+                calls: match (operand, &join_all) {
                     (Some(o), None) => {
                         crate::call_sites::awaited_calls(o).iter().map(crate::call_sites::call_site).collect()
                     }
                     _ => Vec::new(),
                 },
-                join_call: match (operand, &join_at_most) {
+                join_call: match (operand, &join_all) {
                     (Some(o), Some(_)) => crate::call_sites::join_call(o),
                     _ => CallSite::default(),
                 },
-                join_at_most,
+                join_all,
                 panics: l.panics[n],
                 continuation: l.continuations[n].clone(),
                 uses_self: uses_self[n],

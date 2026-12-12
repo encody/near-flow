@@ -50,10 +50,14 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   in a helper or a `let`, is charged and read at the contract's cap. Longer results are `Unreadable::TooLong`, including JSON padded
   with whitespace.
 - **`join!(a, b).await`** resolves to a tuple of per-call results, and
-  **`join_at_most::<N, _>(calls).await`** to a `BoundedVec<_, N>` of the results of the first `N` calls,
-  all in one step. Calls past `N` are never sent, so check the count first if they matter; `N`
-  is not a concurrency limit. `N` times the receipts per call is at most 128, and the budget
-  covers all `N` calls however many are sent. Write it in the `.await` itself.
+  **`join_all::<N, _>(calls).await`**, for a `BoundedVec<_, N>` of calls of one type, to a
+  `BoundedVec<_, N>` of their results, in order, all in one step. The list's type holds the
+  bound, so no call is ever dropped: map a bounded list with `BoundedVec::map`, convert any
+  other with `try_into()` and handle one that's too long, or take the first `N` on purpose with
+  `BoundedVec::truncating`. `N` times the receipts per call is at most 128, and the budget
+  covers all `N` calls however many are sent. Write it in the `.await` itself, with `N` in the
+  turbofish: the macro plans the budget before the compiler infers types, so it reads `N`
+  there.
   **`return call.forward()`** is a tail call.
   **`call.detach()`** is fire-and-forget.
 - **Loops.** A loop containing `.await` states how many times it may run, and stops there:
@@ -72,11 +76,10 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   isn't evaluated again, and the code after it runs. `while`, `while let`, `loop`, `break`,
   `continue`, labels and nested loops work; a bounded loop has no value (`break value`), since
   it may stop at its bound. Each iteration's `.await` costs a step, so independent calls belong
-  in `join_at_most`.
+  in `join_all`.
 
-  Stopping at a bound is silent, and a `for` loop or `join_at_most` drops what's past it
-  (`drain(..)` empties its collection), so check the length first wherever dropping would be
-  wrong. Reaching a bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`,
+  Stopping at a bound is silent, and a `for` loop drops what's past it (`drain(..)` empties
+  its collection), so check the length first wherever dropping would be wrong. Reaching a bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`,
   with the `trace` feature and in `FlowTester::trace`). It is only known after the step's code
   has run, so it is written in the next resume's first line, or by a `__flow_note` receipt
   when the flow ends there; its gas is in every build's budget, so tracing can't make a step
@@ -170,9 +173,9 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   that cargo rebuilds it whenever the lockfile changes.
 - These ADR items are not implemented yet: `#[flow(stored)]`, `flow::signal`, and NEP-297
   events.
-- Loop and `join_at_most` budgets cover their full bound. A `continue` that skips an iteration's
+- Loop and `join_all` budgets cover their full bound. A `continue` that skips an iteration's
   `.await` runs the next iteration in the same receipt, which profiling measures only as far
-  as the tests exercise it. A `join_at_most`'s calls share one bound: the most any of them used.
+  as the tests exercise it. A `join_all`'s calls share one bound: the most any of them used.
 - `Continuation` carries a `flow` id, per-call result caps, and (with `trace`) the trace id
   and call labels, in addition to the ADR's fields. The flow id is allocated from a storage
   counter the first time a flow awaits. The trace id is the entry
