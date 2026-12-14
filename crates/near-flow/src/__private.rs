@@ -794,8 +794,8 @@ pub struct FlowMeta {
     pub steps: &'static [&'static str],
     /// Exit points: (kind, `file:line`), indexed by `FlowOutcome`'s `exit`.
     pub exits: &'static [(&'static str, &'static str)],
-    /// Bounded loops: what each is, and where, indexed as
-    /// the step code passes them to [`trace_bound`].
+    /// Bounded loops: what each is, and where, indexed as the step code
+    /// passes them to [`trace_bound`].
     pub bounds: &'static [&'static str],
     /// `#[flow(unprofiled)]` (ADR 0007): planned from the defaults, calls
     /// are built with their own settings, unchecked, resume receipts share

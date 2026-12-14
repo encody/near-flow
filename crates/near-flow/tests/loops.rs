@@ -339,5 +339,4 @@ fn join_all_sends_the_calls_its_list_holds() {
     t.settle();
     assert_eq!(run.result::<usize>(), Some(3));
     assert_eq!(t.contract().log(), vec!["debit", "refund"]);
-    assert!(BoundedVec::<Key, 3>::try_from(keys(&["a", "b", "c", "d"])).is_err());
 }

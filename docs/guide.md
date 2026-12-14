@@ -79,8 +79,9 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   in `join_all`.
 
   Stopping at a bound is silent, and a `for` loop drops what's past it (`drain(..)` empties
-  its collection), so check the length first wherever dropping would be wrong. Reaching a bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`,
-  with the `trace` feature and in `FlowTester::trace`). It is only known after the step's code
+  its collection), so check the length first wherever dropping would be wrong. Reaching a
+  bound appears in the trace (`loop at src/lib.rs:42 reached its bound (10)`, with the
+  `trace` feature and in `FlowTester::trace`). It is only known after the step's code
   has run, so it is written in the next resume's first line, or by a `__flow_note` receipt
   when the flow ends there; its gas is in every build's budget, so tracing can't make a step
   fail. `#[max_iterations(0)]` doesn't compile.

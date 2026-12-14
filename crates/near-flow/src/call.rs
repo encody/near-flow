@@ -563,7 +563,7 @@ impl_join!(A B C D E G H I);
 /// Up to `N` awaitables of one type run in parallel; built by [`join_all`].
 #[must_use = "a join does nothing unless it is `.await`ed"]
 pub struct JoinAll<A, const N: usize> {
-    calls: Vec<A>,
+    calls: crate::BoundedVec<A, N>,
 }
 
 /// Awaits all of `calls` in parallel, resuming with a
@@ -572,8 +572,9 @@ pub struct JoinAll<A, const N: usize> {
 /// the budget covers them all.
 ///
 /// Build the list with its bound: map one you have with
-/// [`BoundedVec::map`](crate::BoundedVec::map), or convert any other with
-/// `try_into()` and handle a list that is too long.
+/// [`BoundedVec::map`](crate::BoundedVec::map), convert any other with
+/// `try_into()` and handle a list that is too long, or take its first `N` on
+/// purpose with [`BoundedVec::truncating`](crate::BoundedVec::truncating).
 ///
 /// `N` times the receipts per call is at most 128, the most a callback can
 /// wait for. Write the call in the `.await` itself, with `N` in its
@@ -588,18 +589,7 @@ pub struct JoinAll<A, const N: usize> {
 /// ```
 pub fn join_all<const N: usize, A: Awaitable>(calls: crate::BoundedVec<A, N>) -> JoinAll<A, N> {
     const { assert!(N * A::CALLS <= 128, "near-flow: `join_all` can wait for at most 128 receipts") };
-    JoinAll { calls: calls.into_iter().collect() }
-}
-
-impl<A, const N: usize> JoinAll<A, N> {
-    /// How many calls it sends.
-    pub fn len(&self) -> usize {
-        self.calls.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.calls.is_empty()
-    }
+    JoinAll { calls }
 }
 
 impl<A: Awaitable, const N: usize> Awaitable for JoinAll<A, N> {

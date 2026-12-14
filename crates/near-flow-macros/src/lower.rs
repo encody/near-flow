@@ -151,9 +151,9 @@ pub struct Lowered {
     /// The `.await`s (by the segment each resumes into) outside every loop:
     /// in the entry's receipt, those charge their calls' arguments as sent.
     pub outside_loops: BTreeSet<u16>,
-    /// What each bounded loop is, with its location, for
-    /// the trace line when it reaches its bound. Kept out of the steps' code,
-    /// so that moving a flow in its file doesn't change its lockfile keys.
+    /// What each bounded loop is, with its location, for the trace line
+    /// when it reaches its bound. Kept out of the steps' code, so that moving
+    /// a flow in its file doesn't change its lockfile keys.
     pub bounds: Vec<String>,
 }
 
@@ -208,8 +208,8 @@ impl Scope {
 }
 
 impl<'a> Lowerer<'a> {
-    /// Records a bounded loop's label, returning its
-    /// index in [`Lowered::bounds`].
+    /// Records a bounded loop's label, returning its index in
+    /// [`Lowered::bounds`].
     fn bound(&mut self, label: String) -> usize {
         self.bounds.push(label);
         self.bounds.len() - 1
@@ -535,6 +535,8 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         }
+        // A `join_all` sends what its `BoundedVec` holds, at most `N`: the plan
+        // covers all of them, so there's nothing to check.
         let calls_check = match crate::call_sites::join_all_bound(&operand) {
             Some(Err(e)) => {
                 self.errors.push(e);
@@ -547,7 +549,6 @@ impl<'a> Lowerer<'a> {
                         "near-flow: `join_all` can wait for at most 128 receipts (the most a callback can wait for)",
                     ));
                 }
-                // Its `BoundedVec` holds at most `N` calls: none is dropped.
                 TokenStream::new()
             }
             None => {

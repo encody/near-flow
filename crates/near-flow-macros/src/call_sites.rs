@@ -79,7 +79,7 @@ pub fn join_call(operand: &Expr) -> CallSite {
 }
 
 /// The one `#[near_flow::ext]` call written anywhere in `operand` (in a
-/// `join_all`'s iterator, say), when there is exactly one.
+/// `join_all`'s list, say), when there is exactly one.
 fn sole_ext_call(operand: &Expr) -> Option<ExtMethod> {
     struct Finder(Vec<Expr>);
     impl<'ast> Visit<'ast> for Finder {
