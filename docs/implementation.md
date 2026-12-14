@@ -60,7 +60,7 @@ calls the next step.
 ## 2. The pipeline
 
 `#[near_flow::flow]` goes on an `impl` block. For each `async fn` in it,
-`near-flow-macros/src/flows.rs` (`expand_flow`) does the following:
+`crates/near-flow-macros/src/flows.rs` (`expand_flow`) does the following:
 
 | Phase | Where | What it does |
 |---|---|---|
@@ -85,7 +85,7 @@ The generated items, for a flow `f`:
 - Constants and functions for the gas plan, and compile-time checks (for example: the
   budget is under the protocol's 1 Pgas prepaid gas cap, and the flow has been profiled).
 
-The runtime support lives in `near-flow/src/__private.rs`, and draining in `drain.rs`.
+The runtime support lives in `crates/near-flow/src/__private.rs`, and draining in `drain.rs`.
 
 ## 3. From a flow to continuations
 
@@ -601,9 +601,9 @@ These are deliberate restrictions, or residual approximations, of the implementa
 
 | Area | Tests |
 |---|---|
-| Lowering shapes (branches, joins, loops, hoisting, liveness) | `near-flow/tests/lowering.rs`, `loops.rs`, run by `FlowTester` |
-| Rejections and generated structure | unit tests in `near-flow-macros/src/flows.rs` |
-| Gas planning | unit tests in `near-flow-macros/src/gas.rs`; `near-flow/tests/unprofiled_gas.rs` |
-| Encodings and bounds | `near-flow/tests/format.rs` (golden fixtures, guarded by `FORMAT_VERSION`) |
-| Size caps | `near-flow/tests/caps.rs` |
+| Lowering shapes (branches, joins, loops, hoisting, liveness) | `crates/near-flow/tests/lowering.rs`, `loops.rs`, run by `FlowTester` |
+| Rejections and generated structure | unit tests in `crates/near-flow-macros/src/flows.rs` |
+| Gas planning | unit tests in `crates/near-flow-macros/src/gas.rs`; `crates/near-flow/tests/unprofiled_gas.rs` |
+| Encodings and bounds | `crates/near-flow/tests/format.rs` (golden fixtures, guarded by `FORMAT_VERSION`) |
+| Size caps | `crates/near-flow/tests/caps.rs` |
 | Real receipts and gas | `examples/sandbox-tests` (near-workspaces), which also drives `cargo near-flow profile` |

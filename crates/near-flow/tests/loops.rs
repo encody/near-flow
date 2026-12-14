@@ -250,8 +250,9 @@ fn a_for_loop_runs_its_first_n_items() {
         Some("total 6"),
         "the code after the loop runs"
     );
-    let bound =
-        |l: &String| l.contains("loop at near-flow/tests/loops.rs:") && l.contains("reached its bound (3)");
+    let bound = |l: &String| {
+        l.contains("loop at crates/near-flow/tests/loops.rs:") && l.contains("reached its bound (3)")
+    };
     assert!(t.trace().iter().any(bound), "{:#?}", t.trace());
 }
 
