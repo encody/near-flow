@@ -13,14 +13,10 @@
 //! scope after it, and each result is already decoded: whether the call
 //! ran, and whether its answer was a balance.
 //!
-//! **The bound.** `tokens` holds at most [`MAX_TOKENS`], so the reads fit
-//! in one step, and the budget covers that many whatever the list's length.
-//! A longer list doesn't deserialize: the call fails before anything is
-//! read.
-//!
-//! **Gas.** The budget covers sixteen reads whatever the list's length,
-//! since it is checked before the list is read: about 52 Tgas, so attach 60.
-//! With less, the call fails at its entry, before anything is read. What a
+//! **The bound and gas.** `tokens` holds at most [`MAX_TOKENS`]: a longer
+//! list doesn't deserialize, so the call fails before anything is read. The
+//! budget covers all sixteen reads whatever the list's length, about 54
+//! Tgas, so attach 60. With less, the call fails at its entry; what a
 //! shorter list doesn't use is refunded.
 
 use near_flow::prelude::*;

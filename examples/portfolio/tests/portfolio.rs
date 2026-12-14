@@ -71,9 +71,3 @@ fn no_tokens_reads_nothing() {
     t.settle();
     assert_eq!(run.result::<Vec<Holding>>(), Some(vec![]));
 }
-
-#[test]
-fn more_than_the_bound_doesnt_deserialize() {
-    let seventeen: Vec<AccountId> = (0..=MAX_TOKENS).map(|i| acc(&format!("t{i}.near"))).collect();
-    assert!(BoundedVec::<AccountId, MAX_TOKENS>::try_from(seventeen).is_err());
-}

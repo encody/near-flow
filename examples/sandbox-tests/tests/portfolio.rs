@@ -49,8 +49,8 @@ async fn holdings_reads_every_token_at_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The budget covers sixteen reads however many are asked for: about 52
-/// Tgas, so 60 is enough.
+/// The budget covers sixteen reads however many are asked for: about 54
+/// Tgas, so 60 is enough. Seventeen don't deserialize, so nothing is read.
 #[tokio::test]
 async fn sixteen_reads_run_on_60_tgas() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
@@ -72,5 +72,15 @@ async fn sixteen_reads_run_on_60_tgas() -> anyhow::Result<()> {
     let holdings: Vec<Value> = res.clone().json()?;
     assert_eq!(holdings.len(), 16, "{res:#?}");
     assert!(holdings.iter().all(|h| h["balance"] == "1000"));
+
+    let tokens: Vec<_> = (0..17).map(|_| a.id().clone()).collect();
+    let res = alice
+        .call(portfolio.id(), "holdings")
+        .args_json(json!({ "account_id": alice.id(), "tokens": tokens }))
+        .gas(Gas::from_tgas(60))
+        .transact()
+        .await?;
+    let err = format!("{:?}", res.into_result().expect_err("seventeen tokens"));
+    assert!(err.contains("17 items, more than the 16 allowed"), "{err}");
     Ok(())
 }
