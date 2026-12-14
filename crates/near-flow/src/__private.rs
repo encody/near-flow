@@ -243,7 +243,7 @@ pub mod bound {
     }
 
     /// An `.await`'s sizes (its continuation, then arguments and result per
-    /// call; a `join_at_most`'s calls share one pair) with every argument
+    /// call; a `join_all`'s calls share one pair) with every argument
     /// at 0: what the entry charges them before step 0 runs, since each
     /// `.await` in the entry's receipt checks the budget again with its own.
     pub fn without_args(sizes: &mut [Size]) {
@@ -254,7 +254,7 @@ pub mod bound {
 
     /// An `.await`'s sizes (see [`without_args`]) with each call's arguments
     /// at what it actually sends, where it's known (not for a promise
-    /// near-sdk's builder built): a `join_at_most`'s shared pair at the
+    /// near-sdk's builder built): a `join_all`'s shared pair at the
     /// longest of its calls'.
     pub fn actual_args(sizes: &mut [Size], calls: &[super::Pending]) {
         let pairs = (sizes.len() - 1) / 2;
@@ -794,8 +794,8 @@ pub struct FlowMeta {
     pub steps: &'static [&'static str],
     /// Exit points: (kind, `file:line`), indexed by `FlowOutcome`'s `exit`.
     pub exits: &'static [(&'static str, &'static str)],
-    /// Bounded loops and `join_at_most`s: what each is, and where, indexed as
-    /// the step code passes them to [`trace_bound`].
+    /// Bounded loops: what each is, and where, indexed as the step code
+    /// passes them to [`trace_bound`].
     pub bounds: &'static [&'static str],
     /// `#[flow(unprofiled)]` (ADR 0007): planned from the defaults, calls
     /// are built with their own settings, unchecked, resume receipts share
@@ -1022,7 +1022,7 @@ pub fn check_calls<const N: usize, A: Awaitable>(_: &A) {
     const {
         assert!(
             A::CALLS == N,
-            "near-flow: this `.await` makes calls its gas plan can't see: write `join_at_most::<N, _>(..)` \
+            "near-flow: this `.await` makes calls its gas plan can't see: write `join_all::<N, _>(..)` \
              in the `.await` itself, and don't nest `join!`"
         )
     };
@@ -1047,7 +1047,7 @@ pub struct CallsMeta {
 
 /// The calls an `.await` schedules. `planned` is the sizes its budget
 /// charged: the continuation, then each call's arguments and result (one
-/// pair for all the calls of a `join_at_most`). Each is a ceiling: arguments
+/// pair for all the calls of a `join_all`). Each is a ceiling: arguments
 /// over theirs fail the flow, and a result is read at most at its own.
 /// The calls an `.await` waits for.
 pub fn pending_calls<A: Awaitable>(a: A) -> Vec<Pending> {
@@ -1061,7 +1061,7 @@ pub fn await_calls(
     planned: &[bound::Size],
     meta: &FlowMeta,
 ) -> (Vec<Pending>, CallsMeta) {
-    // `[arguments, result]` per call; a `join_at_most`'s calls share one.
+    // `[arguments, result]` per call; a `join_all`'s calls share one.
     let (pairs, _) = planned[1..].as_chunks::<2>();
     let charged = |i: usize| pairs[i.min(pairs.len() - 1)].map(|s| s.len as usize);
     for (i, p) in calls.iter().enumerate() {
@@ -1732,23 +1732,13 @@ pub fn note_now() {
     log_trace(String::from_utf8_lossy(&line).into_owned());
 }
 
-/// A loop or `join_at_most` (`what`, with its location) reached its bound
-/// `n`: the trace says so, since anything past it is dropped silently.
+/// A loop (`what`, with its location) reached its bound `n`: the trace says
+/// so, since the iterations past it don't run.
 pub fn trace_bound(meta: &FlowMeta, bound: usize, n: u64) {
     trace_note(|| {
         let what = meta.bounds.get(bound).copied().unwrap_or("a bound");
         format!("{what} reached its bound ({n})")
     });
-}
-
-pub fn trace_join_bound<A: Awaitable, const N: usize>(
-    meta: &FlowMeta,
-    bound: usize,
-    join: &crate::JoinAtMost<A, N>,
-) {
-    if join.len() == N {
-        trace_bound(meta, bound, N as u64);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1835,7 +1825,7 @@ fn schedule_step(
         }
     }
     let mut calls = calls.into_iter().enumerate().map(|(i, p)| p.build_in(meta.planned_call(&next, i)));
-    // An empty `join_at_most` resumes at once.
+    // An empty `join_all` resumes at once.
     let joined = calls.next().map(|first| calls.fold(first, Promise::and));
     let resume = own_call(
         meta.resume_method,

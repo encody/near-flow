@@ -124,7 +124,7 @@ cargo install --git https://github.com/encody/near-flow cargo-near-flow
   [`near-flow-ext-nep`](ext/near-flow-ext-nep) ships them for NEP-141, 145, 171 and 245.
 - An awaited call is `Result<Result<T, Unreadable>, Reverted>`. Recover in a `let ... else` or
   `match` on it; that code commits with its step. A panic reverts only its own step.
-- `join!(a, b)` and `join_at_most::<N, _>(calls)` run calls in parallel; `call.forward()` is a
+- `join!(a, b)` and `join_all::<N, _>(calls)` run calls in parallel; `call.forward()` is a
   tail call and `call.detach()` fire-and-forget.
 - There are no locks: a flow moves what it works on out of shared state before an `.await`,
   as `withdraw` debits first ([concurrency](docs/guide.md#the-api)).

@@ -498,8 +498,8 @@ pub trait Awaitable {
     /// Reads this awaitable's results, in the same order.
     #[doc(hidden)]
     fn resume(results: &mut dyn Iterator<Item = RawResult>) -> Self::Output;
-    /// How many calls it schedules; 0 when that varies ([`JoinAtMost`]),
-    /// which rules it out inside [`Join`] and [`JoinAtMost`].
+    /// How many calls it schedules; 0 when that varies ([`JoinAll`]),
+    /// which rules it out inside [`Join`] and [`JoinAll`].
     #[doc(hidden)]
     const CALLS: usize;
     /// The most calls it schedules.
@@ -539,7 +539,7 @@ macro_rules! impl_join {
 
             #[allow(non_snake_case)]
             fn into_pending(self, out: &mut Vec<Pending>) {
-                $(const { assert!($name::CALLS > 0, "near-flow: `join_at_most` can't be nested in `join!`") };)+
+                $(const { assert!($name::CALLS > 0, "near-flow: `join_all` can't be nested in `join!`") };)+
                 let ($($name,)+) = self.0;
                 $($name.into_pending(out);)+
             }
@@ -560,50 +560,45 @@ impl_join!(A B C D E G);
 impl_join!(A B C D E G H);
 impl_join!(A B C D E G H I);
 
-/// Up to `N` awaitables of one type run in parallel; built by [`join_at_most`].
+/// Up to `N` awaitables of one type run in parallel; built by [`join_all`].
 #[must_use = "a join does nothing unless it is `.await`ed"]
-pub struct JoinAtMost<A, const N: usize> {
-    calls: Vec<A>,
+pub struct JoinAll<A, const N: usize> {
+    calls: crate::BoundedVec<A, N>,
 }
 
-/// Awaits the first `N` of `calls` in parallel, resuming with a
+/// Awaits all of `calls` in parallel, resuming with a
 /// [`BoundedVec`](crate::BoundedVec) of their results, in order, after one
-/// receipt boundary. Calls past `N` are never
-/// created or sent; check the count first if they matter. `N` caps how many
-/// calls are made, not how many run at once: all of them run together.
+/// receipt boundary. All of them run together; there are at most `N`, so
+/// the budget covers them all.
+///
+/// Build the list with its bound: map one you have with
+/// [`BoundedVec::map`](crate::BoundedVec::map), convert any other with
+/// `try_into()` and handle a list that is too long, or take its first `N` on
+/// purpose with [`BoundedVec::truncating`](crate::BoundedVec::truncating).
 ///
 /// `N` times the receipts per call is at most 128, the most a callback can
-/// wait for. Write the call in the `.await` itself, so the gas plan sees `N`.
+/// wait for. Write the call in the `.await` itself, with `N` in its
+/// turbofish (`join_all::<5, _>(..)`): the macro plans the budget before the
+/// compiler infers types, so it reads `N` from there.
 ///
 /// ```ignore
-/// let reads = join_at_most::<5, _>(
-///     accounts.iter().map(|a| ext_ft::ext_awaitable(ft.clone()).ft_balance_of(a.clone())),
+/// let reads = join_all::<5, _>(
+///     accounts.map(|a| ext_ft::ext_awaitable(ft.clone()).ft_balance_of(a)),
 /// )
 /// .await;
 /// ```
-pub fn join_at_most<const N: usize, A: Awaitable>(calls: impl IntoIterator<Item = A>) -> JoinAtMost<A, N> {
-    const { assert!(N * A::CALLS <= 128, "near-flow: `join_at_most` can wait for at most 128 receipts") };
-    JoinAtMost { calls: calls.into_iter().take(N).collect() }
+pub fn join_all<const N: usize, A: Awaitable>(calls: crate::BoundedVec<A, N>) -> JoinAll<A, N> {
+    const { assert!(N * A::CALLS <= 128, "near-flow: `join_all` can wait for at most 128 receipts") };
+    JoinAll { calls }
 }
 
-impl<A, const N: usize> JoinAtMost<A, N> {
-    /// How many calls it sends.
-    pub fn len(&self) -> usize {
-        self.calls.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.calls.is_empty()
-    }
-}
-
-impl<A: Awaitable, const N: usize> Awaitable for JoinAtMost<A, N> {
+impl<A: Awaitable, const N: usize> Awaitable for JoinAll<A, N> {
     type Output = borsh_bounded::BoundedVec<A::Output, N>;
     const CALLS: usize = 0;
     const MAX_CALLS: usize = N * A::CALLS;
 
     fn into_pending(self, out: &mut Vec<Pending>) {
-        const { assert!(A::CALLS > 0, "near-flow: `join_at_most` can't be nested in `join_at_most`") };
+        const { assert!(A::CALLS > 0, "near-flow: `join_all` can't be nested in `join_all`") };
         for a in self.calls {
             a.into_pending(out);
         }

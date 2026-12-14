@@ -154,7 +154,7 @@ fn ext_bounds(call: &CallSite) -> TokenStream {
     }
 }
 
-/// A loop's or `join_at_most`'s bound: a literal, or a constant expression only
+/// A loop's or `join_all`'s bound: a literal, or a constant expression only
 /// the compiler can evaluate.
 #[derive(Clone, Debug)]
 pub enum Count {
@@ -405,7 +405,7 @@ impl Names<'_> {
 #[derive(Clone)]
 struct StepPlan {
     finalize: G,
-    /// Per call; or, for `join_at_most`, one value repeated `N` times.
+    /// Per call; or, for `join_all`, one value repeated `N` times.
     /// `None` where no test profiled the call: its own settings apply.
     calls: Vec<Option<u64>>,
     repeated: Option<(Count, Option<u64>)>,
@@ -463,7 +463,7 @@ impl Plan {
     }
 
     /// Whether a bound written as a constant expression (`max_iterations`,
-    /// `join_at_most`), which
+    /// `join_all`), which
     /// [`Plan::min_budget`] counts as 1, changes it: counted as
     /// [`u32::MAX`], the entry costs more. (A larger count can make a choice
     /// that lost win, so a small one isn't enough.)
@@ -733,7 +733,7 @@ impl<'a> Planner<'a> {
     fn received(&self, n: usize) -> G {
         let Some(&(base, end)) = self.await_sizes.get(&(n as u16)) else { return G::Lit(0) };
         let mut terms = vec![G::term("decoding its continuation", G::Recv(base))];
-        match &self.edges[n].join_at_most {
+        match &self.edges[n].join_all {
             Some(count) => terms.push(G::term(
                 format!("decoding the joined calls' results, {} of them", count.shown()),
                 G::Times(count.clone(), Box::new(G::Recv(base + 2))),
@@ -762,7 +762,7 @@ impl<'a> Planner<'a> {
 
     /// The sizes table: the [`FlowSizes`]; per `.await`, its continuation
     /// and each call's arguments and result (one pair for all the calls of a
-    /// `join_at_most`); each detached and forwarded call's arguments.
+    /// `join_all`); each detached and forwarded call's arguments.
     fn build_sizes(&mut self, flow: FlowSizes, resumed: &[bool]) {
         for (at, size) in [(STATE, flow.state), (PARAMS, flow.params), (OUTCOME, flow.outcome)] {
             assert_eq!(self.push_size(size), at);
@@ -774,7 +774,7 @@ impl<'a> Planner<'a> {
                 quote!(::near_flow::__private::bound::unbounded_continuation(#cap))
             });
             let base = self.push_size(continuation);
-            let calls = if self.edges[a].join_at_most.is_some() {
+            let calls = if self.edges[a].join_all.is_some() {
                 vec![self.edges[a].join_call.clone()]
             } else {
                 (0..self.call_count(a))
@@ -860,7 +860,7 @@ impl<'a> Planner<'a> {
             G::term("creating its resume receipt and finalizer", G::Lit(created)),
             G::term("sending its continuation", G::Send(base)),
         ];
-        match self.edges[a].join_at_most.clone() {
+        match self.edges[a].join_all.clone() {
             Some(count) => {
                 let n = count.shown();
                 path.push(G::term(
@@ -1081,7 +1081,7 @@ impl<'a> Planner<'a> {
         if n > 0 && step.finalize.is_none() {
             out.push(format!("{who}'s finalizer"));
         }
-        if self.edges[n].join_at_most.is_some() {
+        if self.edges[n].join_all.is_some() {
             if step.calls.iter().all(Option::is_none) {
                 out.push(format!("the calls {who} joins"));
             }
@@ -1402,7 +1402,7 @@ mod tests {
     fn a_join_reserves_its_worst_call_for_each_of_n() {
         let mut g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
         g[1].calls.clear();
-        g[1].join_at_most = Some(Count::Lit(3));
+        g[1].join_all = Some(Count::Lit(3));
         let mut flow = FlowGas::default();
         flow.steps.extend([
             lock_step(&g, 0, StepGas { receipt: Some(TGAS), ..Default::default() }),

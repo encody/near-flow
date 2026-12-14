@@ -163,10 +163,10 @@ impl Probe {
         token: AccountId,
         accounts: Vec<AccountId>,
     ) -> Result<U128, String> {
-        let reads = join_at_most::<5, _>(
-            accounts.into_iter().map(|a| ext_token::ext_awaitable(token.clone()).ft_balance_of(a)),
-        )
-        .await;
+        // The first five, as the loop above reads.
+        let first = BoundedVec::<AccountId, 5>::truncating(accounts);
+        let reads =
+            join_all::<5, _>(first.map(|a| ext_token::ext_awaitable(token.clone()).ft_balance_of(a))).await;
         let mut total = 0u128;
         for read in reads {
             let Ok(Ok(balance)) = read else { return Err("a read failed".into()) };

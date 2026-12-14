@@ -396,6 +396,12 @@ impl<T, const N: usize> BoundedVec<T, N> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.0
     }
+
+    /// `f` applied to each item, in order, with the same bound: it can't
+    /// fail, since the length doesn't change.
+    pub fn map<U>(self, f: impl FnMut(T) -> U) -> BoundedVec<U, N> {
+        BoundedVec(self.0.into_iter().map(f).collect())
+    }
 }
 
 impl<T, const N: usize> IntoIterator for BoundedVec<T, N> {

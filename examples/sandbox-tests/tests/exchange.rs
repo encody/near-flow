@@ -593,7 +593,7 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
         (&env.exchange, "holdings_untyped", json!({ "token": ft })),
         (&probe, "three_reads", json!({ "token": ft })),
         (&probe, "read_then_forward", json!({ "token": ft, "forward_to": ft })),
-        // Loops and `join_at_most` are budgeted for their full bound, so use it.
+        // Loops and `join_all` are budgeted for their full bound, so use it.
         (&probe, "balances_in_turn", json!({ "token": ft, "accounts": five })),
         (&probe, "balances_at_once", json!({ "token": ft, "accounts": five })),
         // Reaches its bound in the entry receipt and ends there: `__flow_note`.
@@ -656,7 +656,7 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
+async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
     let worker = near_workspaces::sandbox().await?;
     let probe = deploy(&worker, "probe", "near-flow-example-probe").await?;
     let ft = deploy(&worker, "ft", "near-flow-example-mock-ft").await?;
@@ -675,16 +675,18 @@ async fn loops_and_join_at_most_on_chain() -> anyhow::Result<()> {
             .transact()
     };
 
-    // Past its bound, each takes the first five accounts, and the trace says
-    // the bound was reached: in the next resume's first line, or in a
-    // `__flow_note` receipt when the flow ends.
-    for (method, what) in [("balances_in_turn", "loop at"), ("balances_at_once", "join_at_most at")] {
+    // Past five accounts, each takes the first five. The loop stops at its
+    // bound, and the trace says so: in the next resume's first line, or in a
+    // `__flow_note` receipt when the flow ends. The `join_all` is given five,
+    // truncated in the flow's own code, so it has no bound to reach.
+    for method in ["balances_in_turn", "balances_at_once"] {
         for (accounts, total) in [(3, "21"), (6, "35")] {
             let res = record(&worker, run(method, accounts).await?).await;
             assert!(res.is_success(), "{method}: {res:#?}");
             let lines = logs(&res);
-            let reached = lines.iter().any(|l| l.contains(what) && l.contains("reached its bound (5)"));
-            assert_eq!(reached, accounts == 6, "{method} with {accounts} accounts: {lines:#?}");
+            let reached = lines.iter().any(|l| l.contains("reached its bound (5)"));
+            let expected = method == "balances_in_turn" && accounts == 6;
+            assert_eq!(reached, expected, "{method} with {accounts} accounts: {lines:#?}");
             assert_eq!(res.json::<String>()?, total, "{method} with {accounts} accounts");
         }
     }

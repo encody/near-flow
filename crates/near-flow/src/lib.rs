@@ -47,8 +47,8 @@ pub mod drain;
 mod tester;
 
 pub use call::{
-    join_at_most, Awaitable, Borsh, Call, CallResult, Configurable, DecodeWith, Forwarded, Join, JoinAtMost,
-    Json, Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
+    join_all, Awaitable, Borsh, Call, CallResult, Configurable, DecodeWith, Forwarded, Join, JoinAll, Json,
+    Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
 };
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
@@ -132,8 +132,8 @@ macro_rules! exact_gas {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flow, join, join_at_most, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
-        CallResult, Join, JoinAtMost, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
+        ext, flow, join, join_all, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
+        CallResult, Join, JoinAll, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
     };
 }
 
