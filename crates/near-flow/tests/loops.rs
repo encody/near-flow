@@ -279,6 +279,19 @@ fn a_loop_at_its_bound_never_evaluates_its_condition() {
     assert_eq!(t.contract().queue(), vec!["c"], "the third item stays queued");
 }
 
+/// A loop that starts the flow has its head in a segment of its own, so no
+/// iteration resumes at the entry: only the entry decodes the parameters.
+#[test]
+fn only_the_entry_decodes_the_parameters() {
+    let mut t = tester();
+    let run = t.start(|c| c.process_queue(svc()));
+    let budget = run.budget();
+    let next = budget.lines.iter().any(|l| l.label == "step 2's resume receipt, in the next iteration");
+    assert!(next, "the next iteration resumes past the entry:\n{budget}");
+    let decodes = budget.lines.iter().filter(|l| l.label.starts_with("decoding the parameters")).count();
+    assert_eq!(decodes, 1, "{budget}");
+}
+
 #[test]
 fn a_plain_loop_stops_at_its_bound() {
     let mut t = tester();

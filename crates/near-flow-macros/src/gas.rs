@@ -1034,7 +1034,9 @@ impl<'a> Planner<'a> {
             let burn = G::bound(profiled, default);
             let (rest, detached, forward) = self.region_cost(Some(s), &region, mode);
             // Every receipt reads the state's length; some load the state;
-            // the entry decodes the flow's parameters.
+            // the entry decodes the flow's parameters. Segment 0 is only ever
+            // the entry: the lowering allocates it first, so no `.await`
+            // resumes there and no loop's head is segment 0.
             let mut own = vec![
                 G::term(format!("its code, {}", source(profiled)), burn),
                 G::term("reading the state's length", G::Send(STATE)),
