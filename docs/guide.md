@@ -54,10 +54,11 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   `BoundedVec<_, N>` of their results, in order, all in one step. The list's type holds the
   bound, so no call is ever dropped: map a bounded list with `BoundedVec::map`, convert any
   other with `try_into()` and handle one that's too long, or take the first `N` on purpose with
-  `BoundedVec::truncating`. `N` times the receipts per call is at most 128, and the budget
-  covers all `N` calls however many are sent. Write it in the `.await` itself, with `N` in the
-  turbofish: the macro plans the budget before the compiler infers types, so it reads `N`
-  there. [`portfolio`](../examples/portfolio) reads a balance from each of up to 16 tokens.
+  `BoundedVec::truncating`. `N` is at least 1, `N` times the receipts per call is at most
+  128, and the budget covers all `N` calls however many are sent. Write it in the `.await`
+  itself, with `N` in the turbofish: the macro plans the budget before the compiler infers
+  types, so it reads `N` there. [`portfolio`](../examples/portfolio) reads a balance from
+  each of up to 16 tokens.
   **`return call.forward()`** is a tail call.
   **`call.detach()`** is fire-and-forget.
 - **Loops.** A loop containing `.await` states how many times it may run, and stops there:
@@ -84,7 +85,8 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   `trace` feature and in `FlowTester::trace`). It is only known after the step's code
   has run, so it is written in the next resume's first line, or by a `__flow_note` receipt
   when the flow ends there; its gas is in every build's budget, so tracing can't make a step
-  fail. `#[max_iterations(0)]` doesn't compile.
+  fail. A bound of 0, written as `#[max_iterations(0)]` or as a constant that is 0, doesn't
+  compile.
 - **Compensation** goes in a `let ... else` or `match` directly on the `.await`, and
   commits with that step. A panic reverts only the step that panicked; the finalizer
   undoes nothing (after a successful transfer, the debit correctly stands).

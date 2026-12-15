@@ -543,11 +543,13 @@ impl<'a> Lowerer<'a> {
                 TokenStream::new()
             }
             Some(Ok(bound)) => {
-                if matches!(Count::new(&bound), Count::Lit(n) if n > 128) {
-                    self.errors.push(syn::Error::new_spanned(
+                match Count::new(&bound) {
+                    Count::Lit(0) => self.errors.push(syn::Error::new_spanned(&bound, ZERO_JOIN_BOUND)),
+                    Count::Lit(n) if n > 128 => self.errors.push(syn::Error::new_spanned(
                         &bound,
                         "near-flow: `join_all` can wait for at most 128 receipts (the most a callback can wait for)",
-                    ));
+                    )),
+                    _ => {}
                 }
                 TokenStream::new()
             }
@@ -930,6 +932,11 @@ fn loop_attrs(stmt: &Stmt) -> Vec<syn::Attribute> {
 const BOUND_SYNTAX: &str = "near-flow: a loop containing `.await` needs a bound on how many times it runs: \
      `#[max_iterations(N)]`";
 
+/// Refused for a literal bound here, and for a constant one where the
+/// compiler evaluates it (in `flows`).
+pub(crate) const ZERO_LOOP_BOUND: &str = "near-flow: a loop with a `#[max_iterations]` bound of 0 never runs";
+pub(crate) const ZERO_JOIN_BOUND: &str = "near-flow: a `join_all` with a bound of 0 joins no calls";
+
 const NO_VALUE: &str =
     "near-flow: a loop with `#[max_iterations]` has no value, since it may stop at its bound; \
      assign the result to a variable declared before the loop, then `break`";
@@ -945,10 +952,7 @@ fn take_bound(attrs: &mut Vec<syn::Attribute>, loop_span: Span) -> syn::Result<B
         syn::Error::new(e.span(), "near-flow: `max_iterations` takes one bound: `#[max_iterations(N)]`")
     })?;
     if matches!(Count::new(&count), Count::Lit(0)) {
-        return Err(syn::Error::new_spanned(
-            &count,
-            "near-flow: a loop with `#[max_iterations(0)]` never runs",
-        ));
+        return Err(syn::Error::new_spanned(&count, ZERO_LOOP_BOUND));
     }
     Ok(Bound { count })
 }

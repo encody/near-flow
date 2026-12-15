@@ -722,6 +722,68 @@ pub struct CodeSizeWarning;
 ///     }
 /// }
 /// ```
+///
+/// A bound written as a constant that is 0 doesn't compile, as a literal 0
+/// doesn't: a loop's,
+///
+/// ```compile_fail,E0080
+/// use near_flow::prelude::*;
+/// use near_sdk::{near, AccountId, Gas, PanicOnDefault};
+///
+/// #[near_flow::ext(ext_svc)]
+/// pub trait Svc {
+///     fn go(&self);
+/// }
+///
+/// const MAX: u32 = 0;
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flow(unprofiled, max_code_size = 300_000)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self, svc: AccountId) -> u64 {
+///         #[max_iterations(MAX)]
+///         loop {
+///             ext_svc::ext_awaitable(svc.clone()).go().reserve_gas(Gas::from_tgas(5)).await;
+///         }
+///         1
+///     }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// and a `join_all`'s:
+///
+/// ```compile_fail,E0080
+/// use near_flow::prelude::*;
+/// use near_sdk::{near, AccountId, Gas, PanicOnDefault};
+///
+/// #[near_flow::ext(ext_svc)]
+/// pub trait Svc {
+///     fn go(&self);
+/// }
+///
+/// const MAX: usize = 0;
+///
+/// #[near(contract_state)]
+/// #[derive(PanicOnDefault)]
+/// pub struct C {}
+///
+/// #[near_flow::flow(unprofiled, max_code_size = 300_000)]
+/// #[near]
+/// impl C {
+///     pub async fn f(&mut self, svc: AccountId, keys: BoundedVec<u64, MAX>) {
+///         let _ = join_all::<MAX, _>(keys.map(|_| {
+///             ext_svc::ext_awaitable(svc.clone()).go().reserve_gas(Gas::from_tgas(5))
+///         }))
+///         .await;
+///     }
+/// }
+/// # fn main() {}
+/// ```
 pub struct CompileTimeChecks;
 
 impl<T, E> ReturnProbe<Result<T, E>> {
