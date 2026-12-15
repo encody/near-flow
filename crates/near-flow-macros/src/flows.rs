@@ -9,7 +9,7 @@ use syn::{FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
 use near_flow_gas::costs::defaults;
 
 use crate::analysis::{check_forbidden, Rewriter};
-use crate::lower::{lower, Param};
+use crate::lower::{lower, Param, ZERO_JOIN_BOUND, ZERO_LOOP_BOUND};
 
 struct Args {
     /// The size caps the budget charges, in bytes.
@@ -1016,6 +1016,33 @@ fn expand_flow(
         &budget_note,
         f.sig.ident.span(),
     ));
+    // A constant bound of 0 is refused, as a literal one is (in `lower`):
+    // the figures above count it as at least 1.
+    let loop_bounds = lowered.loops.iter().map(|l| (&l.count, ZERO_LOOP_BOUND));
+    let join_bounds = lowered.edges.iter().filter_map(|e| e.join_all.as_ref().map(|c| (c, ZERO_JOIN_BOUND)));
+    let zero_checks: Vec<TokenStream> = loop_bounds
+        .chain(join_bounds)
+        .filter_map(|(count, message)| match count {
+            crate::gas::Count::Lit(_) => None,
+            crate::gas::Count::Expr(e) => {
+                let count = count.tokens();
+                // An array length, which the compiler evaluates as it
+                // type-checks.
+                Some(quote_spanned! {e.span()=>
+                    let _: [(); { ::core::assert!(#count >= 1, #message); 0 }] = [];
+                })
+            }
+        })
+        .collect();
+    if !zero_checks.is_empty() {
+        let check_fn = format_ident!("__flow_{}_bound_check", name);
+        checks.extend(quote! {
+            #[allow(dead_code)]
+            fn #check_fn() {
+                #(#zero_checks)*
+            }
+        });
+    }
     let gas_warning = if gaps.is_empty() {
         TokenStream::new()
     } else {
@@ -1764,9 +1791,11 @@ mod tests {
     }
 
     #[test]
-    fn join_all_bounds_are_written_and_at_most_128() {
+    fn join_all_bounds_are_written_and_from_1_to_128() {
         let err = expand_err(quote! { let r = join_all(calls).await; Ok(a) });
         assert!(err.contains("write `join_all`'s bound"), "{err}");
+        let err = expand_err(quote! { let r = join_all::<0, _>(calls).await; Ok(a) });
+        assert!(err.contains("joins no calls"), "{err}");
         let err = expand_err(quote! { let r = join_all::<200, _>(calls).await; Ok(a) });
         assert!(err.contains("at most 128 receipts"), "{err}");
         assert_eq!(expand_err(quote! { let r = join_all::<MAX, _>(calls).await; Ok(a) }), "");
