@@ -2,14 +2,14 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 4
-code_size = 286324
+code_size = 286356
 
 [flows.ft_transfer_call.steps.0]
 layout = "a747ee51f06744a8"
-receipt = 2688928042102
+receipt = 2688942226428
 
 [flows.ft_transfer_call.steps.1]
 layout = "892684631af2c036"
-receipt = 1967303446272
-finalize = 707491703393
+receipt = 1967345275200
+finalize = 707526560833
 calls = [0]
