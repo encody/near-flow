@@ -85,7 +85,8 @@ finalizer or call the flow creates, or if a step changed since it was profiled: 
 would only be guesses. Moving a flow
 within its file doesn't count as a change. Native builds (unit tests) get a warning instead
 and use near-flow's defaults. `--check` writes nothing and fails if a
-measurement exceeds its bound or a gas setting does, for CI. A lockfile of another
+measurement exceeds its bound or a gas setting does, or if the profiled Wasm is larger than
+`code_size`, for CI. A lockfile of another
 format version fails the build; `cargo near-flow profile` replaces it. In this repository:
 `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
 tests must cooperate: build the contracts with `--features near-flow/profile` when

@@ -6,7 +6,7 @@ code_size = 286356
 
 [flows.ft_transfer_call.steps.0]
 layout = "a747ee51f06744a8"
-receipt = 2688942226428
+receipt = 2688969871030
 
 [flows.ft_transfer_call.steps.1]
 layout = "892684631af2c036"

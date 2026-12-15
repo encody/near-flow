@@ -289,8 +289,7 @@ impl Lockfile {
     }
 
     fn update(&mut self, observations: &[Observation], margin: Margin, raise_only: bool) {
-        if let Some(size) = observations.iter().filter(|o| o.measured == Measured::Code).map(|o| o.gas).max()
-        {
+        if let Some(size) = code_size(observations) {
             self.code_size = Some(if raise_only { self.code_size.unwrap_or(0).max(size) } else { size });
         }
         for o in observations {
@@ -358,9 +357,21 @@ impl Lockfile {
         }
     }
 
-    /// Observations above their locked bound, or with no bound at all.
+    /// Observations above their locked bound, or with no bound at all. A
+    /// Wasm smaller than `code_size` passes, as in
+    /// [`Lockfile::code_violation`]: loading it costs less.
     pub fn violations(&self, observations: &[Observation]) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(bytes) = code_size(observations) {
+            match self.code_size {
+                Some(recorded) if bytes <= recorded => {}
+                Some(recorded) => out.push(format!(
+                    "the profiled Wasm is {bytes} bytes, larger than the {recorded} bytes recorded: contract \
+                     loading is charged per byte"
+                )),
+                None => out.push(format!("{FILE_NAME} records no profiled Wasm size")),
+            }
+        }
         for (key, worst) in worst(observations).into_iter().filter(|(k, _)| k.measured != Measured::Code) {
             let step = self.step(&key.flow, key.step);
             let bound = match key.measured {
@@ -437,8 +448,7 @@ pub fn settings_below_usage(observations: &[Observation]) -> Vec<BelowUsage> {
 /// ([`costs::defaults::shared`]), which contracts whose tests never create
 /// them are charged. One package's observations.
 pub fn defaults_exceeded(observations: &[Observation]) -> Vec<String> {
-    let code_size = observations.iter().filter(|o| o.measured == Measured::Code).map(|o| o.gas).max();
-    let default = costs::defaults::shared(code_size);
+    let default = costs::defaults::shared(code_size(observations));
     worst(observations)
         .into_iter()
         .filter(|(key, worst)| {
@@ -451,6 +461,11 @@ pub fn defaults_exceeded(observations: &[Observation]) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The largest Wasm the observations loaded, in bytes.
+fn code_size(observations: &[Observation]) -> Option<u64> {
+    observations.iter().filter(|o| o.measured == Measured::Code).map(|o| o.gas).max()
 }
 
 /// Items before `index` that no test reached stay unprofiled.
@@ -1351,6 +1366,19 @@ mod tests {
         assert!(lock.flows.is_empty());
         assert_eq!(lock.code_violation(1000), None);
         assert!(lock.code_violation(1001).unwrap().contains("larger than the 1000 bytes profiled"));
+    }
+
+    /// `--check` fails on a profiled Wasm larger than `code_size`, which
+    /// would understate the contract-wide receipts' defaults.
+    #[test]
+    fn violations_report_a_larger_code_size() {
+        let mut lock = Lockfile::new();
+        lock.apply(&[obs("", 0, Measured::Code, 1000)], Margin { percent: 0, min: 0 });
+        let v = lock.violations(&[obs("", 0, Measured::Code, 1001)]);
+        assert!(v.len() == 1 && v[0].contains("1001 bytes, larger than the 1000 bytes recorded"), "{v:?}");
+        assert!(lock.violations(&[obs("", 0, Measured::Code, 999)]).is_empty());
+        let v = Lockfile::new().violations(&[obs("", 0, Measured::Code, 1)]);
+        assert!(v.len() == 1 && v[0].contains("records no profiled Wasm size"), "{v:?}");
     }
 
     #[test]
