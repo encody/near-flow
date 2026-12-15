@@ -70,8 +70,9 @@ struct BudgetArgs {
 #[derive(clap::Args)]
 struct Args {
     /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none, if a gas setting is above its bound or an exact setting no longer
-    /// equals it, or if a setting is below the gas used (for CI).
+    /// none, if the profiled Wasm is larger than the recorded one, if a gas
+    /// setting is above its bound or an exact setting no longer equals it, or
+    /// if a setting is below the gas used (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.

@@ -7,7 +7,7 @@ reject = 630573054916
 
 [flows.audit.steps.0]
 layout = "b2706d3757dc9ea0"
-receipt = 1847550602014
+receipt = 1847467668209
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
@@ -17,7 +17,7 @@ calls = [529064280411, 516570192522]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1124418487805
+receipt = 1123584166118
 forward = 525375884805
 
 [flows.holdings_untyped.steps.0]
@@ -33,7 +33,7 @@ prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "a68d484524dd6bc1"
-receipt = 1824611476761
+receipt = 1824445609151
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
@@ -43,7 +43,7 @@ calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "fc2e7a69d6337214"
-receipt = 1832433212964
+receipt = 1832682014379
 
 [flows.withdraw_checked.steps.1]
 layout = "2ac711cf27516f5f"
