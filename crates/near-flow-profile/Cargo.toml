@@ -11,6 +11,9 @@ rust-version.workspace = true
 # `record`, for sandbox tests built on near-workspaces.
 sandbox = ["dep:near-workspaces", "dep:near-primitives", "dep:near-jsonrpc-primitives", "dep:tokio"]
 
+[package.metadata.docs.rs]
+features = ["sandbox"]
+
 [dependencies]
 near-flow-gas.workspace = true
 serde = { version = "1", features = ["derive"] }

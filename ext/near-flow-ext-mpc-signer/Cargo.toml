@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+# near-sdk compiles only for Wasm, for tests, or with one of its features:
+# near-flow's `tester` turns on `unit-testing`.
+[package.metadata.docs.rs]
+features = ["near-flow/tester"]
+
 [dependencies]
 near-sdk.workspace = true
 near-flow.workspace = true
