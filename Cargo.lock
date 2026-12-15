@@ -2012,6 +2012,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "near-flow-example-portfolio"
+version = "0.1.0"
+dependencies = [
+ "near-flow",
+ "near-flow-ext-nep",
+ "near-sdk",
+]
+
+[[package]]
 name = "near-flow-example-probe"
 version = "0.1.0"
 dependencies = [

@@ -37,6 +37,7 @@ jobs:
           -p near-flow-example-exchange
           -p near-flow-example-fungible-token
           -p near-flow-example-swap
+          -p near-flow-example-portfolio
           -p near-flow-example-probe
           -p near-flow-example-mock-ft
           -p near-flow-example-mock-receiver

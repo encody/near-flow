@@ -57,7 +57,7 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   `BoundedVec::truncating`. `N` times the receipts per call is at most 128, and the budget
   covers all `N` calls however many are sent. Write it in the `.await` itself, with `N` in the
   turbofish: the macro plans the budget before the compiler infers types, so it reads `N`
-  there.
+  there. [`portfolio`](../examples/portfolio) reads a balance from each of up to 16 tokens.
   **`return call.forward()`** is a tail call.
   **`call.detach()`** is fire-and-forget.
 - **Loops.** A loop containing `.await` states how many times it may run, and stops there:
