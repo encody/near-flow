@@ -41,7 +41,10 @@ cargo test -p near-flow-sandbox-tests
 The sandbox node raises its open-file limit to 65535 at startup and fails if the
 environment's hard limit is lower.
 
-They also feed the gas profiler; to re-measure this repository's lockfiles:
+They also feed the gas profiler. Each `flow-gas.lock` records its contract's Wasm size,
+so the build is reproducible: `rust-toolchain.toml` pins the Rust version, and the
+tests add `--remap-path-prefix` for the Cargo home and the toolchain's standard
+library source, whose paths panic messages embed. To re-measure this repository's lockfiles:
 
 ```bash
 cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests

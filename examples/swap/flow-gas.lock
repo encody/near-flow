@@ -2,40 +2,40 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 4
-code_size = 274694
+code_size = 273123
 
 [flows.cancel.steps.0]
 layout = "42b44a4ff7f9bd5d"
-receipt = 1959830353060
+receipt = 1959971598032
 
 [flows.cancel.steps.1]
 layout = "805795dce06ee2ae"
-receipt = 1255175988082
-finalize = 682428066579
-calls = [1275144170329]
+receipt = 1253858805761
+finalize = 680618876170
+calls = [1273471205369]
 
 [flows.claim.steps.0]
 layout = "7cbe82a9f01a54f6"
-receipt = 1983602403484
+receipt = 1982848160825
 
 [flows.claim.steps.1]
 layout = "8e701bf106f639c6"
-receipt = 1253103679121
-finalize = 681836410809
-calls = [1279136890276]
+receipt = 1251751941048
+finalize = 680027220400
+calls = [1277463925316]
 
 [flows.ft_on_transfer.steps.0]
 layout = "e5ce6553265cae32"
-receipt = 2003036964372
+receipt = 2003518730442
 
 [flows.ft_on_transfer.steps.1]
 layout = "2079e0b03eba679e"
-receipt = 1416877970326
-finalize = 688989162785
-calls = [1273847481499]
+receipt = 1415495389112
+finalize = 686917934799
+calls = [1272248564579]
 
 [flows.ft_on_transfer.steps.2]
 layout = "13c286925bbb1b7e"
-receipt = 1411489063204
-finalize = 636147637773
-calls = [1279136890276]
+receipt = 1409699618939
+finalize = 634310473660
+calls = [1277463925316]
