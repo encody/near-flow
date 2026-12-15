@@ -238,7 +238,7 @@ macro_rules! bounded {
     (
         $(#[$doc:meta])*
         $name:ident<$($p:ident),*>($inner:ty), deref $target:ty, len $len:expr, max $max:expr,
-        layout $layout:expr
+        layout $layout:expr, json_max $kind:ident.$field:ident
         $(, where $($bound:tt)*)?
     ) => {
         $(#[$doc])*
@@ -299,6 +299,29 @@ macro_rules! bounded {
             }
         }
 
+        /// The inner collection's schema, with `N` as its most items, entries or
+        /// characters, for NEAR's ABI: near-sdk derives `JsonSchema` for
+        /// `#[near(serializers = [json])]` types outside Wasm.
+        #[cfg(all(feature = "near-sdk", not(target_arch = "wasm32")))]
+        impl<$($p,)* const N: usize> schemars::JsonSchema for $name<$($p,)* N>
+        where
+            $inner: schemars::JsonSchema,
+        {
+            fn is_referenceable() -> bool {
+                false
+            }
+
+            fn schema_name() -> String {
+                format!("{}_max_{N}", <$inner>::schema_name())
+            }
+
+            fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+                let mut schema = <$inner>::json_schema(generator).into_object();
+                schema.$kind().$field = u32::try_from(N).ok();
+                schema.into()
+            }
+        }
+
         /// Refuses an input over `N` from its length prefix (a byte count
         /// for a string, an item count for a collection), before decoding
         /// the rest.
@@ -347,27 +370,28 @@ bounded! {
     /// A `Vec<T>` of at most `N` items.
     BoundedVec<T>(Vec<T>), deref [T], len Vec::len,
     max 4usize.saturating_add(T::MAX_BORSH_SIZE.saturating_mul(N)),
-    layout layout("Vec", &[T::BORSH_LAYOUT])
+    layout layout("Vec", &[T::BORSH_LAYOUT]), json_max array.max_items
 }
 
 bounded! {
     /// A `String` of at most `N` bytes of UTF-8.
     BoundedString<>(String), deref str, len String::len, max 4usize.saturating_add(N),
-    layout layout("String", &[])
+    // JSON Schema counts characters, never more than bytes: a looser bound.
+    layout layout("String", &[]), json_max string.max_length
 }
 
 bounded! {
     /// A `BTreeMap<K, V>` of at most `N` entries.
     BoundedBTreeMap<K, V>(BTreeMap<K, V>), deref BTreeMap<K, V>, len BTreeMap::len,
     max 4usize.saturating_add(K::MAX_BORSH_SIZE.saturating_add(V::MAX_BORSH_SIZE).saturating_mul(N)),
-    layout layout("BTreeMap", &[K::BORSH_LAYOUT, V::BORSH_LAYOUT])
+    layout layout("BTreeMap", &[K::BORSH_LAYOUT, V::BORSH_LAYOUT]), json_max object.max_properties
 }
 
 bounded! {
     /// A `BTreeSet<T>` of at most `N` items.
     BoundedBTreeSet<T>(BTreeSet<T>), deref BTreeSet<T>, len BTreeSet::len,
     max 4usize.saturating_add(T::MAX_BORSH_SIZE.saturating_mul(N)),
-    layout layout("BTreeSet", &[T::BORSH_LAYOUT])
+    layout layout("BTreeSet", &[T::BORSH_LAYOUT]), json_max array.max_items
 }
 
 impl<T, const N: usize> BoundedVec<T, N> {
@@ -610,5 +634,27 @@ mod tests {
         let v = BoundedVec::<u16, 4>::try_from(vec![1, 2]).unwrap();
         assert_eq!(borsh::to_vec(&v).unwrap(), borsh::to_vec(&vec![1u16, 2]).unwrap());
         assert_eq!(serde_json::to_string(&v).unwrap(), "[1,2]");
+    }
+
+    #[cfg(feature = "near-sdk")]
+    #[test]
+    fn json_schemas_are_the_inner_ones_with_the_capacity() {
+        fn schema<T: schemars::JsonSchema>() -> serde_json::Value {
+            // Without the title, the type's name.
+            let mut schema = serde_json::to_value(schemars::schema_for!(T).schema).unwrap();
+            schema.as_object_mut().unwrap().remove("title");
+            schema
+        }
+        let with_max = |mut inner: serde_json::Value, key: &str| {
+            inner[key] = 3.into();
+            inner
+        };
+        assert_eq!(schema::<BoundedVec<u8, 3>>(), with_max(schema::<Vec<u8>>(), "maxItems"));
+        assert_eq!(schema::<BoundedString<3>>(), with_max(schema::<String>(), "maxLength"));
+        assert_eq!(
+            schema::<BoundedBTreeMap<String, u8, 3>>(),
+            with_max(schema::<BTreeMap<String, u8>>(), "maxProperties")
+        );
+        assert_eq!(schema::<BoundedBTreeSet<u8, 3>>(), with_max(schema::<BTreeSet<u8>>(), "maxItems"));
     }
 }

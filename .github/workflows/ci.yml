@@ -35,6 +35,19 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features --exclude near-flow-sandbox-tests
         env:
           RUSTDOCFLAGS: -D warnings
+      # What `cargo near build` compiles to generate a contract's ABI: every
+      # type in a contract's interface needs `JsonSchema`.
+      - name: Build the example contracts for their ABI
+        run: >
+          cargo build --features near-sdk/__abi-generate
+          -p near-flow-example-exchange
+          -p near-flow-example-fungible-token
+          -p near-flow-example-swap
+          -p near-flow-example-portfolio
+          -p near-flow-example-probe
+          -p near-flow-example-mock-ft
+          -p near-flow-example-mock-receiver
+          -p near-flow-example-mock-signer
       # A wasm build also fails if a flow's flow-gas.lock is missing or stale.
       - name: Build the example contracts for wasm
         run: >

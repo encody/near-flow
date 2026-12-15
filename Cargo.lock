@@ -259,6 +259,7 @@ dependencies = [
  "borsh",
  "borsh-bounded-derive",
  "near-sdk",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
 ]
@@ -1968,6 +1969,7 @@ dependencies = [
  "near-flow-macros",
  "near-sdk",
  "near-sys",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
 ]

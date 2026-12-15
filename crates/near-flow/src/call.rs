@@ -8,6 +8,7 @@ use crate::RawResult;
 /// The callee's receipt reverted: none of its changes happened, so
 /// undoing your own effects is always correct. `?` on an awaited call propagates only
 /// this.
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 #[derive(
     Clone,
     Copy,
@@ -37,6 +38,7 @@ impl std::error::Error for Reverted {}
 /// near-flow ships no `From<Unreadable>` impls: handling it is an explicit
 /// choice.
 #[non_exhaustive]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 #[derive(
     Clone,
     Debug,

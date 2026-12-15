@@ -40,6 +40,12 @@ serde_json = "1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 near-sys = "0.4"
 
+# `JsonSchema` for near-flow's JSON types, which NEAR's ABI needs: near-sdk
+# derives it for `#[near(serializers = [json])]` types outside Wasm. The
+# version near-sdk's `abi` feature uses.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+schemars = { version = "0.8.22", features = ["derive"] }
+
 [dev-dependencies]
 near-sdk = { workspace = true, features = ["unit-testing"] }
 near-flow = { path = ".", features = ["tester"] }
