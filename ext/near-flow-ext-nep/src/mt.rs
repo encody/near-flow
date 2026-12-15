@@ -23,7 +23,7 @@ pub struct Token {
 pub type Approval = (AccountId, u64);
 
 /// One entry per token in a batch, in order: at most
-/// [`MAX_TOKENS`](crate::limits::MAX_TOKENS) here.
+/// [`MAX_TOKENS`] here.
 pub type Batch<T> = BoundedVec<T, MAX_TOKENS>;
 
 #[near_flow::ext(ext_mt_core)]

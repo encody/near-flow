@@ -29,6 +29,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Default members only: `--workspace` would add the sandbox tests.
       - run: cargo test
+      # Every feature, so that docs behind one (`record`, `FlowTester`) are
+      # checked too: each published crate's docs.rs features are among them.
+      - name: Docs
+        run: cargo doc --workspace --no-deps --all-features --exclude near-flow-sandbox-tests
+        env:
+          RUSTDOCFLAGS: -D warnings
       # A wasm build also fails if a flow's flow-gas.lock is missing or stale.
       - name: Build the example contracts for wasm
         run: >
@@ -42,6 +48,22 @@ jobs:
           -p near-flow-example-mock-ft
           -p near-flow-example-mock-receiver
           -p near-flow-example-mock-signer
+
+  msrv:
+    name: rust-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The workspace's `rust-version`, in the root Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      # The published crates, with the features their users turn on.
+      - run: >
+          cargo check
+          -p borsh-bounded-derive -p borsh-bounded -p near-flow-gas -p near-flow-profile
+          -p near-flow-macros -p near-flow -p near-flow-ext-nep -p near-flow-ext-mpc-signer
+          -p cargo-near-flow
+          --features near-flow/tester,near-flow-profile/sandbox
 
   profile:
     name: sandbox tests, gas lockfiles

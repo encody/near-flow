@@ -124,7 +124,7 @@ pub trait NonFungibleTokenApproval {
     ) -> bool;
 }
 
-/// Pages are at most [`MAX_TOKENS`](crate::limits::MAX_TOKENS) long here:
+/// Pages are at most [`MAX_TOKENS`] long here:
 /// ask with a `limit` no larger, and smaller where tokens carry much
 /// metadata, to stay under the calling contract's result cap.
 #[near_flow::ext(ext_nft_enumeration)]

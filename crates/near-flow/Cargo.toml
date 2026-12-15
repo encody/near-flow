@@ -19,6 +19,11 @@ trace = []
 # measured bounds hold for traced deployments.
 profile = ["trace"]
 
+# near-sdk compiles only for Wasm, for tests, or with one of its features;
+# `tester` turns on `unit-testing`, and documents `FlowTester`.
+[package.metadata.docs.rs]
+features = ["tester"]
+
 [dependencies]
 near-flow-gas.workspace = true
 near-flow-macros.workspace = true

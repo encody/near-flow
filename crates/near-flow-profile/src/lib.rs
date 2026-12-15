@@ -98,7 +98,8 @@ pub struct StepGas {
     pub layout: Option<String>,
     /// The step's own receipt: the entry for step 0, else its resume receipt.
     /// Like every receipt's bound, its code only: what creating the receipts
-    /// it creates costs is the protocol's, in [`fees`].
+    /// it creates costs is the protocol's, in
+    /// [`fees`](near_flow_gas::costs::fees).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<u64>,
     /// The finalizer after the resume receipt.
