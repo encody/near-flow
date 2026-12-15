@@ -61,10 +61,8 @@ const FIRST_KEY: &[u8] = b"__nf:in_flight";
 const RECORD_PREFIX: &[u8] = b"__nf:flow:";
 
 /// A flow that is waiting for a call.
-#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
-#[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq,
-)]
+#[near_sdk::near(serializers = [json])]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InFlight {
     pub id: u64,
     /// The flow's method name.

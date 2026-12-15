@@ -8,7 +8,7 @@ use crate::RawResult;
 /// The callee's receipt reverted: none of its changes happened, so
 /// undoing your own effects is always correct. `?` on an awaited call propagates only
 /// this.
-#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[near_sdk::near(serializers = [json])]
 #[derive(
     Clone,
     Copy,
@@ -19,8 +19,6 @@ use crate::RawResult;
     BorshSerialize,
     BorshDeserialize,
     BorshSchema,
-    serde::Serialize,
-    serde::Deserialize,
     borsh_bounded::MaxBorshSize,
 )]
 pub struct Reverted;
@@ -38,18 +36,9 @@ impl std::error::Error for Reverted {}
 /// near-flow ships no `From<Unreadable>` impls: handling it is an explicit
 /// choice.
 #[non_exhaustive]
-#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[near_sdk::near(serializers = [json])]
 #[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    Eq,
-    BorshSerialize,
-    BorshDeserialize,
-    BorshSchema,
-    serde::Serialize,
-    serde::Deserialize,
-    borsh_bounded::MaxBorshSize,
+    Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema, borsh_bounded::MaxBorshSize,
 )]
 pub enum Unreadable {
     /// The bytes did not decode as the expected type. Only their length is

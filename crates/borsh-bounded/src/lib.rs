@@ -312,7 +312,7 @@ macro_rules! bounded {
             }
 
             fn schema_name() -> String {
-                format!("{}_max_{N}", <$inner>::schema_name())
+                <$inner>::schema_name()
             }
 
             fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
@@ -640,10 +640,7 @@ mod tests {
     #[test]
     fn json_schemas_are_the_inner_ones_with_the_capacity() {
         fn schema<T: schemars::JsonSchema>() -> serde_json::Value {
-            // Without the title, the type's name.
-            let mut schema = serde_json::to_value(schemars::schema_for!(T).schema).unwrap();
-            schema.as_object_mut().unwrap().remove("title");
-            schema
+            serde_json::to_value(schemars::schema_for!(T)).unwrap()
         }
         let with_max = |mut inner: serde_json::Value, key: &str| {
             inner[key] = 3.into();

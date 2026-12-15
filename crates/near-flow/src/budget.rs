@@ -29,7 +29,6 @@ thread_local! {
 }
 
 /// The breakdown the last flow entry on this thread recorded, taken.
-#[cfg(feature = "tester")]
 pub(crate) fn take_last() -> Option<Budget> {
     LAST.with(|l| l.borrow_mut().take())
 }
