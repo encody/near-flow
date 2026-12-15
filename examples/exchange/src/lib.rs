@@ -1,10 +1,9 @@
 //! Example: an exchange that holds NEP-141 balances for its users and lets
 //! them withdraw, written with near-flow.
 
-use std::collections::BTreeMap;
-
 use near_flow::prelude::*;
 use near_sdk::json_types::U128;
+use near_sdk::store::LookupMap;
 use near_sdk::{env, near, AccountId, Gas, PanicOnDefault, PromiseOrValue};
 
 // NEP-141's interface, from near-flow-ext-nep: a `#[near_flow::ext]` trait
@@ -46,7 +45,7 @@ impl From<Unreadable> for AuditError {
 #[derive(PanicOnDefault)]
 pub struct Exchange {
     /// (user, token) → amount.
-    balances: BTreeMap<(AccountId, AccountId), u128>,
+    balances: LookupMap<(AccountId, AccountId), u128>,
 }
 
 #[near_flow::flow]
@@ -54,7 +53,7 @@ pub struct Exchange {
 impl Exchange {
     #[init]
     pub fn new() -> Self {
-        Self { balances: BTreeMap::new() }
+        Self { balances: LookupMap::new(b"b") }
     }
 
     /// NEP-141 receiver: credits the sender with the tokens it sent.
