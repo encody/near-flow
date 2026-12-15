@@ -171,7 +171,7 @@ it, past the static gas and fees of the receipts it creates
 the 1.2 Tgas reserved for its own code`: a finalizer directly, a resume step in the next
 resume's first line or, when the flow ends there, in a `__flow_note` receipt, whose gas
 every flow reserves on its ending paths. It catches state, inputs or callees outgrowing
-what was profiled.
+what was profiled: what to do about it is in [production.md](production.md#gas-reports).
 
 ## Unprofiled flows
 

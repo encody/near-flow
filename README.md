@@ -172,6 +172,7 @@ with end-to-end tests in
 - [Guide](docs/guide.md): the full API, and the rules and limitations
 - [Gas](docs/gas.md): budgets, profiling and gas settings
 - [Upgrades](docs/upgrades.md): draining flows and schema versions
+- [Production](docs/production.md): fee changes, gas reports and security considerations
 - [Testing](docs/testing.md): `FlowTester`, sandbox tests, building contracts
 - [How it works](docs/implementation.md), and the design decisions in [`docs/adr`](docs/adr)
 

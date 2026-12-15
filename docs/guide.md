@@ -1,7 +1,8 @@
 # Guide
 
 What you can write in a flow, and the rules it follows. Gas has its own page,
-[gas.md](gas.md), and so do [upgrades](upgrades.md) and [testing](testing.md). The design
+[gas.md](gas.md), and so do [upgrades](upgrades.md), [testing](testing.md) and running a
+contract in [production](production.md). The design
 is in [ADR 0001](adr/0001-near-flow.md); how the macro and runtime work is in
 [implementation.md](implementation.md).
 
