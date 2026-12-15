@@ -14,6 +14,11 @@ env:
   # The flags the sandbox tests build contracts with (docs/testing.md), but
   # for the path remapping: this build checks the lockfiles, not code size.
   WASM_RUSTFLAGS: --cfg near -C link-arg=-s -C target-cpu=mvp
+  # The example contracts, as `cargo build` arguments.
+  EXAMPLES: >-
+    -p near-flow-example-exchange -p near-flow-example-fungible-token
+    -p near-flow-example-swap -p near-flow-example-portfolio -p near-flow-example-probe
+    -p near-flow-example-mock-ft -p near-flow-example-mock-receiver -p near-flow-example-mock-signer
 
 jobs:
   check:
@@ -35,19 +40,15 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features --exclude near-flow-sandbox-tests
         env:
           RUSTDOCFLAGS: -D warnings
+      # What `cargo near build` compiles to generate a contract's ABI: every
+      # type in a contract's interface needs `JsonSchema`.
+      - name: Check the example contracts for their ABI
+        run: cargo check --features near-sdk/__abi-generate $EXAMPLES
       # A wasm build also fails if a flow's flow-gas.lock is missing or stale.
       - name: Build the example contracts for wasm
         run: >
           RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --release --target wasm32-unknown-unknown
-          --target-dir target/ci-wasm
-          -p near-flow-example-exchange
-          -p near-flow-example-fungible-token
-          -p near-flow-example-swap
-          -p near-flow-example-portfolio
-          -p near-flow-example-probe
-          -p near-flow-example-mock-ft
-          -p near-flow-example-mock-receiver
-          -p near-flow-example-mock-signer
+          --target-dir target/ci-wasm $EXAMPLES
 
   profile:
     name: sandbox tests, gas lockfiles

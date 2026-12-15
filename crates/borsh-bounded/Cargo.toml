@@ -10,8 +10,9 @@ keywords = ["borsh", "serialization", "bounded", "near"]
 categories = ["encoding", "data-structures"]
 
 [features]
-# `MaxBorshSize` for near-sdk's types (`AccountId`, `NearToken`, `Gas`, `json_types`).
-near-sdk = ["dep:near-sdk"]
+# `MaxBorshSize` for near-sdk's types (`AccountId`, `NearToken`, `Gas`, `json_types`),
+# and, outside Wasm, `JsonSchema` for the bounded types, which NEAR's ABI needs.
+near-sdk = ["dep:near-sdk", "dep:schemars"]
 # `BorshSchema` for the bounded types, as their inner collections'.
 schema = ["borsh/unstable__schema"]
 
@@ -20,6 +21,10 @@ borsh = { version = "1.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 borsh-bounded-derive = { path = "../borsh-bounded-derive", version = "=0.1.0" }
 near-sdk = { workspace = true, optional = true }
+
+# The version near-sdk's `abi` feature uses.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+schemars = { version = "0.8.22", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
