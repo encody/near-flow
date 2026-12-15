@@ -169,7 +169,7 @@ struct Pass {
 /// run may have stopped before an item's worst path, so then bounds only
 /// rise.
 fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
-    let out = fresh_out(meta, "near-flow-profile", "observations.jsonl")?;
+    let out = fresh_out(meta, "near-flow-profile", "observations")?;
 
     let status = cargo()
         .arg("test")
@@ -312,12 +312,13 @@ fn check_wasm(wasm: &[PathBuf]) -> Result<(), String> {
     ))
 }
 
-/// A file for the tests to write to, `<target>/<dir>/<file>`, without what
-/// an earlier run wrote.
-fn fresh_out(meta: &Metadata, dir: &str, file: &str) -> Result<PathBuf, String> {
+/// A file for the tests to write to, `<target>/<dir>/<stem>-<pid>.jsonl`,
+/// without what an earlier run wrote. The process id keeps runs that share a
+/// target dir from reading each other's lines.
+fn fresh_out(meta: &Metadata, dir: &str, stem: &str) -> Result<PathBuf, String> {
     let dir = meta.target_directory.join(dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let out = dir.join(file);
+    let out = dir.join(format!("{stem}-{}.jsonl", std::process::id()));
     match std::fs::remove_file(&out) {
         Ok(()) => Ok(out),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(out),
@@ -333,7 +334,7 @@ fn largest(runs: &[near_flow_gas::budget::Budget]) -> &near_flow_gas::budget::Bu
 /// `cargo near-flow budget`.
 fn budget(args: BudgetArgs) -> Result<(), String> {
     use near_flow_gas::budget::{tgas_thousandths, Budget, OUT_ENV};
-    let out = fresh_out(&metadata()?, "near-flow-budget", "budgets.jsonl")?;
+    let out = fresh_out(&metadata()?, "near-flow-budget", "budgets")?;
     let mut test = cargo();
     test.arg("test");
     if let Some(package) = &args.package {
