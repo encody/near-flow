@@ -169,12 +169,13 @@ struct Pass {
 /// run may have stopped before an item's worst path, so then bounds only
 /// rise.
 fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
-    let out = fresh_out(meta, "near-flow-profile", "observations")?;
+    let file = fresh_out(meta, "near-flow-profile", "observations")?;
+    let out = &file.0;
 
     let status = cargo()
         .arg("test")
         .args(&args.test_args)
-        .env(OUT_ENV, &out)
+        .env(OUT_ENV, out)
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
     let tests_ok = status.success();
@@ -182,7 +183,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         return Err("`cargo test` failed".to_owned());
     }
 
-    let observations = near_flow_profile::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let observations = near_flow_profile::read(out).map_err(|e| format!("{}: {e}", out.display()))?;
     if observations.is_empty() {
         if !tests_ok {
             return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
@@ -315,14 +316,24 @@ fn check_wasm(wasm: &[PathBuf]) -> Result<(), String> {
 /// A file for the tests to write to, `<target>/<dir>/<stem>-<pid>.jsonl`,
 /// without what an earlier run wrote. The process id keeps runs that share a
 /// target dir from reading each other's lines.
-fn fresh_out(meta: &Metadata, dir: &str, stem: &str) -> Result<PathBuf, String> {
+fn fresh_out(meta: &Metadata, dir: &str, stem: &str) -> Result<RunFile, String> {
     let dir = meta.target_directory.join(dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let out = dir.join(format!("{stem}-{}.jsonl", std::process::id()));
     match std::fs::remove_file(&out) {
-        Ok(()) => Ok(out),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(out),
+        Ok(()) => Ok(RunFile(out)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RunFile(out)),
         Err(e) => Err(format!("{}: {e}", out.display())),
+    }
+}
+
+/// One run's file, removed when the run is done with it, so that runs don't
+/// leave one file each behind in the target dir.
+struct RunFile(PathBuf);
+
+impl Drop for RunFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -334,7 +345,8 @@ fn largest(runs: &[near_flow_gas::budget::Budget]) -> &near_flow_gas::budget::Bu
 /// `cargo near-flow budget`.
 fn budget(args: BudgetArgs) -> Result<(), String> {
     use near_flow_gas::budget::{tgas_thousandths, Budget, OUT_ENV};
-    let out = fresh_out(&metadata()?, "near-flow-budget", "budgets")?;
+    let file = fresh_out(&metadata()?, "near-flow-budget", "budgets")?;
+    let out = &file.0;
     let mut test = cargo();
     test.arg("test");
     if let Some(package) = &args.package {
@@ -343,7 +355,7 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
     // The report goes to stdout; the tests' output to stderr.
     let status = test
         .args(&args.test_args)
-        .env(OUT_ENV, &out)
+        .env(OUT_ENV, out)
         .stdout(std::io::stderr())
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
@@ -351,7 +363,7 @@ fn budget(args: BudgetArgs) -> Result<(), String> {
     let failed = "`cargo test` failed; the budgets shown are from the tests that ran";
 
     let recorded: Vec<Budget> =
-        near_flow_profile::read_lines(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        near_flow_profile::read_lines(out).map_err(|e| format!("{}: {e}", out.display()))?;
     // Each flow's runs.
     let mut flows: BTreeMap<(String, String), Vec<Budget>> = BTreeMap::new();
     for b in recorded {
