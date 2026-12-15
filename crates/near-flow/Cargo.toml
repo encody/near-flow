@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["near", "smart-contracts", "async", "cross-contract", "blockchain"]
+categories = ["cryptography::cryptocurrencies", "asynchronous"]
 
 [features]
 # `FlowTester`, for off-chain tests. Enable it in `[dev-dependencies]`.

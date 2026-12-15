@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["near", "gas", "profiling", "cargo-subcommand"]
+categories = ["cryptography::cryptocurrencies", "development-tools::cargo-plugins"]
 
 [dependencies]
 near-flow-gas.workspace = true

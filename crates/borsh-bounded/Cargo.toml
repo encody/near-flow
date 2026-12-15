@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["borsh", "serialization", "bounded", "near"]
+categories = ["encoding", "data-structures"]
 
 [features]
 # `MaxBorshSize` for near-sdk's types (`AccountId`, `NearToken`, `Gas`, `json_types`).

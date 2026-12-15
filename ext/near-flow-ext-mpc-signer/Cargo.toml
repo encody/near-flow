@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+keywords = ["near", "mpc", "chain-signatures", "smart-contracts"]
+categories = ["cryptography::cryptocurrencies"]
 
 # near-sdk compiles only for Wasm, for tests, or with one of its features:
 # near-flow's `tester` turns on `unit-testing`.
