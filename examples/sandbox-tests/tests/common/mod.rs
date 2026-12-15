@@ -2,7 +2,7 @@
 //! fixed names, and recording gas for `cargo near-flow profile`.
 #![allow(dead_code)] // each test binary uses some of these
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -25,10 +25,11 @@ pub fn wasm(package: &str) -> Vec<u8> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let profiling = near_flow_profile::profiling();
         let target = root.join(if profiling { "target/sandbox-wasm-profile" } else { "target/sandbox-wasm" });
+        let rustflags = rustflags(&root).join("\x1f");
         let build = |packages: &[&str], features: Option<&str>| {
             let mut cmd = Command::new(env!("CARGO"));
             cmd.current_dir(&root)
-                .env("RUSTFLAGS", "--cfg near -C link-arg=-s -C target-cpu=mvp")
+                .env("CARGO_ENCODED_RUSTFLAGS", &rustflags)
                 .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
                 .arg("--target-dir")
                 .arg(&target);
@@ -64,6 +65,35 @@ pub fn wasm(package: &str) -> Vec<u8> {
     });
     near_flow_profile::record_code(package, &wasm);
     wasm
+}
+
+/// The flags the contracts are built with: `--cfg near` and MVP Wasm for
+/// the NEAR VM, and stable source paths. Panic locations embed the paths of
+/// dependencies and the standard library, so the Wasm's size, which
+/// flow-gas.lock records, would otherwise depend on where the Cargo home and
+/// the toolchain live. The standard library's source is at
+/// `/rustc/<commit hash>` in the toolchain, or in the sysroot when `rust-src`
+/// is installed: both end up as the former.
+fn rustflags(root: &Path) -> Vec<String> {
+    let bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = |arg: &str| {
+        let out = Command::new(&bin).current_dir(root).arg(arg).output().expect("rustc");
+        assert!(out.status.success(), "rustc {arg} failed");
+        String::from_utf8(out.stdout).expect("rustc's output is UTF-8")
+    };
+    let sysroot = PathBuf::from(rustc("--print=sysroot").trim());
+    let version = rustc("-vV");
+    let commit = version.lines().find_map(|l| l.strip_prefix("commit-hash: ")).expect("rustc's commit hash");
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        .expect("CARGO_HOME or HOME");
+    let remap = |from: &Path, to: &str| format!("--remap-path-prefix={}={to}", from.display());
+    let mut flags: Vec<String> =
+        ["--cfg", "near", "-C", "link-arg=-s", "-C", "target-cpu=mvp"].map(String::from).into();
+    flags.push(remap(&cargo_home, "/cargo"));
+    flags.push(remap(&sysroot.join("lib/rustlib/src/rust"), &format!("/rustc/{commit}")));
+    flags
 }
 
 /// An account at a fixed name under the sandbox's root account. Random

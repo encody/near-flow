@@ -1,0 +1,8 @@
+# The Rust version every build uses, CI's included. It must match
+# `rust-version` in the root Cargo.toml. The profiled Wasm's size depends on
+# it, and each example's flow-gas.lock records that size: bumping this is a
+# deliberate PR that also profiles the lockfiles again (docs/testing.md).
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
