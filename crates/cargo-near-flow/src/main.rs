@@ -398,7 +398,13 @@ fn wasm_violations(meta: &Metadata, wasm: &[PathBuf]) -> Result<Vec<String>, Str
         let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
         let bytes = std::fs::metadata(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?.len();
         let lock = Lockfile::load(&path, false)?.lockfile().unwrap_or_else(Lockfile::new);
-        violations.extend(lock.code_violation(bytes).map(|v| format!("{}: {v}", package.name)));
+        match lock.code_violation(bytes) {
+            Some(violation) => violations.push(format!("{}: {violation}", package.name)),
+            None => {
+                let profiled = lock.code_size.expect("a lockfile with no size is a violation");
+                println!("{}: {bytes} bytes, within the {profiled} bytes profiled", wasm.display());
+            }
+        }
     }
     Ok(violations)
 }
