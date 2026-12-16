@@ -85,8 +85,8 @@ finalizer or call the flow creates, or if a step changed since it was profiled: 
 would only be guesses. Moving a flow
 within its file doesn't count as a change. Native builds (unit tests) get a warning instead
 and use near-flow's defaults. The lockfile also records the cargo-near that built the
-profiled Wasm (`cargo_near_version`), since another version can build other bytes: before
-running the tests, `--check` fails if another one is installed. `--check` writes nothing and
+profiled Wasm (`cargo_near_version`), since another version can build other bytes: `--check`
+fails first, even if the tests fail, when another one is installed. `--check` writes nothing and
 fails if a
 measurement exceeds its bound or a gas setting does, or if the profiled Wasm is larger than
 `code_size`, for CI. A lockfile of another

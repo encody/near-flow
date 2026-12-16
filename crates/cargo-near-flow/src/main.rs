@@ -69,12 +69,12 @@ struct BudgetArgs {
 
 #[derive(clap::Args)]
 struct Args {
-    /// Don't write: fail if a lockfile was profiled with another cargo-near
-    /// than the installed one (before running the tests), if any observation
-    /// exceeds its locked bound or has none, if the profiled Wasm is larger
-    /// than the recorded one, if a gas setting is above its bound or an exact
-    /// setting no longer equals it, or if a setting is below the gas used
-    /// (for CI).
+    /// Don't write: fail if a measured contract's lockfile was profiled with
+    /// another cargo-near than the installed one (even if the tests fail), if
+    /// any observation exceeds its locked bound or has none, if the profiled
+    /// Wasm is larger than the recorded one, if a gas setting is above its
+    /// bound or an exact setting no longer equals it, or if a setting is below
+    /// the gas used (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
@@ -145,13 +145,18 @@ fn installed_cargo_near() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Fails if a lockfile was profiled with another cargo-near than the
-/// installed one: another version can build other bytes, so other sizes
-/// and gas, and comparing them would only report those differences. Checked
-/// before the tests run, which that difference can fail too.
-fn check_cargo_near(meta: &Metadata, installed: &str) -> Result<(), String> {
+/// Fails if a measured contract's lockfile was profiled with another
+/// cargo-near than the installed one: another version can build other
+/// bytes, so other sizes and gas, and comparing them would only report
+/// those differences.
+fn check_cargo_near<'a>(
+    meta: &Metadata,
+    packages: impl IntoIterator<Item = &'a str>,
+    installed: &str,
+) -> Result<(), String> {
     let mut mismatches = Vec::new();
-    for package in &meta.packages {
+    for name in packages.into_iter().collect::<std::collections::BTreeSet<_>>() {
+        let Some(package) = meta.packages.iter().find(|p| p.name == name) else { continue };
         let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
         let Some(lock) = Lockfile::load(&path, false)?.lockfile() else { continue };
         let recorded = lock.cargo_near_version.as_deref().unwrap_or("no version");
@@ -172,9 +177,6 @@ fn check_cargo_near(meta: &Metadata, installed: &str) -> Result<(), String> {
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
     let cargo_near = installed_cargo_near()?;
-    if args.check {
-        check_cargo_near(&meta, &cargo_near)?;
-    }
     for pass in 1..=MAX_PASSES {
         let Pass { tests_ok, changed, created } = profile_pass(&args, &meta, &cargo_near)?;
         if tests_ok || args.check {
@@ -233,11 +235,15 @@ fn profile_pass(args: &Args, meta: &Metadata, cargo_near: &str) -> Result<Pass, 
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
     let tests_ok = status.success();
-    if !tests_ok && args.check {
-        return Err("`cargo test` failed".to_owned());
-    }
 
     let observations = near_flow_profile::read(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if args.check {
+        // Before the tests' outcome: another cargo-near can fail them too.
+        check_cargo_near(meta, observations.iter().map(|o| o.package.as_str()), cargo_near)?;
+        if !tests_ok {
+            return Err("`cargo test` failed".to_owned());
+        }
+    }
     if observations.is_empty() {
         if !tests_ok {
             return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
@@ -295,8 +301,9 @@ fn profile_pass(args: &Args, meta: &Metadata, cargo_near: &str) -> Result<Pass, 
         let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
         let min = (args.min_margin * TGAS).round() as u64;
         let margin = Margin { percent: args.margin, min };
-        lock.cargo_near_version = Some(cargo_near.to_owned());
         if tests_ok {
+            // Only bounds measured again hold for the installed cargo-near.
+            lock.cargo_near_version = Some(cargo_near.to_owned());
             lock.apply(&observations, margin);
         } else {
             lock.raise(&observations, margin);
