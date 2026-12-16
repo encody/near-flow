@@ -3,14 +3,14 @@
 
 version = 5
 code_size = 331148
-cargo_near_version = "0.24.0"
+cargo_near_version = "cargo-near-near 0.24.0"
 note = 716615579157
 reject = 723598496787
 wrap = 721611828621
 
 [flows.balances_at_once.steps.0]
 layout = "11718d5e5c990e0b"
-receipt = 2008990566198
+receipt = 2009101144605
 
 [flows.balances_at_once.steps.1]
 layout = "d5396058cc29c716"
@@ -30,7 +30,7 @@ calls = [487143085611]
 
 [flows.balances_in_turn.steps.0]
 layout = "4c6e0d35e40b37e5"
-receipt = 1871206401752
+receipt = 1871372269361
 
 [flows.balances_in_turn.steps.2]
 layout = "2f02de331c316a03"
@@ -40,7 +40,7 @@ calls = [493609274594]
 
 [flows.read_then_forward.steps.0]
 layout = "9b4eacd66a07053d"
-receipt = 1831519792559
+receipt = 1831243346543
 
 [flows.read_then_forward.steps.1]
 layout = "1ecc1a69048620bc"
@@ -51,7 +51,7 @@ forward = 493609274594
 
 [flows.reported_failure.steps.0]
 layout = "50be6eae6d97fed2"
-receipt = 1818695061980
+receipt = 1818750351183
 
 [flows.reported_failure.steps.1]
 layout = "0411e85ccae4dcd2"
@@ -61,7 +61,7 @@ calls = [481969207433]
 
 [flows.reported_forward.steps.0]
 layout = "c79240eafb6bbb2e"
-receipt = 1827105606666
+receipt = 1827243829674
 
 [flows.reported_forward.steps.1]
 layout = "17c337f45257fa7b"
@@ -72,7 +72,7 @@ forward = 715956572019
 
 [flows.reported_reads.steps.0]
 layout = "9d6eecf88f66e1a2"
-receipt = 1788841754621
+receipt = 1788510019402
 
 [flows.reported_reads.steps.1]
 layout = "4ea3f76f55eb3694"
@@ -88,7 +88,7 @@ calls = [481969207433]
 
 [flows.reserve_and_check.steps.0]
 layout = "f8db615033c8effe"
-receipt = 1830868370687
+receipt = 1830813081484
 
 [flows.reserve_and_check.steps.1]
 layout = "ae3df2f346918d74"
@@ -98,7 +98,7 @@ calls = [487275134882]
 
 [flows.sign_hash.steps.0]
 layout = "8bd5e359f49d3044"
-receipt = 1907101782274
+receipt = 1906770047055
 
 [flows.sign_hash.steps.1]
 layout = "529500e2cdeabcaf"
@@ -108,7 +108,7 @@ calls = [15000000000000]
 
 [flows.three_reads.steps.0]
 layout = "cb873efba019f1f2"
-receipt = 1831492485515
+receipt = 1831547774718
 
 [flows.three_reads.steps.1]
 layout = "1b3c892038b8953c"

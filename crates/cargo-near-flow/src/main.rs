@@ -69,11 +69,12 @@ struct BudgetArgs {
 
 #[derive(clap::Args)]
 struct Args {
-    /// Don't write: fail if the installed cargo-near isn't the version the
-    /// lockfile was profiled with, if any observation exceeds its locked
-    /// bound or has none, if the profiled Wasm is larger than the recorded
-    /// one, if a gas setting is above its bound or an exact setting no longer
-    /// equals it, or if a setting is below the gas used (for CI).
+    /// Don't write: fail if a lockfile was profiled with another cargo-near
+    /// than the installed one (before running the tests), if any observation
+    /// exceeds its locked bound or has none, if the profiled Wasm is larger
+    /// than the recorded one, if a gas setting is above its bound or an exact
+    /// setting no longer equals it, or if a setting is below the gas used
+    /// (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
@@ -127,10 +128,55 @@ fn metadata() -> Result<Metadata, String> {
 /// the lockfile records it.
 const MAX_PASSES: usize = 3;
 
+/// The installed cargo-near, as `cargo near --version` gives it: the one
+/// the sandbox tests build with, so the one whose Wasm is profiled.
+fn installed_cargo_near() -> Result<String, String> {
+    let out = cargo()
+        .args(["near", "--version"])
+        .output()
+        .map_err(|e| format!("running `cargo near --version`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`cargo near --version` failed; the sandbox tests build contracts with cargo-near \
+             (https://github.com/near/cargo-near#installation):\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Fails if a lockfile was profiled with another cargo-near than the
+/// installed one: another version can build other bytes, so other sizes
+/// and gas, and comparing them would only report those differences. Checked
+/// before the tests run, which that difference can fail too.
+fn check_cargo_near(meta: &Metadata, installed: &str) -> Result<(), String> {
+    let mut mismatches = Vec::new();
+    for package in &meta.packages {
+        let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
+        let Some(lock) = Lockfile::load(&path, false)?.lockfile() else { continue };
+        let recorded = lock.cargo_near_version.as_deref().unwrap_or("no version");
+        if recorded != installed {
+            mismatches.push(format!("{}: {recorded}", path.display()));
+        }
+    }
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{installed} is installed, but these were profiled with another cargo-near: install that one, or \
+         rerun without `--check` to profile with this one:\n  {}",
+        mismatches.join("\n  ")
+    ))
+}
+
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
+    let cargo_near = installed_cargo_near()?;
+    if args.check {
+        check_cargo_near(&meta, &cargo_near)?;
+    }
     for pass in 1..=MAX_PASSES {
-        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta)?;
+        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta, &cargo_near)?;
         if tests_ok || args.check {
             return Ok(());
         }
@@ -176,7 +222,7 @@ struct Pass {
 /// a failed receipt's logs still say what its settings asked for. A failed
 /// run may have stopped before an item's worst path, so then bounds only
 /// rise.
-fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
+fn profile_pass(args: &Args, meta: &Metadata, cargo_near: &str) -> Result<Pass, String> {
     let file = fresh_out(meta, "near-flow-profile", "observations")?;
     let out = &file.0;
 
@@ -206,7 +252,6 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
     }
 
     let mut violations = Vec::new();
-    let mut cargo_near_mismatches = Vec::new();
     let mut defaults_exceeded = Vec::new();
     let mut changed = false;
     let mut created_any = Vec::new();
@@ -229,15 +274,6 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         {
             continue;
         }
-        // Wasm another cargo-near built has its own size and gas:
-        // comparing them with the lockfile's says nothing.
-        if args.check {
-            let mismatch = existing.as_ref().and_then(|lock| lock.cargo_near_mismatch(&observations));
-            if let Some(mismatch) = mismatch {
-                cargo_near_mismatches.push(format!("{package}: {mismatch}"));
-                continue;
-            }
-        }
         defaults_exceeded.extend(
             near_flow_profile::defaults_exceeded(&observations)
                 .into_iter()
@@ -259,6 +295,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         let mut lock = existing.clone().unwrap_or_else(Lockfile::new);
         let min = (args.min_margin * TGAS).round() as u64;
         let margin = Margin { percent: args.margin, min };
+        lock.cargo_near_version = Some(cargo_near.to_owned());
         if tests_ok {
             lock.apply(&observations, margin);
         } else {
@@ -279,14 +316,6 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         }
     }
 
-    if !cargo_near_mismatches.is_empty() {
-        return Err(format!(
-            "the installed cargo-near isn't the one {FILE_NAME} was profiled with, and another can build \
-             other Wasm, so sizes and gas aren't compared: install the version {FILE_NAME} records, or rerun \
-             without `--check` to profile with this one:\n  {}",
-            cargo_near_mismatches.join("\n  ")
-        ));
-    }
     // near-flow's own defaults are wrong, whatever the contract does.
     if !defaults_exceeded.is_empty() {
         return Err(format!(

@@ -273,12 +273,11 @@ fn rustflags(dir: &Path) -> Vec<String> {
     ]
 }
 
-/// Records the size of a contract's Wasm as it is deployed, and the
-/// cargo-near that built it. Does nothing when not profiling.
+/// Records the size of a contract's Wasm as it is deployed. Does nothing
+/// when not profiling.
 fn record_code(package: &str, wasm: &[u8]) {
     let Some(path) = std::env::var_os(OUT_ENV) else { return };
     let o = Observation {
-        cargo_near_version: Some(cargo_near_version().to_owned()),
         package: package.to_owned(),
         flow: String::new(),
         step: 0,
@@ -291,29 +290,6 @@ fn record_code(package: &str, wasm: &[u8]) {
         settings_unknown: false,
     };
     append(Path::new(&path), &[o]).expect("near-flow-profile: writing observations");
-}
-
-/// The installed cargo-near's version, as `cargo near --version` gives it
-/// (`cargo-near-near 0.24.0`): the `cargo near` that
-/// [`cargo_near_build::build_with_cli`] runs. Asked once per process.
-fn cargo_near_version() -> &'static str {
-    static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION.get_or_init(|| {
-        let out = Command::new("cargo")
-            .args(["near", "--version"])
-            .output()
-            .unwrap_or_else(|e| panic!("near-flow-profile: running `cargo near --version`: {e}"));
-        assert!(
-            out.status.success(),
-            "near-flow-profile: `cargo near --version` failed (is cargo-near installed?): {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        let version = text.split_whitespace().nth(1);
-        version
-            .unwrap_or_else(|| panic!("near-flow-profile: `cargo near --version` printed {text:?}"))
-            .to_owned()
-    })
 }
 
 /// Appends the observations of every transaction the node ran, in order.

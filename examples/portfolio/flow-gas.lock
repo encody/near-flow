@@ -3,11 +3,11 @@
 
 version = 5
 code_size = 168660
-cargo_near_version = "0.24.0"
+cargo_near_version = "cargo-near-near 0.24.0"
 
 [flows.holdings.steps.0]
 layout = "edf7cbbec16ba7ae"
-receipt = 2196623545668
+receipt = 2196402388856
 
 [flows.holdings.steps.1]
 layout = "99506258e33bc85d"
