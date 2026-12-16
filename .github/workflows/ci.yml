@@ -45,6 +45,19 @@ jobs:
       # type in a contract's interface needs `JsonSchema`.
       - name: Check the example contracts for their ABI
         run: cargo check --features near-sdk/__abi-generate $EXAMPLES
+      # What `cargo publish` checks: each published crate packaged on its own,
+      # its dependencies from the other packages, and the package built.
+      # near-sdk refuses a native build unless one of its features, such as
+      # `unit-testing`, is on (in the workspace, dev-dependencies turn it on),
+      # so the crates using it are built for wasm, as `cargo publish --target
+      # wasm32-unknown-unknown` must build them.
+      - name: Package the published crates
+        run: |
+          cargo package -p borsh-bounded-derive -p borsh-bounded -p near-flow-gas -p near-flow-profile \
+            -p near-flow-macros -p cargo-near-flow
+          cargo package --target wasm32-unknown-unknown -p borsh-bounded-derive -p borsh-bounded \
+            -p near-flow-gas -p near-flow-profile -p near-flow-macros -p near-flow -p near-flow-ext-nep \
+            -p near-flow-ext-mpc-signer
       # A wasm build also fails if a flow's flow-gas.lock is missing or stale.
       - name: Build the example contracts for wasm
         run: >
