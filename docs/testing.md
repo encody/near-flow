@@ -45,7 +45,7 @@ The sandbox node raises its open-file limit to 65535 at startup and fails if the
 environment's hard limit is lower.
 
 They also feed the gas profiler. Each `flow-gas.lock` records its contract's Wasm size and
-the cargo-near that built it (`profile --check` fails on another), so the build is
+the cargo-near and rustc that built it (`profile --check` fails on others), so the build is
 reproducible: `rust-toolchain.toml` pins the Rust version, CI pins
 cargo-near's, and `near_flow_profile::sandbox` adds `--remap-path-prefix` for the Cargo
 home and the toolchain's standard library source, whose paths panic messages embed. To re-measure this repository's lockfiles:

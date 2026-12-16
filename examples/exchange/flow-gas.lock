@@ -4,11 +4,12 @@
 version = 5
 code_size = 215684
 cargo_near_version = "cargo-near-near 0.24.0"
+rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
 reject = 569268487182
 
 [flows.audit.steps.0]
 layout = "b2706d3757dc9ea0"
-receipt = 1736225531788
+receipt = 1736142597983
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
@@ -18,12 +19,12 @@ calls = [493711535780, 482115897443]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1045311970698
+receipt = 1044335312223
 forward = 490210728542
 
 [flows.holdings_untyped.steps.0]
 layout = "d07a4b07dea623bb"
-receipt = 1683760967594
+receipt = 1683650389187
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
@@ -34,7 +35,7 @@ prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "a68d484524dd6bc1"
-receipt = 1923691412547
+receipt = 1923774346352
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
@@ -44,7 +45,7 @@ calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "fc2e7a69d6337214"
-receipt = 1724124253187
+receipt = 1724697004410
 
 [flows.withdraw_checked.steps.1]
 layout = "2ac711cf27516f5f"
