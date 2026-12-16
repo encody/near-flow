@@ -7,7 +7,7 @@
 //!   profile`, it turns the receipts of contracts built with near-flow's
 //!   `profile` feature into [`Observation`]s.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "flow-gas.lock";
 
 /// Lockfile format version.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
@@ -73,6 +73,11 @@ pub struct Lockfile {
     /// per byte, so a release build larger than this can exceed the bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_size: Option<u64>,
+    /// The version of cargo-near that built the profiled Wasm. Another
+    /// version can build other bytes, so `code_size` and the bounds hold for
+    /// this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_near_version: Option<String>,
     /// The contract-wide receipts every flow can create: `__flow_note`,
     /// `__flow_reject` and `__flow_wrap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,6 +301,11 @@ impl Lockfile {
         if let Some(size) = code_size(observations) {
             self.code_size = Some(if raise_only { self.code_size.unwrap_or(0).max(size) } else { size });
         }
+        // One run builds with one cargo-near. Were it two, `--check` names
+        // both.
+        if let Some(version) = cargo_near_versions(observations).last() {
+            self.cargo_near_version = Some((*version).to_owned());
+        }
         for o in observations {
             let Some(layout) = &o.layout else { continue };
             let step =
@@ -359,6 +369,23 @@ impl Lockfile {
             )),
             None => Some(format!("{FILE_NAME} records no profiled Wasm size")),
         }
+    }
+
+    /// Why the observations can't be compared with this lockfile, if the
+    /// observed Wasm was built by another cargo-near than the one it
+    /// records: another version can build other bytes, so another size and
+    /// other gas.
+    pub fn cargo_near_mismatch(&self, observations: &[Observation]) -> Option<String> {
+        let recorded = self.cargo_near_version.as_deref()?;
+        let installed = cargo_near_versions(observations);
+        if installed.iter().all(|&v| v == recorded) {
+            return None;
+        }
+        let installed = Vec::from_iter(installed).join(" and ");
+        Some(format!(
+            "the profiled Wasm was built by cargo-near {installed}, but {FILE_NAME} was profiled with cargo-near \
+             {recorded}"
+        ))
     }
 
     /// Observations above their locked bound, or with no bound at all. A
@@ -467,6 +494,15 @@ pub fn defaults_exceeded(observations: &[Observation]) -> Vec<String> {
         .collect()
 }
 
+/// The cargo-near versions that built the observed Wasm.
+fn cargo_near_versions(observations: &[Observation]) -> BTreeSet<&str> {
+    observations
+        .iter()
+        .filter(|o| o.measured == Measured::Code)
+        .filter_map(|o| o.cargo_near_version.as_deref())
+        .collect()
+}
+
 /// The largest Wasm the observations loaded, in bytes.
 fn code_size(observations: &[Observation]) -> Option<u64> {
     observations.iter().filter(|o| o.measured == Measured::Code).map(|o| o.gas).max()
@@ -563,6 +599,10 @@ pub struct Observation {
     /// The step's layout hash (on [`Measured::Receipt`] only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
+    /// The version of cargo-near that built the Wasm (on [`Measured::Code`]
+    /// only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_near_version: Option<String>,
     /// The gas its settings asked for, if any: a floor or an exact setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setting: Option<u64>,
@@ -738,6 +778,7 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                 measured,
                 gas,
                 layout: None,
+                cargo_near_version: None,
                 setting: None,
                 exact: false,
                 prebuilt: false,
@@ -880,6 +921,7 @@ mod tests {
             measured,
             gas,
             layout: None,
+            cargo_near_version: None,
             setting: None,
             exact: false,
             prebuilt: false,
@@ -1201,6 +1243,30 @@ mod tests {
         assert!(lock.flows.is_empty());
         assert_eq!(lock.code_violation(1000), None);
         assert!(lock.code_violation(1001).unwrap().contains("larger than the 1000 bytes profiled"));
+    }
+
+    /// Profiling records the cargo-near that built the Wasm; `--check`
+    /// names both versions when another one did.
+    #[test]
+    fn the_cargo_near_version_is_recorded_and_checked() {
+        let code = |version: &str| Observation {
+            cargo_near_version: Some(version.to_owned()),
+            ..obs("", 0, Measured::Code, 1000)
+        };
+        let mut lock = Lockfile::new();
+        lock.apply(&[code("0.24.0")], Margin { percent: 0, min: 0 });
+        assert_eq!(lock.cargo_near_version.as_deref(), Some("0.24.0"));
+        assert!(lock.render().contains("cargo_near_version = \"0.24.0\""));
+        assert_eq!(Lockfile::parse(&lock.render()).unwrap(), lock);
+        assert_eq!(lock.cargo_near_mismatch(&[code("0.24.0")]), None);
+        assert_eq!(lock.cargo_near_mismatch(&[obs("f", 1, Measured::Receipt, 1)]), None, "no Wasm built");
+        assert_eq!(
+            lock.cargo_near_mismatch(&[code("0.25.0")]).as_deref(),
+            Some("the profiled Wasm was built by cargo-near 0.25.0, but flow-gas.lock was profiled with cargo-near 0.24.0")
+        );
+        let both = lock.cargo_near_mismatch(&[code("0.24.0"), code("0.25.0")]).unwrap();
+        assert!(both.contains("cargo-near 0.24.0 and 0.25.0"), "{both}");
+        assert_eq!(Lockfile::new().cargo_near_mismatch(&[code("0.25.0")]), None, "none recorded");
     }
 
     /// `--check` fails on a profiled Wasm larger than `code_size`, which

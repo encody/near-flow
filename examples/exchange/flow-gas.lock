@@ -1,13 +1,14 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 4
+version = 5
 code_size = 215684
+cargo_near_version = "0.24.0"
 reject = 569268487182
 
 [flows.audit.steps.0]
 layout = "b2706d3757dc9ea0"
-receipt = 1736253176390
+receipt = 1736280820991
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
@@ -17,12 +18,12 @@ calls = [493711535780, 482115897443]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1045012487514
+receipt = 1045127673354
 forward = 490210728542
 
 [flows.holdings_untyped.steps.0]
 layout = "d07a4b07dea623bb"
-receipt = 1683788612195
+receipt = 1683733322992
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
@@ -33,7 +34,7 @@ prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "a68d484524dd6bc1"
-receipt = 1923359677328
+receipt = 1923746701750
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
@@ -43,7 +44,7 @@ calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "fc2e7a69d6337214"
-receipt = 1724531136801
+receipt = 1724697004410
 
 [flows.withdraw_checked.steps.1]
 layout = "2ac711cf27516f5f"

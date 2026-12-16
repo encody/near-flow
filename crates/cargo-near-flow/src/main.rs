@@ -69,10 +69,11 @@ struct BudgetArgs {
 
 #[derive(clap::Args)]
 struct Args {
-    /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none, if the profiled Wasm is larger than the recorded one, if a gas
-    /// setting is above its bound or an exact setting no longer equals it, or
-    /// if a setting is below the gas used (for CI).
+    /// Don't write: fail if the installed cargo-near isn't the version the
+    /// lockfile was profiled with, if any observation exceeds its locked
+    /// bound or has none, if the profiled Wasm is larger than the recorded
+    /// one, if a gas setting is above its bound or an exact setting no longer
+    /// equals it, or if a setting is below the gas used (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
@@ -205,6 +206,7 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
     }
 
     let mut violations = Vec::new();
+    let mut cargo_near_mismatches = Vec::new();
     let mut defaults_exceeded = Vec::new();
     let mut changed = false;
     let mut created_any = Vec::new();
@@ -226,6 +228,15 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         if existing.is_none() && observations.iter().all(|o| o.measured == near_flow_profile::Measured::Code)
         {
             continue;
+        }
+        // Wasm another cargo-near built has its own size and gas:
+        // comparing them with the lockfile's says nothing.
+        if args.check {
+            let mismatch = existing.as_ref().and_then(|lock| lock.cargo_near_mismatch(&observations));
+            if let Some(mismatch) = mismatch {
+                cargo_near_mismatches.push(format!("{package}: {mismatch}"));
+                continue;
+            }
         }
         defaults_exceeded.extend(
             near_flow_profile::defaults_exceeded(&observations)
@@ -268,6 +279,14 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         }
     }
 
+    if !cargo_near_mismatches.is_empty() {
+        return Err(format!(
+            "the installed cargo-near isn't the one {FILE_NAME} was profiled with, and another can build \
+             other Wasm, so sizes and gas aren't compared: install the version {FILE_NAME} records, or rerun \
+             without `--check` to profile with this one:\n  {}",
+            cargo_near_mismatches.join("\n  ")
+        ));
+    }
     // near-flow's own defaults are wrong, whatever the contract does.
     if !defaults_exceeded.is_empty() {
         return Err(format!(

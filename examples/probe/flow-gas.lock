@@ -1,128 +1,129 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 4
-code_size = 331150
-note = 716617757747
-reject = 723600675377
-wrap = 721614007211
+version = 5
+code_size = 331148
+cargo_near_version = "0.24.0"
+note = 716615579157
+reject = 723598496787
+wrap = 721611828621
 
 [flows.balances_at_once.steps.0]
 layout = "11718d5e5c990e0b"
-receipt = 2007752828705
+receipt = 2008990566198
 
 [flows.balances_at_once.steps.1]
 layout = "d5396058cc29c716"
-receipt = 1257558527781
-finalize = 748784018108
+receipt = 1257556349191
+finalize = 748781839518
 calls = [493609274594, 493609274594, 493609274594, 493609274594, 493609274594]
 
 [flows.balances_except.steps.0]
 layout = "30b9cf3d52db984d"
-receipt = 1856756753823
+receipt = 1856920007124
 
 [flows.balances_except.steps.2]
 layout = "426fc281f4e1b14f"
-receipt = 1290254411375
-finalize = 748153651187
+receipt = 1290252232785
+finalize = 748151472597
 calls = [487143085611]
 
 [flows.balances_in_turn.steps.0]
 layout = "4c6e0d35e40b37e5"
-receipt = 1871015503848
+receipt = 1871206401752
 
 [flows.balances_in_turn.steps.2]
 layout = "2f02de331c316a03"
-receipt = 1300818738004
-finalize = 748784018108
+receipt = 1300816559414
+finalize = 748781839518
 calls = [493609274594]
 
 [flows.read_then_forward.steps.0]
 layout = "9b4eacd66a07053d"
-receipt = 1831269506396
+receipt = 1831519792559
 
 [flows.read_then_forward.steps.1]
 layout = "1ecc1a69048620bc"
-receipt = 1385945871486
-finalize = 771953472251
+receipt = 1386280288822
+finalize = 772279151718
 calls = [493609274594]
 forward = 493609274594
 
 [flows.reported_failure.steps.0]
 layout = "50be6eae6d97fed2"
-receipt = 1819139989913
+receipt = 1818695061980
 
 [flows.reported_failure.steps.1]
 layout = "0411e85ccae4dcd2"
-receipt = 1178501352597
-finalize = 833154358037
+receipt = 1178499174007
+finalize = 833152179447
 calls = [481969207433]
 
 [flows.reported_forward.steps.0]
 layout = "c79240eafb6bbb2e"
-receipt = 1827274088584
+receipt = 1827105606666
 
 [flows.reported_forward.steps.1]
 layout = "17c337f45257fa7b"
-receipt = 1253729059287
-finalize = 813452639237
+receipt = 1253726880697
+finalize = 813450460647
 calls = [481969207433]
-forward = 715958750609
+forward = 715956572019
 
 [flows.reported_reads.steps.0]
 layout = "9d6eecf88f66e1a2"
-receipt = 1789010236539
+receipt = 1788841754621
 
 [flows.reported_reads.steps.1]
 layout = "4ea3f76f55eb3694"
-receipt = 1276441249722
-finalize = 809832088910
+receipt = 1276439071132
+finalize = 809829910320
 calls = [481969207433]
 
 [flows.reported_reads.steps.2]
 layout = "3247c0450f2185f1"
-receipt = 1201539899513
-finalize = 759148333616
+receipt = 1201537720923
+finalize = 759146155026
 calls = [481969207433]
 
 [flows.reserve_and_check.steps.0]
 layout = "f8db615033c8effe"
-receipt = 1830373382166
+receipt = 1830868370687
 
 [flows.reserve_and_check.steps.1]
 layout = "ae3df2f346918d74"
-receipt = 1314856162338
-finalize = 1001477368139
+receipt = 1314853983748
+finalize = 1001475189549
 calls = [487275134882]
 
 [flows.sign_hash.steps.0]
 layout = "8bd5e359f49d3044"
-receipt = 1907104396582
+receipt = 1907101782274
 
 [flows.sign_hash.steps.1]
 layout = "529500e2cdeabcaf"
-receipt = 1324837763348
-finalize = 766659117989
+receipt = 1324835584758
+finalize = 766656939399
 calls = [15000000000000]
 
 [flows.three_reads.steps.0]
 layout = "cb873efba019f1f2"
-receipt = 1831578033628
+receipt = 1831492485515
 
 [flows.three_reads.steps.1]
 layout = "1b3c892038b8953c"
-receipt = 1269243933465
-finalize = 745367417063
+receipt = 1269241754875
+finalize = 745365238473
 calls = [493609274594]
 
 [flows.three_reads.steps.2]
 layout = "ed3c17340a08c7e0"
-receipt = 1268522657202
-finalize = 695992591517
+receipt = 1268520478612
+finalize = 695990412927
 calls = [493609274594]
 
 [flows.three_reads.steps.3]
 layout = "8e897ca60542e2e4"
-receipt = 1142668616243
-finalize = 695992591517
+receipt = 1142666437653
+finalize = 695990412927
 calls = [493609274594]
