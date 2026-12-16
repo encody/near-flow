@@ -32,9 +32,9 @@ enum NearFlow {
     /// observed for each flow step, plus a margin, to flow-gas.lock beside each
     /// profiled contract crate's Cargo.toml.
     ///
-    /// Sandbox tests must build their contracts with
-    /// `--features near-flow/profile` when `near_flow_profile::profiling()` is
-    /// true, and pass each transaction result to `near_flow_profile::record`.
+    /// Sandbox tests must run in `near_flow_profile::sandbox` and deploy
+    /// their contracts with its `deploy`, which builds them with near-flow's
+    /// `profile` feature.
     Profile(Args),
     /// Fails if a release Wasm is larger than the one its crate's
     /// flow-gas.lock was profiled with (contract loading is charged per
@@ -136,7 +136,14 @@ fn run(args: Args) -> Result<(), String> {
         if !created.is_empty() {
             // Its builds don't track a lockfile that didn't exist: another
             // pass would run the same code.
-            let clean: Vec<String> = created.iter().map(|p| format!("`cargo clean -p {p}`")).collect();
+            // The sandbox runner builds each contract in its own directory.
+            let clean: Vec<String> = created
+                .iter()
+                .map(|p| {
+                    let sandbox = meta.target_directory.join("near-flow-sandbox").join(p);
+                    format!("`cargo clean -p {p}`, remove {}", sandbox.display())
+                })
+                .collect();
             return Err(format!(
                 "`cargo test` failed, and profiling created {FILE_NAME} for {}: run {}, then profile again",
                 created.join(", "),
@@ -188,9 +195,8 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         if !tests_ok {
             return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
         }
-        return Err("no gas was recorded. Build the contracts under test with \
-                    `--features near-flow/profile` when `near_flow_profile::profiling()` is true, and pass \
-                    every transaction result to `near_flow_profile::record`."
+        return Err("no gas was recorded. Run the sandbox tests in `near_flow_profile::sandbox`, and \
+                    deploy the contracts under test with its `deploy`."
             .to_owned());
     }
     let mut by_package: BTreeMap<&str, Vec<Observation>> = BTreeMap::new();

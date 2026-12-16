@@ -1,6 +1,6 @@
 [package]
 name = "near-flow-profile"
-description = "Gas profiling for near-flow: the flow-gas.lock format and a sandbox-test recorder"
+description = "Gas profiling for near-flow: the flow-gas.lock format and a sandbox-test runner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,18 @@ keywords = ["near", "gas", "profiling", "smart-contracts"]
 categories = ["cryptography::cryptocurrencies", "development-tools::profiling"]
 
 [features]
-# `record`, for sandbox tests built on near-workspaces.
-sandbox = ["dep:near-workspaces", "dep:near-primitives", "dep:near-jsonrpc-primitives", "dep:tokio"]
+# `sandbox`, the runner for sandbox tests built on near-workspaces.
+sandbox = [
+    "dep:near-workspaces",
+    "dep:near-sandbox",
+    "dep:near-primitives",
+    "dep:near-jsonrpc-client",
+    "dep:near-jsonrpc-primitives",
+    "dep:tokio",
+    "dep:futures-util",
+    "dep:cargo-near-build",
+    "dep:cargo_metadata",
+]
 
 [package.metadata.docs.rs]
 features = ["sandbox"]
@@ -22,8 +32,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 near-workspaces = { version = "0.24", default-features = false, features = ["experimental"], optional = true }
+# Starting the node near-workspaces attaches to, with its config.
+near-sandbox = { version = "0.4", optional = true }
 # near-workspaces' RPC types.
 near-primitives = { version = "0.38", optional = true }
+near-jsonrpc-client = { version = "0.23", optional = true }
 near-jsonrpc-primitives = { version = "0.38", optional = true }
 # Backoff between RPC retries; near-workspaces already runs on tokio.
-tokio = { version = "1", features = ["time"], optional = true }
+tokio = { version = "1", features = ["rt", "time"], optional = true }
+# Recording after a test that panicked.
+futures-util = { version = "0.3", optional = true }
+# Running the installed `cargo near build`, without building cargo-near.
+cargo-near-build = { version = "0.11.5", default-features = false, features = ["build_external"], optional = true }
+# Finding the package to build.
+cargo_metadata = { version = "0.21", optional = true }
