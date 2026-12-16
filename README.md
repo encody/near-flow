@@ -137,10 +137,10 @@ cargo near-flow profile --check    # in CI: write nothing, fail if anything outg
 cargo near-flow budget [<flow>]    # what each flow's budget is made of, from your unit tests
 ```
 
-Sandbox tests opt in with two changes: build contracts with `--features near-flow/profile` when
-`near_flow_profile::profiling()`, and pass each transaction result to
-`near_flow_profile::record` ([example](examples/sandbox-tests)). For worst cases tests can't
-reach, use `.reserve_gas(g)` / `.exact_gas(g)`; to opt a flow out, `#[flow(unprofiled)]`.
+Sandbox tests run their bodies in `near_flow_profile::sandbox`, which deploys contracts built
+with the installed [`cargo near`](https://github.com/near/cargo-near#installation) and, when
+profiling, records every receipt the sandbox ran ([example](examples/sandbox-tests)). For worst
+cases tests can't reach, use `.reserve_gas(g)` / `.exact_gas(g)`; to opt a flow out, `#[flow(unprofiled)]`.
 
 ## Crates
 

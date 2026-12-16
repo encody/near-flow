@@ -2,9 +2,10 @@
 //!
 //! * [`Lockfile`]: the `flow-gas.lock` format. `#[near_flow::flow]` reads it
 //!   at compile time; `cargo near-flow profile` writes it.
-//! * [`record`] (feature `sandbox`): called by sandbox tests on each
-//!   transaction result, it turns the receipts of contracts built with
-//!   near-flow's `profile` feature into [`Observation`]s.
+//! * [`sandbox`] (feature `sandbox`): runs a sandbox test, deploying
+//!   contracts built with `cargo near build`. Under `cargo near-flow
+//!   profile`, it turns the receipts of contracts built with near-flow's
+//!   `profile` feature into [`Observation`]s.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -39,14 +40,16 @@ impl Margin {
     }
 }
 
-/// Environment variable naming the file that [`record`] appends
+/// Environment variable naming the file that the [`sandbox`] runner appends
 /// observations to. `cargo near-flow profile` sets it; when it is unset,
-/// [`record`] does nothing.
+/// nothing is recorded.
 pub const OUT_ENV: &str = "NEAR_FLOW_PROFILE";
 
-/// The Cargo feature (on near-flow) that contracts must be built with while
-/// profiling. It implies `trace`, so bounds hold for traced deployments.
-pub const CONTRACT_FEATURE: &str = "near-flow/profile";
+/// The feature of near-flow that contracts must be built with while
+/// profiling (`near-flow/profile`, through whatever name a contract gives
+/// the dependency). It implies `trace`, so bounds hold for traced
+/// deployments.
+pub const CONTRACT_FEATURE: &str = "profile";
 
 /// Prefix of the tag lines near-flow's `profile` feature writes in every
 /// generated receipt.
@@ -818,178 +821,9 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
 use near_flow_gas::costs;
 
 #[cfg(feature = "sandbox")]
-mod rpc {
-    use near_jsonrpc_primitives::types::transactions::TransactionInfo;
-    use near_primitives::types::{BlockReference, Finality};
-    use near_primitives::views::{FinalExecutionOutcomeViewEnum, TxExecutionStatus};
-    use near_workspaces::network::Sandbox;
-    use near_workspaces::Worker;
-
-    /// Fails unless the node charges [`costs::fees`] for the receipts
-    /// near-flow creates and the host functions it prices.
-    pub async fn check_fees(worker: &Worker<Sandbox>) {
-        use crate::costs::fees::*;
-        let config = worker
-            .protocol_config(BlockReference::Finality(Finality::Final))
-            .await
-            .unwrap_or_else(|e| panic!("near-flow-profile: reading the protocol config: {e}"));
-        let mismatch = |what: &str| {
-            format!(
-                "near-flow-profile: the sandbox (protocol version {}) has another {what} than near-flow knows \
-                 (protocol version 88): update `near_flow_gas::costs::fees`",
-                config.protocol_version
-            )
-        };
-        let costs = &config.runtime_config.transaction_costs;
-        macro_rules! fee {
-            ($f:expr) => {
-                [$f.send_sir, $f.send_not_sir, $f.execution].map(|g| g.as_gas())
-            };
-        }
-        for (what, charged, known) in [
-            ("action receipt fee", fee!(costs.action_receipt_creation_config), [ACTION_RECEIPT; 3]),
-            ("data receipt fee", fee!(costs.data_receipt_creation_config.base_cost), [DATA_RECEIPT; 3]),
-            (
-                "data receipt byte fee",
-                fee!(costs.data_receipt_creation_config.cost_per_byte),
-                [DATA_RECEIPT_BYTE_EXEC, DATA_RECEIPT_BYTE_SEND, DATA_RECEIPT_BYTE_EXEC],
-            ),
-            (
-                "function call fee",
-                fee!(costs.action_creation_config.function_call_cost),
-                [FUNCTION_CALL_SEND, FUNCTION_CALL_SEND, FUNCTION_CALL_EXEC],
-            ),
-            (
-                "function call byte fee",
-                fee!(costs.action_creation_config.function_call_cost_per_byte),
-                [FUNCTION_CALL_BYTE_SEND_SIR, FUNCTION_CALL_BYTE_SEND, FUNCTION_CALL_BYTE_EXEC],
-            ),
-        ] {
-            assert_eq!(charged, known, "{}", mismatch(what));
-        }
-        let ext = &config.runtime_config.wasm_config.ext_costs;
-        for (what, charged, known) in [
-            ("`storage_read_base`", ext.storage_read_base, STORAGE_READ_BASE),
-            ("`storage_read_key_byte`", ext.storage_read_key_byte, STORAGE_READ_KEY_BYTE),
-            ("`storage_read_value_byte`", ext.storage_read_value_byte, STORAGE_READ_VALUE_BYTE),
-            ("`storage_write_value_byte`", ext.storage_write_value_byte, STORAGE_WRITE_VALUE_BYTE),
-            ("`storage_write_evicted_byte`", ext.storage_write_evicted_byte, STORAGE_WRITE_EVICTED_BYTE),
-            ("`read_register_byte`", ext.read_register_byte, READ_REGISTER_BYTE),
-            ("`write_register_byte`", ext.write_register_byte, WRITE_REGISTER_BYTE),
-            ("`read_memory_byte`", ext.read_memory_byte, READ_MEMORY_BYTE),
-            ("`write_memory_byte`", ext.write_memory_byte, WRITE_MEMORY_BYTE),
-            ("`log_byte`", ext.log_byte, LOG_BYTE),
-            ("`utf8_decoding_byte`", ext.utf8_decoding_byte, UTF8_DECODING_BYTE),
-            ("`contract_loading_base`", ext.contract_loading_base, CONTRACT_LOADING_BASE),
-            ("`contract_loading_bytes`", ext.contract_loading_bytes, CONTRACT_LOADING_BYTE),
-        ] {
-            assert_eq!(charged.as_gas(), known, "{}", mismatch(what));
-        }
-        let limits = &config.runtime_config.wasm_config.limit_config;
-        assert_eq!(limits.max_contract_size, MAX_CONTRACT_SIZE, "{}", mismatch("`max_contract_size`"));
-    }
-
-    /// How many times [`receipts`] asks the node for a transaction's status:
-    /// 200 ms apart at first, doubling, so it waits about 3 s in all.
-    const RPC_ATTEMPTS: u32 = 5;
-
-    /// One transaction's receipts, with their gas profiles.
-    pub async fn receipts(
-        worker: &Worker<Sandbox>,
-        outcome: &near_workspaces::result::ExecutionOutcome,
-    ) -> Vec<super::Receipt> {
-        let tx = TransactionInfo::TransactionId {
-            tx_hash: near_primitives::hash::CryptoHash(outcome.transaction_hash.0),
-            sender_account_id: outcome.executor_id.clone(),
-        };
-        // A sandbox node under load (several in parallel, one per test) can
-        // turn a status query down ("unable to fulfill the query request"):
-        // ask again a few times before failing the test.
-        let mut attempt = 0;
-        let response = loop {
-            match worker.tx_status(tx.clone(), TxExecutionStatus::Final).await {
-                Ok(response) => break response,
-                Err(e) if attempt + 1 == RPC_ATTEMPTS => {
-                    panic!("near-flow-profile: reading the transaction's receipts ({RPC_ATTEMPTS} attempts): {e}")
-                }
-                Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_millis((1 << attempt) * 200)).await;
-                    attempt += 1;
-                }
-            }
-        };
-        let Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(tx)) =
-            response.final_execution_outcome
-        else {
-            panic!("near-flow-profile: the node returned no receipts for the transaction");
-        };
-        let refunds: std::collections::HashSet<_> =
-            tx.receipts.iter().filter(|r| r.predecessor_id == "system").map(|r| r.receipt_id).collect();
-        tx.final_outcome
-            .receipts_outcome
-            .into_iter()
-            .map(|o| {
-                let costs = o.outcome.metadata.gas_profile.unwrap_or_default();
-                let gas = |c: &near_primitives::views::CostGasUsed| c.gas_used.as_gas();
-                // Every action cost a receipt pays is for receipts it creates,
-                // but the data it returns to the receipts waiting for it.
-                let creating = costs
-                    .iter()
-                    .filter(|c| c.cost_category == "ACTION_COST" && c.cost != "NEW_DATA_RECEIPT_BYTE")
-                    .map(gas)
-                    .sum();
-                super::Receipt {
-                    refund: refunds.contains(&o.id),
-                    id: o.id.to_string(),
-                    logs: o.outcome.logs,
-                    children: o.outcome.receipt_ids.iter().map(ToString::to_string).collect(),
-                    gas_burnt: o.outcome.gas_burnt.as_gas(),
-                    spent: costs.iter().map(gas).sum(),
-                    creating,
-                }
-            })
-            .collect()
-    }
-}
-
-/// Appends the observations of one transaction to the file named by
-/// [`OUT_ENV`]. Does nothing when not profiling.
+mod sandbox;
 #[cfg(feature = "sandbox")]
-pub async fn record(
-    worker: &near_workspaces::Worker<near_workspaces::network::Sandbox>,
-    result: &near_workspaces::result::ExecutionFinalResult,
-) {
-    use std::sync::Mutex;
-    static CHECKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let Some(path) = std::env::var_os(OUT_ENV) else { return };
-    let addr = worker.rpc_addr();
-    if !CHECKED.lock().unwrap().contains(&addr) {
-        rpc::check_fees(worker).await;
-        CHECKED.lock().unwrap().push(addr);
-    }
-    let receipts = rpc::receipts(worker, result.outcome()).await;
-    append(std::path::Path::new(&path), &observe(&receipts))
-        .expect("near-flow-profile: writing observations");
-}
-
-/// Records the size of a contract's Wasm as it is deployed in sandbox tests.
-/// Does nothing when not profiling.
-pub fn record_code(package: &str, wasm: &[u8]) {
-    let Some(path) = std::env::var_os(OUT_ENV) else { return };
-    let o = Observation {
-        package: package.to_owned(),
-        flow: String::new(),
-        step: 0,
-        measured: Measured::Code,
-        gas: wasm.len() as u64,
-        layout: None,
-        setting: None,
-        exact: false,
-        prebuilt: false,
-        settings_unknown: false,
-    };
-    append(std::path::Path::new(&path), &[o]).expect("near-flow-profile: writing observations");
-}
+pub use sandbox::{sandbox, Build, Sandbox};
 
 /// Appends observations to a JSON-lines file.
 pub fn append(path: &std::path::Path, observations: &[Observation]) -> std::io::Result<()> {

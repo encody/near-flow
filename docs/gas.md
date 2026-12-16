@@ -89,10 +89,29 @@ measurement exceeds its bound or a gas setting does, or if the profiled Wasm is 
 `code_size`, for CI. A lockfile of another
 format version fails the build; `cargo near-flow profile` replaces it. In this repository:
 `cargo run -p cargo-near-flow -- near-flow profile -- -p near-flow-sandbox-tests`. The sandbox
-tests must cooperate: build the contracts with `--features near-flow/profile` when
-`near_flow_profile::profiling()` is true, and pass every transaction result to
-`near_flow_profile::record(&worker, &result).await`, which reads the receipts' gas profiles
-from the sandbox's RPC (see [`examples/sandbox-tests`](../examples/sandbox-tests)). The `profile` feature implies
+tests run in `near_flow_profile::sandbox` (feature `sandbox`):
+
+```rust
+#[tokio::test]
+async fn withdraw() -> anyhow::Result<()> {
+    near_flow_profile::sandbox(async |sb| {
+        let alice = sb.account("alice").await?;
+        let exchange = sb.deploy("exchange", "my-exchange").await?; // a package of the workspace
+        // near-workspaces from here: `sb` derefs to the sandbox's `Worker`.
+        Ok(())
+    })
+    .await
+}
+```
+
+`sb.deploy` builds the package with the installed
+[`cargo near build`](https://github.com/near/cargo-near#installation), adding near-flow's
+`profile` feature when profiling, and deploys it at a fixed name, as `sb.account` creates
+accounts: names decide where accounts sit in the state trie, and so what reading them costs.
+`Build::package(..).features([..])` builds with some of the package's features. When the body
+is done, even if it failed, the runner reads every transaction the sandbox ran from its RPC
+and records the gas profiles of their receipts, so no transaction goes unmeasured (see
+[`examples/sandbox-tests`](../examples/sandbox-tests)). The `profile` feature implies
 `trace`, so the bounds hold for traced deployments. A wasm build of a contract with no
 lockfile fails until it is profiled or opts out ([below](#unprofiled-flows)).
 
@@ -156,7 +175,9 @@ decoding, encoding and writing it at that length plus `#[flow(state_headroom = .
 by default). The length is the stored state's when the receipt plans: growth after that,
 the flow's own included, must fit the headroom. The entry's budget check fails outright, with
 the state's size, past 1 Pgas. `cargo near-flow check-wasm <release.wasm>` fails when the
-release Wasm is larger than the profiled one, since contract loading is charged per byte.
+release Wasm is larger than the profiled one, since contract loading is charged per byte. Build
+the release Wasm the way the profiled one was, with `cargo near build` of the same cargo-near
+version: a plain `cargo build` skips wasm-opt and comes out larger.
 
 ## Warnings and reports
 

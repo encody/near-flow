@@ -2,57 +2,57 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 4
-code_size = 263720
-reject = 621924609714
+code_size = 215684
+reject = 569268487182
 
 [flows.audit.steps.0]
 layout = "b2706d3757dc9ea0"
-receipt = 1836121947830
+receipt = 1736253176390
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
-receipt = 1112390478459
-finalize = 672770499621
-calls = [526115437865, 513310348208]
+receipt = 1049087070531
+finalize = 618179254977
+calls = [493711535780, 482115897443]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1107888062322
-forward = 522334893587
+receipt = 1045012487514
+forward = 490210728542
 
 [flows.holdings_untyped.steps.0]
 layout = "d07a4b07dea623bb"
-receipt = 1774680786573
+receipt = 1683788612195
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
-receipt = 1087055698075
-finalize = 679533517737
-calls = [526115437865]
+receipt = 1025471850187
+finalize = 624958728213
+calls = [493711535780]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "a68d484524dd6bc1"
-receipt = 2021853129838
+receipt = 1923359677328
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
-receipt = 1422175376050
-finalize = 698875742679
+receipt = 1358145474574
+finalize = 643195991847
 calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "fc2e7a69d6337214"
-receipt = 1821705546892
+receipt = 1724531136801
 
 [flows.withdraw_checked.steps.1]
 layout = "2ac711cf27516f5f"
-receipt = 1617065628597
-finalize = 679533517737
-calls = [526115437865]
+receipt = 1513154821480
+finalize = 624958728213
+calls = [493711535780]
 
 [flows.withdraw_checked.steps.3]
 layout = "7caf349a13239e12"
-receipt = 1266414997372
-finalize = 626408278146
-calls = [643698505704]
+receipt = 1203044123452
+finalize = 572749216050
+calls = [609083035491]
