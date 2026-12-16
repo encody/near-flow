@@ -69,10 +69,13 @@ struct BudgetArgs {
 
 #[derive(clap::Args)]
 struct Args {
-    /// Don't write: fail if any observation exceeds its locked bound or has
-    /// none, if the profiled Wasm is larger than the recorded one, if a gas
-    /// setting is above its bound or an exact setting no longer equals it, or
-    /// if a setting is below the gas used (for CI).
+    /// Don't write: fail if a measured contract's lockfile was profiled with
+    /// another cargo-near or rustc than the installed ones (even if the tests
+    /// fail), if
+    /// any observation exceeds its locked bound or has none, if the profiled
+    /// Wasm is larger than the recorded one, if a gas setting is above its
+    /// bound or an exact setting no longer equals it, or if a setting is below
+    /// the gas used (for CI).
     #[arg(long)]
     check: bool,
     /// Percentage added to the worst observation.
@@ -126,10 +129,97 @@ fn metadata() -> Result<Metadata, String> {
 /// the lockfile records it.
 const MAX_PASSES: usize = 3;
 
+/// The tools that build the profiled Wasm, as their `--version` gives them:
+/// another version of either can build other bytes, so another size and
+/// other gas.
+struct BuildTools {
+    /// The installed cargo-near: the one the sandbox tests build with.
+    cargo_near: String,
+    /// The Rust compiler: `$RUSTC` or `rustc`, resolved in this environment,
+    /// which the tests and their builds inherit (rustup passes its toolchain
+    /// down in `RUSTUP_TOOLCHAIN`).
+    rustc: String,
+}
+
+impl BuildTools {
+    fn installed() -> Result<Self, String> {
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        Ok(BuildTools {
+            cargo_near: version(cargo().args(["near", "--version"]), "`cargo near --version`").map_err(
+                |e| {
+                    format!(
+                        "{e}; the sandbox tests build contracts with cargo-near \
+                     (https://github.com/near/cargo-near#installation)"
+                    )
+                },
+            )?,
+            rustc: version(Command::new(rustc).arg("--version"), "`rustc --version`")?,
+        })
+    }
+
+    /// How `lock` differs from these: each tool it records another version
+    /// of, or none.
+    fn differences(&self, lock: &Lockfile) -> Vec<String> {
+        [
+            ("cargo-near", lock.cargo_near_version.as_deref(), &self.cargo_near),
+            ("rustc", lock.rustc_version.as_deref(), &self.rustc),
+        ]
+        .into_iter()
+        .filter(|(_, recorded, installed)| *recorded != Some(installed.as_str()))
+        .map(|(tool, recorded, installed)| {
+            format!("{} (installed: {installed})", recorded.unwrap_or(&format!("no {tool} version")))
+        })
+        .collect()
+    }
+
+    /// Records these in `lock`.
+    fn stamp(&self, lock: &mut Lockfile) {
+        lock.cargo_near_version = Some(self.cargo_near.clone());
+        lock.rustc_version = Some(self.rustc.clone());
+    }
+}
+
+/// A tool's `--version` line.
+fn version(command: &mut Command, what: &str) -> Result<String, String> {
+    let out = command.output().map_err(|e| format!("running {what}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{what} failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Fails if a measured contract's lockfile was profiled with other build
+/// tools than the installed ones: their Wasm can differ, so comparing its
+/// size and gas would only report that difference.
+fn check_build_tools<'a>(
+    meta: &Metadata,
+    packages: impl IntoIterator<Item = &'a str>,
+    tools: &BuildTools,
+) -> Result<(), String> {
+    let mut mismatches = Vec::new();
+    for name in packages.into_iter().collect::<std::collections::BTreeSet<_>>() {
+        let Some(package) = meta.packages.iter().find(|p| p.name == name) else { continue };
+        let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
+        let Some(lock) = Lockfile::load(&path, false)?.lockfile() else { continue };
+        for difference in tools.differences(&lock) {
+            mismatches.push(format!("{}: {difference}", path.display()));
+        }
+    }
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "these were profiled with other build tools, which can build other Wasm: install those, or rerun \
+         without `--check` to profile with the installed ones:\n  {}",
+        mismatches.join("\n  ")
+    ))
+}
+
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
+    let tools = BuildTools::installed()?;
     for pass in 1..=MAX_PASSES {
-        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta)?;
+        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta, &tools)?;
         if tests_ok || args.check {
             return Ok(());
         }
@@ -175,7 +265,7 @@ struct Pass {
 /// a failed receipt's logs still say what its settings asked for. A failed
 /// run may have stopped before an item's worst path, so then bounds only
 /// rise.
-fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
+fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass, String> {
     let file = fresh_out(meta, "near-flow-profile", "observations")?;
     let out = &file.0;
 
@@ -186,11 +276,15 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         .status()
         .map_err(|e| format!("running `cargo test`: {e}"))?;
     let tests_ok = status.success();
-    if !tests_ok && args.check {
-        return Err("`cargo test` failed".to_owned());
-    }
 
     let observations = near_flow_profile::read(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if args.check {
+        // Before the tests' outcome: other build tools can fail them too.
+        check_build_tools(meta, observations.iter().map(|o| o.package.as_str()), tools)?;
+        if !tests_ok {
+            return Err("`cargo test` failed".to_owned());
+        }
+    }
     if observations.is_empty() {
         if !tests_ok {
             return Err(format!("`cargo test` failed; no {FILE_NAME} was changed"));
@@ -249,6 +343,8 @@ fn profile_pass(args: &Args, meta: &Metadata) -> Result<Pass, String> {
         let min = (args.min_margin * TGAS).round() as u64;
         let margin = Margin { percent: args.margin, min };
         if tests_ok {
+            // Only bounds measured again hold for the installed tools.
+            tools.stamp(&mut lock);
             lock.apply(&observations, margin);
         } else {
             lock.raise(&observations, margin);

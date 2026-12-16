@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "flow-gas.lock";
 
 /// Lockfile format version.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
@@ -73,6 +73,15 @@ pub struct Lockfile {
     /// per byte, so a release build larger than this can exceed the bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_size: Option<u64>,
+    /// The cargo-near that built the profiled Wasm, as `cargo near
+    /// --version` gives it. Another version can build other bytes, so
+    /// `code_size` and the bounds hold for this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_near_version: Option<String>,
+    /// The Rust compiler that built the profiled Wasm, as `rustc --version`
+    /// gives it, for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustc_version: Option<String>,
     /// The contract-wide receipts every flow can create: `__flow_note`,
     /// `__flow_reject` and `__flow_wrap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1201,6 +1210,19 @@ mod tests {
         assert!(lock.flows.is_empty());
         assert_eq!(lock.code_violation(1000), None);
         assert!(lock.code_violation(1001).unwrap().contains("larger than the 1000 bytes profiled"));
+    }
+
+    /// The build tools' versions are written and read back.
+    #[test]
+    fn the_build_tools_round_trip() {
+        let lock = Lockfile {
+            cargo_near_version: Some("cargo-near-near 0.24.0".to_owned()),
+            rustc_version: Some("rustc 1.95.0 (59807616e 2026-01-01)".to_owned()),
+            ..Lockfile::new()
+        };
+        assert!(lock.render().contains("cargo_near_version = \"cargo-near-near 0.24.0\""));
+        assert!(lock.render().contains("rustc_version = \"rustc 1.95.0 (59807616e 2026-01-01)\""));
+        assert_eq!(Lockfile::parse(&lock.render()).unwrap(), lock);
     }
 
     /// `--check` fails on a profiled Wasm larger than `code_size`, which
