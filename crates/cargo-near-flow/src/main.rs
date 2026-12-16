@@ -215,30 +215,47 @@ fn check_build_tools<'a>(
     ))
 }
 
+/// Removes `package`'s own build outputs (not its dependencies'), natively
+/// and in each of the sandbox runner's target directories: a build made
+/// while it had no lockfile doesn't track the file (a macro can only track a
+/// file that exists), so cargo would keep that build when one appears.
+fn clean_builds(meta: &Metadata, package: &str) -> Result<(), String> {
+    let clean = |extra: &[&str]| {
+        let status = cargo()
+            .args(["clean", "--quiet", "-p", package])
+            .args(extra)
+            .status()
+            .map_err(|e| format!("running `cargo clean`: {e}"))?;
+        if !status.success() {
+            return Err(format!("`cargo clean -p {package}` failed"));
+        }
+        Ok(())
+    };
+    clean(&[])?;
+    // `Build` puts each set of features in its own directory, for wasm.
+    let sandbox = meta.target_directory.join("near-flow-sandbox").join(package);
+    let Ok(dirs) = std::fs::read_dir(&sandbox) else { return Ok(()) };
+    for dir in dirs {
+        let dir = dir.map_err(|e| format!("{}: {e}", sandbox.display()))?.path();
+        if dir.is_dir() {
+            let dir = dir.to_str().ok_or_else(|| format!("{}: not UTF-8", dir.display()))?;
+            clean(&["--target-dir", dir, "--target", "wasm32-unknown-unknown", "--release"])?;
+        }
+    }
+    eprintln!("note: cleaned `{package}`'s builds, made without {FILE_NAME}, so that the next ones use it");
+    Ok(())
+}
+
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
     let tools = BuildTools::installed()?;
     for pass in 1..=MAX_PASSES {
         let Pass { tests_ok, changed, created } = profile_pass(&args, &meta, &tools)?;
+        for package in &created {
+            clean_builds(&meta, package)?;
+        }
         if tests_ok || args.check {
             return Ok(());
-        }
-        if !created.is_empty() {
-            // Its builds don't track a lockfile that didn't exist: another
-            // pass would run the same code.
-            // The sandbox runner builds each contract in its own directory.
-            let clean: Vec<String> = created
-                .iter()
-                .map(|p| {
-                    let sandbox = meta.target_directory.join("near-flow-sandbox").join(p);
-                    format!("`cargo clean -p {p}`, remove {}", sandbox.display())
-                })
-                .collect();
-            return Err(format!(
-                "`cargo test` failed, and profiling created {FILE_NAME} for {}: run {}, then profile again",
-                created.join(", "),
-                clean.join(" and ")
-            ));
         }
         if !changed {
             return Err(format!("`cargo test` failed, and profiling changed no {FILE_NAME}"));
@@ -357,10 +374,6 @@ fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass
         eprintln!("wrote {}", path.display());
         if created {
             created_any.push(package.to_owned());
-            eprintln!(
-                "note: cargo doesn't yet know `{package}` depends on {FILE_NAME}; run `cargo clean -p {package}` \
-                 so the next build uses it"
-            );
         }
     }
 
