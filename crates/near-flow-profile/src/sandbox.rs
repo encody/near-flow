@@ -22,7 +22,9 @@ use near_workspaces::network::{self, ValidatorKey};
 use near_workspaces::types::NearToken;
 use near_workspaces::{Account, Contract, Worker};
 
-use crate::{append, observe, profiling, Measured, Observation, Receipt, CONTRACT_FEATURE, OUT_ENV};
+use crate::{
+    append, observe, profiling, Measured, Observation, Receipt, CONTRACT_FEATURE, FILE_NAME, OUT_ENV,
+};
 
 /// Runs `body` on a fresh sandbox node.
 ///
@@ -228,8 +230,21 @@ impl Build {
             // Apart from the tests' own, too, so as not to wait on its lock.
             .override_cargo_target_dir(target_dir.to_string())
             .build();
-        let path = cargo_near_build::build_with_cli(opts)
-            .unwrap_or_else(|e| panic!("near-flow-profile: building `{}`: {e:?}", self.package));
+        let path = cargo_near_build::build_with_cli(opts).unwrap_or_else(|e| {
+            // The likely cause on a first run, whose compile error is lost
+            // in cargo-near's output: flows need their bounds, and only
+            // profiling builds without them.
+            let hint = if near_flow.is_some() && !profiling() && !dir.join(FILE_NAME).exists() {
+                format!(
+                    " `{}` has no {FILE_NAME}: run `cargo near-flow profile`, which builds it without one and \
+                     writes it.",
+                    self.package
+                )
+            } else {
+                String::new()
+            };
+            panic!("near-flow-profile: building `{}` failed.{hint}\n{e:?}", self.package)
+        });
         std::fs::read(&path).unwrap_or_else(|e| panic!("near-flow-profile: {path}: {e}"))
     }
 }
