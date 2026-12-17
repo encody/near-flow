@@ -1,6 +1,6 @@
 # ADR 0007: Gas settings are recorded by profiling, and a flow can opt out of profiling
 
-- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (one flow per receipt) and [ADR 0009](0009-no-locks.md) (no locks)
+- **Status:** Accepted; amended by [ADR 0008](0008-a-receipt-runs-one-flow.md) (one flow per receipt), [ADR 0009](0009-no-locks.md) (no locks) and [ADR 0010](0010-calls-that-come-back.md) (calls into flows, and calls that come back)
 - **Date:** 2026-12-05
 - **Amends:** [ADR 0002](0002-gas-never-underestimates.md), section B (gas settings standing in for measurements, and `#[flow(gas = "manual")]`) and section D (`warn_budget_above`, its value and name); [ADR 0001](0001-near-flow.md), the `.gas(..)` setter; [ADR 0005](0005-flow-compatibility-is-declared.md), the arguments in schema hash
 

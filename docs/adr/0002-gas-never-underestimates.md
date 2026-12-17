@@ -1,6 +1,6 @@
 # ADR 0002: Gas estimates never silently underestimate
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 0010](0010-calls-that-come-back.md) (calls into flows, and calls that come back)
 - **Date:** 2026-11-17
 - **Amends:** [ADR 0001](0001-near-flow.md), sections Gas and Debug tracing (Notes)
 
