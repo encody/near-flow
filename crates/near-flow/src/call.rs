@@ -253,7 +253,8 @@ impl<R, F> Call<R, F, Configurable> {
     }
 
     /// Sets the NEP-264 weight for unused gas (near-sdk's
-    /// `with_unused_gas_weight`).
+    /// `with_unused_gas_weight`). A flow passing unused gas down to a call
+    /// with [`Call::reserve_depth`] sets it to 0 (ADR 0010).
     pub fn gas_weight(mut self, weight: u64) -> Self {
         self.config().gas_weight = weight;
         self
@@ -276,6 +277,29 @@ impl<R, F> Call<R, F, Configurable> {
     /// unprofiled flow, its static gas.
     pub fn exact_gas(mut self, gas: Gas) -> Self {
         self.config().exact = Some(gas);
+        self
+    }
+
+    /// Reserves gas for this call to come back to this same call site,
+    /// nested, up to `N` times: a flow that awaits itself, flows that await
+    /// each other, or a callee that calls back. The flow's budget holds
+    /// `N + 1` levels of the recursion, so a transaction that attaches it
+    /// can go `N` levels deep; its entry demands only a minimum without
+    /// them (ADR 0010).
+    ///
+    /// This sizes gas; it doesn't end a recursion. The flow's own base case
+    /// does that. Deeper than `N`, a level runs on whatever gas reaches it,
+    /// and is refused where that runs out, which its caller sees as a failed
+    /// call. Profiling fails if a test goes deeper than `N`, or if no test
+    /// makes the call come back.
+    ///
+    /// The call gets the gas its receipt doesn't hold back, passed down by
+    /// weight: in that receipt, and those leading to it, other calls get no
+    /// share of unused gas, whatever their [`Call::gas_weight`]. It can't
+    /// have an [`Call::exact_gas`]. Only for an awaited call: a
+    /// forwarded or detached call with a depth panics.
+    pub fn reserve_depth<const N: u32>(mut self) -> Self {
+        self.pending.depth = N;
         self
     }
 }
@@ -310,26 +334,6 @@ impl<R, F, S> Call<R, F, S> {
     /// exact setting are its static gas.
     fn into_promise(self) -> Promise {
         self.pending.build_with_min_gas(Gas::from_gas(0))
-    }
-
-    /// Reserves gas for this call to come back to this same call site,
-    /// nested, up to `N` times: a flow that awaits itself, flows that await
-    /// each other, or a callee that calls back. The flow's budget holds
-    /// `N + 1` levels of the recursion, so a transaction that attaches it
-    /// can go `N` levels deep; its entry demands only a minimum without
-    /// them (ADR 0010).
-    ///
-    /// This sizes gas; it doesn't end a recursion. The flow's own base case
-    /// does that. Deeper than `N`, a level runs on whatever gas reaches it,
-    /// and is refused where that runs out, which its caller sees as a failed
-    /// call. Profiling fails if a test goes deeper than `N`, or if no test
-    /// makes the call come back.
-    ///
-    /// Only for an awaited call: a forwarded or detached call with a depth
-    /// panics.
-    pub fn reserve_depth<const N: u32>(mut self) -> Self {
-        self.pending.depth = N;
-        self
     }
 
     /// Skips decoding: resolves to the raw bytes. Only
@@ -432,6 +436,38 @@ impl Pending {
     /// [`Call::reserve_depth`]'s `N`; 0 if not set.
     pub(crate) fn depth(&self) -> u32 {
         self.depth
+    }
+
+    /// Where a flow passes unused gas down (ADR 0010): a weight of 0. A
+    /// call near-sdk's builder built keeps its own.
+    pub(crate) fn passing_by(&mut self) {
+        if let Source::Lazy { config, .. } = &mut self.source {
+            config.gas_weight = 0;
+        }
+    }
+
+    /// A call that reserves a depth, built with no static gas and the
+    /// unused gas `weight` passes down to it (ADR 0010).
+    pub(crate) fn build_passing(self, weight: u64) -> Promise {
+        let label = self.label();
+        match self.source {
+            Source::Lazy { callee, method, args, config } => {
+                if config.exact.is_some() {
+                    near_sdk::env::panic_str(&format!(
+                        "near-flow: the call to {label} reserves a depth, so it gets the gas passed down to \
+                         it: it can't have `exact_gas`"
+                    ));
+                }
+                Promise::new(callee).function_call_weight(
+                    method.to_owned(),
+                    args,
+                    config.deposit,
+                    Gas::from_gas(0),
+                    near_sdk::GasWeight(weight),
+                )
+            }
+            Source::Built(p) => p,
+        }
     }
 
     /// `callee method`, for traces.

@@ -179,7 +179,7 @@ pub(crate) fn record_start<C: 'static, T: serde::Serialize>(
             (RunState::Finished(RunOutcome::Done(bytes)), Some(v), exit)
         }
         Outcome::Fail(m, exit) => (RunState::Finished(RunOutcome::Failed(m)), None, exit),
-        Outcome::Await { calls, next } => {
+        Outcome::Await { calls, next, .. } => {
             let calls = capture_all(handle.meta, &next, calls);
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, None, 0)
@@ -430,7 +430,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
 
 fn state_from_result(meta: &FlowMeta, step: u16, result: StepResult) -> (RunState, u16) {
     match result {
-        StepResult::Await { calls, next } => {
+        StepResult::Await { calls, next, .. } => {
             let calls = capture_all(meta, &next, calls);
             let results = vec![None; calls.len()];
             (RunState::Pending { calls, next, results }, 0)

@@ -927,11 +927,18 @@ fn expand_flow(
         None => quote!(0u64),
     };
     let budget = quote!(::near_flow::__private::gas_max(#budget, #min_prepaid_gas));
+    // What guarantees the depths calls reserve (ADR 0010).
+    let full_budget = gas.full_budget(&names);
+    let full_budget = quote!(::near_flow::__private::gas_max(#full_budget, #min_prepaid_gas));
+    let full_const = format_ident!("__FLOW_{}_FULL_BUDGET", upper);
+    let has_depth = names.has_depth();
     let costs_fn = format_ident!("__flow_{}_costs", name);
     let costs_fn_item = gas.costs_fn(&names, &costs_fn);
     let sizes = gas.sizes();
     let costs = format_ident!("__flow_costs");
     let runtime_budget = gas.runtime_budget(&names, &costs);
+    let full_costs = format_ident!("__flow_full_costs");
+    let runtime_full = gas.runtime_budget(&names, &full_costs);
     let breakdown = gas.breakdown();
     let entry_at = names.receipt_at(0);
     // The `.await`s in the entry's receipt (step 0 and the segments it
@@ -951,6 +958,11 @@ fn expand_flow(
     let without_args = gas.without_args(&names, &entry_awaits);
     let max_gas = crate::gas::MAX_PREPAID_GAS;
     let cap_panic = format!("near-flow: flow `{name}`: {cap_message}");
+    let depth_panic = format!(
+        "near-flow: flow `{name}`: the depths its calls reserve need more than the {} prepaid gas limit: \
+         reserve less depth",
+        crate::gas::tgas(crate::gas::MAX_PREPAID_GAS)
+    );
 
     let mut gaps = Vec::new();
     if !gas.gaps.is_empty() {
@@ -998,16 +1010,17 @@ fn expand_flow(
     } else {
         ""
     };
+    let depths = if gas.has_depth() { ", with the depths its calls reserve," } else { "" };
     let budget_note = format!(
-        "near-flow: flow `{name}` needs more prepaid gas than the {} that `warn_prepaid_gas_above` allows, which leaves \
-         a calling contract little room: {known}; {rest} make up the rest{floor}",
+        "near-flow: flow `{name}` needs more prepaid gas{depths} than the {} that `warn_prepaid_gas_above` \
+         allows, which leaves a calling contract little room: {known}; {rest} make up the rest{floor}",
         args.warn_prepaid_gas_above.1,
     );
     checks.extend(compile_warning(
         &format_ident!("__flow_{}_budget_warning", name),
         {
             let above = as_gas(&args.warn_prepaid_gas_above.0);
-            quote!(<#self_ty>::#budget_const > #above)
+            quote!(<#self_ty>::#full_const > #above)
         },
         &budget_note,
         f.sig.ident.span(),
@@ -1161,6 +1174,13 @@ fn expand_flow(
         };
 
         #cfgs
+        const #full_const: u64 = {
+            let full = #full_budget;
+            ::core::assert!(full <= #max_gas, #depth_panic);
+            full
+        };
+
+        #cfgs
         #[allow(unused_variables, unused_mut, unused_braces, unreachable_code, unused_labels, redundant_semicolons, clippy::all)]
         fn #step_fn(
             __flow_this: &mut ::near_flow::__private::State<'_, Self>,
@@ -1170,7 +1190,7 @@ fn expand_flow(
         ) -> ::near_flow::__private::Exit<#ret> {
             ::near_flow::__private::begin_step(&Self::#meta_const, &__flow_cont);
             #(#items)*
-            let _ = Self::#budget_const;
+            let _ = (Self::#budget_const, Self::#full_const);
             #(let #witnesses = ::near_flow::__private::Witness::new();)*
             #(let #carried = ::near_flow::__private::bound::CarriedWitness::new();)*
             // Whether this is the entry's receipt, and its parameters'
@@ -1182,10 +1202,24 @@ fn expand_flow(
             // needs neither.
             let __flow_plan = || {
                 let __flow_sizes = #sizes;
-                let #costs = Self::#costs_fn(&__flow_sizes);
+                let #costs = Self::#costs_fn(&__flow_sizes, ::core::option::Option::None);
                 (__flow_sizes, #costs)
             };
             let __flow_budget = |#costs: &[u64]| ::near_flow::__private::gas_max(#runtime_budget, #min_prepaid_gas);
+            // The flow's minimum with every size at its bound, and the costs
+            // of the full budget given it at `sizes` (ADR 0010).
+            let __flow_full = |__flow_sizes: &[::near_flow::__private::bound::Size]| {
+                let __flow_minimum = __flow_budget(&__flow_plan().1);
+                (__flow_minimum, Self::#costs_fn(__flow_sizes, ::core::option::Option::Some(__flow_minimum)))
+            };
+            // For a refusal's message: what guarantees the reserved depths.
+            let __flow_full_budget = || {
+                if !Self::#has_depth {
+                    return 0;
+                }
+                let (_, #full_costs) = __flow_full(&__flow_plan().0);
+                ::near_flow::__private::gas_max(#runtime_full, #min_prepaid_gas)
+            };
             // An `.await`'s plan. In the entry's receipt it checks the
             // budget, with the arguments of the calls it schedules at what
             // they send (`actual`, outside loops, where later iterations may
@@ -1197,10 +1231,10 @@ fn expand_flow(
                 if __flow_entry {
                     if actual {
                         ::near_flow::__private::bound::actual_args(&mut __flow_sizes[at], calls);
-                        #costs = Self::#costs_fn(&__flow_sizes);
+                        #costs = Self::#costs_fn(&__flow_sizes, ::core::option::Option::None);
                     }
                     let __flow_need = __flow_budget(&#costs);
-                    ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_need);
+                    ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_need, __flow_full_budget);
                 }
                 (__flow_sizes, #costs)
             };
@@ -1220,8 +1254,8 @@ fn expand_flow(
                     __flow_with_args,
                 );
                 #without_args
-                let __flow_need = __flow_budget(&Self::#costs_fn(&__flow_sizes));
-                ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_with_args);
+                let __flow_need = __flow_budget(&Self::#costs_fn(&__flow_sizes, ::core::option::Option::None));
+                ::near_flow::__private::check_budget(&Self::#meta_const, __flow_need, __flow_with_args, __flow_full_budget);
             }
             #join_consts
             let mut __flow_cont = __flow_cont;

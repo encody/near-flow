@@ -4,7 +4,7 @@
 use near_flow::prelude::*;
 use near_flow_ext_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
 use near_sdk::json_types::U128;
-use near_sdk::{env, near, AccountId, PanicOnDefault};
+use near_sdk::{env, near, AccountId, Gas, PanicOnDefault};
 
 #[near_flow::ext(ext_token)]
 pub trait Token {
@@ -14,6 +14,9 @@ pub trait Token {
 /// The probe itself, for a flow that awaits a call to itself.
 #[near_flow::ext(ext_probe)]
 pub trait SelfProbe {
+    /// A flow: its entry demands its minimum, about 13.1 Tgas as its
+    /// refusal states, more than it burns (ADR 0010).
+    #[reserve_gas(Gas::from_tgas(14))]
     fn descend(&mut self, depth: u32) -> u32;
 }
 
@@ -181,14 +184,20 @@ impl Probe {
         Ok(U128(total))
     }
 
-    /// Recursion: awaits a call to itself, `depth` levels deep. Returns how
-    /// many levels below this one ran: a level whose call to the next fails
-    /// counts none below it.
+    /// Recursion: awaits a call to itself, `depth` levels deep, with gas
+    /// reserved for 4 levels below this one: its call comes back to itself
+    /// 3 times. Returns how many levels below this one ran: a level whose
+    /// call to the next fails counts none below it. The base case ends it,
+    /// not the depth.
     pub async fn descend(&mut self, depth: u32) -> u32 {
         if depth == 0 {
             return 0;
         }
-        match ext_probe::ext_awaitable(env::current_account_id()).descend(depth - 1).await {
+        match ext_probe::ext_awaitable(env::current_account_id())
+            .descend(depth - 1)
+            .reserve_depth::<3>()
+            .await
+        {
             Ok(Ok(below)) => below + 1,
             _ => 0,
         }

@@ -503,6 +503,23 @@ impl Lockfile {
                 }
                 _ => {}
             }
+            // A call's reserved depth, and what a level of it burns (ADR 0010).
+            if let Measured::Call { index } = key.measured {
+                let (depth, level) = step.map_or((0, None), |s| (s.depth(index), s.level(index)));
+                if worst.depth != depth {
+                    out.push(format!(
+                        "{key}: reserves a depth of {}, but {FILE_NAME} records {depth}",
+                        worst.depth
+                    ));
+                } else if depth > 0 {
+                    match level {
+                        Some(l) if worst.level <= l => {}
+                        Some(l) => out
+                            .push(format!("{key}: a level needs {} gas, over its bound of {l}", worst.level)),
+                        None => out.push(format!("{key}: {FILE_NAME} has no bound for a level of it")),
+                    }
+                }
+            }
         }
         out
     }
@@ -556,6 +573,10 @@ pub struct BelowUsage {
 pub fn settings_below_usage(observations: &[Observation]) -> Vec<BelowUsage> {
     worst(observations)
         .into_iter()
+        // A call that reserves a depth is reserved by level, which counts
+        // its setting (ADR 0010): what its whole recursion used isn't its
+        // bound.
+        .filter(|(_, worst)| worst.depth == 0)
         .filter_map(|(key, worst)| {
             let setting = worst.setting.filter(|&s| s < worst.gas)?;
             let gas = worst.gas;
@@ -973,14 +994,15 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                         let exact = call_exact.contains(&(index as u64));
                         let site = Site { package: &tag.package, flow: &tag.flow, next, index };
                         let depth = call_depths.get(index).copied().unwrap_or(0) as u32;
+                        let floor = call_settings.get(index).copied().unwrap_or(0);
                         out.push(Observation {
-                            setting: setting(call_settings.get(index).copied().unwrap_or(0), exact),
+                            setting: setting(floor, exact),
                             exact,
                             prebuilt: prebuilt.contains(&(index as u64)),
                             depth,
                             nested: site.nested(&by_id, child),
                             // Only a call that reserves a depth has levels.
-                            level: if depth > 0 { site.level(&by_id, child) } else { 0 },
+                            level: if depth > 0 { site.level(&by_id, child, floor) } else { 0 },
                             ..observation(next, Measured::Call { index }, subtree(child))
                         });
                     }
@@ -1044,24 +1066,31 @@ impl Site<'_> {
         deepest
     }
 
-    /// The gas the call's receipts burnt outside this flow's own receipts,
-    /// and so outside the nested levels, which only this flow's receipts
-    /// create: the part of a level the flow's minimum doesn't cover. Without
-    /// the call's own execution fee, which its creator prepaid.
-    fn level(&self, by_id: &HashMap<&str, &Receipt>, call: &str) -> u64 {
+    /// What a level of the call needs beyond this flow's minimum: the gas
+    /// its receipts burnt outside this flow's own receipts (and so outside
+    /// the nested levels, which only this flow's receipts create), or the
+    /// call's `floor`, the callee's stated need, if larger. A receipt of
+    /// this flow that another contract's receipt created is charged its own
+    /// execution fee, which that receipt prepaid; the call's own is
+    /// prepaid by this flow. A call straight back into this flow needs
+    /// nothing more: its callee is the minimum.
+    fn level(&self, by_id: &HashMap<&str, &Receipt>, call: &str, floor: u64) -> u64 {
         let Some(first) = by_id.get(call) else { return 0 };
+        if self.owns(first) {
+            return 0;
+        }
         let mut total = 0u64;
         let mut stack = vec![call];
         while let Some(id) = stack.pop() {
-            let Some(r) = by_id.get(id).filter(|r| !r.refund && !self.owns(r)) else { continue };
+            let Some(r) = by_id.get(id).filter(|r| !r.refund) else { continue };
+            if self.owns(r) {
+                total = total.saturating_add(r.own_fee());
+                continue;
+            }
             total = total.saturating_add(r.gas_burnt);
             stack.extend(r.children.iter().map(String::as_str));
         }
-        if self.owns(first) {
-            0
-        } else {
-            total.saturating_sub(first.own_fee())
-        }
+        total.saturating_sub(first.own_fee()).max(floor)
     }
 }
 
@@ -1178,6 +1207,29 @@ mod tests {
             "{:?}",
             depth_problems(&never)
         );
+    }
+
+    /// A level is at least the call's floor, the callee's stated need;
+    /// except when the call goes straight back into the flow, whose
+    /// minimum is that need.
+    #[test]
+    fn a_level_is_at_least_the_callee_floor_unless_it_is_the_flow_itself() {
+        let schedule = "near-flow-profile: pkg f schedule 0 setting=0 exact=0 detached=0 next=1 calls=1 \
+                        call_settings=500 call_depths=1";
+        let entry = "near-flow-profile: pkg f entry 0 layout=00000000000000aa";
+        let level = |receipts: &[Receipt]| {
+            observe(receipts).into_iter().find(|o| o.measured == (Measured::Call { index: 0 })).unwrap().level
+        };
+        // Through X, which burns 100: its floor, 500.
+        let through_x = [
+            receipt(1, &[entry, schedule], &[2], 10),
+            receipt(2, &[], &[3], 100),
+            receipt(3, &[entry], &[], 10),
+        ];
+        assert_eq!(level(&through_x), 500);
+        // Straight back: nothing beyond the minimum.
+        let direct = [receipt(1, &[entry, schedule], &[2], 10), receipt(2, &[entry], &[], 10)];
+        assert_eq!(level(&direct), 0);
     }
 
     #[test]

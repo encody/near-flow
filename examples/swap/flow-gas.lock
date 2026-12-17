@@ -1,44 +1,44 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 5
-code_size = 220594
+version = 6
+code_size = 223284
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
-note = 602640012656
+note = 605570216206
 
 [flows.cancel.steps.0]
-layout = "42b44a4ff7f9bd5d"
-receipt = 1855849379008
+layout = "1ef5c2c934c92a19"
+receipt = 1861620632913
 
 [flows.cancel.steps.1]
 layout = "805795dce06ee2ae"
-receipt = 1220458004850
-finalize = 694668345770
-calls = [1179691520268]
+receipt = 1223391499424
+finalize = 697598549320
+calls = [1182424561423]
 
 [flows.claim.steps.0]
-layout = "7cbe82a9f01a54f6"
-receipt = 1882170815404
+layout = "49b4bfc09a664056"
+receipt = 1887939107387
 
 [flows.claim.steps.1]
 layout = "8e701bf106f639c6"
-receipt = 1220864034784
-finalize = 693735199157
-calls = [1183784616447]
+receipt = 1223795883846
+finalize = 696665402707
+calls = [1186517657602]
 
 [flows.ft_on_transfer.steps.0]
-layout = "e5ce6553265cae32"
-receipt = 1902811663547
+layout = "7a258385cde387e2"
+receipt = 1908593777831
 
 [flows.ft_on_transfer.steps.1]
-layout = "2079e0b03eba679e"
-receipt = 1376957797911
-finalize = 703574673400
-calls = [1178752730298]
+layout = "157213b7258e6ea2"
+receipt = 1379903633825
+finalize = 706504876950
+calls = [1181485771453]
 
 [flows.ft_on_transfer.steps.2]
 layout = "13c286925bbb1b7e"
-receipt = 1398682764252
-finalize = 645244423808
-calls = [1183784616447]
+receipt = 1401628600166
+finalize = 648174627358
+calls = [1186517657602]

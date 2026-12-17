@@ -496,6 +496,7 @@ pub enum Exit<R> {
     Await {
         calls: Vec<Pending>,
         next: Continuation,
+        passing: Passing,
     },
     Forward(Pending, u16),
     /// The flow fails here, with its message.
@@ -504,7 +505,7 @@ pub enum Exit<R> {
 
 /// A step's result with the flow's success value still typed.
 pub enum Outcome<T> {
-    Await { calls: Vec<Pending>, next: Continuation },
+    Await { calls: Vec<Pending>, next: Continuation, passing: Passing },
     Forward(Pending, u16),
     Done(T, u16),
     Fail(String, u16),
@@ -512,7 +513,7 @@ pub enum Outcome<T> {
 
 /// A step's result with the success value encoded (JSON).
 pub enum StepResult {
-    Await { calls: Vec<Pending>, next: Continuation },
+    Await { calls: Vec<Pending>, next: Continuation, passing: Passing },
     Forward(Pending, u16),
     Done(Vec<u8>, u16),
     Fail(String, u16),
@@ -550,7 +551,7 @@ impl<R> Exit<R> {
                 Ok(v) => Outcome::Done(v, exit),
                 Err(e) => Outcome::Fail(e, exit),
             },
-            Exit::Await { calls, next } => Outcome::Await { calls, next },
+            Exit::Await { calls, next, passing } => Outcome::Await { calls, next, passing },
             Exit::Forward(p, exit) => Outcome::Forward(p, exit),
             Exit::Fail(msg, exit) => Outcome::Fail(msg, exit),
         }
@@ -582,7 +583,7 @@ impl<E: std::fmt::Debug> ViaDebug for ErrorMessage<'_, E> {
 impl<T: serde::Serialize> Outcome<T> {
     pub fn into_step_result(self) -> StepResult {
         match self {
-            Outcome::Await { calls, next } => StepResult::Await { calls, next },
+            Outcome::Await { calls, next, passing } => StepResult::Await { calls, next, passing },
             Outcome::Forward(p, exit) => StepResult::Forward(p, exit),
             Outcome::Done(v, exit) => StepResult::Done(
                 serde_json::to_vec(&v)
@@ -866,8 +867,26 @@ pub struct StepGas {
     pub detached: &'static [Option<u64>],
     /// Minimum static gas of a call the step's receipt forwards to.
     pub forward: Option<u64>,
+    /// Per awaited call, the depth its plan reserves (ADR 0010); empty if
+    /// none does, and in a profiling build.
+    pub depths: &'static [u32],
+    /// Per awaited call that reserves a depth, the gas a level burns
+    /// outside the flow's minimum.
+    pub levels: &'static [Option<u64>],
     /// The step's layout hash, which `flow-gas.lock` records.
     pub layout: u64,
+}
+
+/// How a receipt passes the gas it doesn't hold back down to calls that
+/// reserve a depth (ADR 0010).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Passing {
+    /// The flow's minimum, with its parameters and its calls' arguments at
+    /// their bounds: what each level of a recursion holds back.
+    pub minimum: u64,
+    /// What the receipts after this one reserve for depth calls: the
+    /// resume receipt's weight.
+    pub ahead: u64,
 }
 
 /// What every flow of one `#[flow]` block shares.
@@ -930,6 +949,30 @@ impl FlowMeta {
         let g = self.gas.get(next.step as usize)?;
         let bound = self.enforced(g.calls.get(i).copied().flatten())?;
         Some(planned_call_gas(bound, next, i))
+    }
+
+    /// The NEP-264 weight call `i` awaited into `next` gets when it
+    /// reserves a depth: the `N + 1` levels it reserves, each the flow's
+    /// minimum and what the level burns outside it (ADR 0010). 0 when it
+    /// reserves none, or the flow is unprofiled and passes nothing down.
+    /// More than its plan recorded is a depth profiling didn't see.
+    pub(crate) fn depth_weight(&self, next: &Continuation, i: usize, p: &Pending, minimum: u64) -> u64 {
+        let depth = p.depth();
+        if depth == 0 || self.unprofiled {
+            return 0;
+        }
+        let g = self.gas.get(next.step as usize);
+        let planned = g.and_then(|g| g.depths.get(i)).copied().unwrap_or(0);
+        if !PROFILE && depth > planned {
+            env::panic_str(&format!(
+                "near-flow: flow `{}`: the call to {} reserves a depth of {depth}, but its plan reserves {planned}: \
+                 run `cargo near-flow profile`",
+                self.name,
+                p.label()
+            ));
+        }
+        let level = g.and_then(|g| g.levels.get(i)).copied().flatten().unwrap_or(0);
+        u64::from(depth + 1).saturating_mul(minimum.saturating_add(level))
     }
 
     /// The static gas planned for `step`'s forwarded call, as
@@ -1020,6 +1063,7 @@ impl FlowMeta {
         vars: Vec<Vec<u8>>,
         calls_meta: CallsMeta,
         reserve: u64,
+        passing: Passing,
         calls: Vec<Pending>,
         planned: bound::Size,
     ) -> Exit<R> {
@@ -1038,7 +1082,7 @@ impl FlowMeta {
                 self.name, planned.len
             ));
         }
-        Exit::Await { calls, next }
+        Exit::Await { calls, next, passing }
     }
 
     /// The exit at `index`, as `kind at file:line`.
@@ -1580,7 +1624,7 @@ pub fn read_state_len(key: &[u8]) -> u64 {
 /// and the contract's state at its length now. Before step 0 runs, the
 /// arguments of the calls the entry's receipt schedules are left out, and
 /// `with_args` is the budget with them at their bounds, for the message.
-pub fn check_budget(meta: &FlowMeta, budget: u64, with_args: u64) {
+pub fn check_budget(meta: &FlowMeta, budget: u64, with_args: u64, full: impl FnOnce() -> u64) {
     let prepaid = env::prepaid_gas();
     if budget > config::fees::MAX_PREPAID_GAS {
         env::panic_str(&format!(
@@ -1600,8 +1644,14 @@ pub fn check_budget(meta: &FlowMeta, budget: u64, with_args: u64) {
         } else {
             String::new()
         };
+        let full = full();
+        let depths = if full > with_args.max(budget) {
+            format!(", and {} ({full} gas) for the depths its calls reserve", tgas(full))
+        } else {
+            String::new()
+        };
         env::panic_str(&format!(
-            "near-flow: flow `{}` needs at least {} of prepaid gas ({} gas){up_to}, got {}",
+            "near-flow: flow `{}` needs at least {} of prepaid gas ({} gas){up_to}{depths}, got {}",
             meta.name,
             tgas(budget),
             budget,
@@ -1919,8 +1969,9 @@ fn planned_call_gas(bound: u64, next: &Continuation, i: usize) -> near_sdk::Gas 
 /// Returns the finalizer, which the caller returns with `promise_return`.
 fn schedule_step(
     meta: &FlowMeta,
-    calls: Vec<Pending>,
+    mut calls: Vec<Pending>,
     mut next: Continuation,
+    passing: Passing,
     reporting: Option<Reporting>,
 ) -> Promise {
     // The entry receipt isn't reported: its gas is the caller's.
@@ -1929,6 +1980,24 @@ fn schedule_step(
         with_ended_step(|s| log_schedule(s, Some(next.step), &calls, None));
     }
     let gas = meta.gas.get(next.step as usize).unwrap_or_else(|| env::panic_str("near-flow: unknown step"));
+    // A receipt on the way to a call that reserves a depth passes the gas
+    // it doesn't hold back down, by weight: to those calls, in proportion
+    // to their reservations, and to its resume receipt, for those after
+    // it. Nothing else shares it (ADR 0010).
+    let weights: Vec<u64> =
+        calls.iter().enumerate().map(|(i, p)| meta.depth_weight(&next, i, p, passing.minimum)).collect();
+    let passes = !meta.unprofiled && (passing.ahead > 0 || weights.iter().any(|&w| w > 0));
+    if passes {
+        calls.iter_mut().zip(&weights).filter(|(_, &w)| w == 0).for_each(|(p, _)| p.passing_by());
+    }
+    // A call that reserves a depth has no static gas: its plan is the
+    // weight.
+    let planned: Vec<Option<near_sdk::Gas>> = (0..calls.len())
+        .map(|i| match weights[i] {
+            0 => meta.planned_call(&next, i),
+            _ => Some(near_sdk::Gas::from_gas(0)),
+        })
+        .collect();
     let finalize_args = FinalizeArgs {
         flow: next.flow,
         step: next.step,
@@ -1949,11 +2018,8 @@ fn schedule_step(
         // A `Promise` creates its receipt when dropped, after this report:
         // the calls, the resume and finalizer receipts, their static gas,
         // and returning the finalizer are all still to come.
-        let calls_gas: u64 = calls
-            .iter()
-            .enumerate()
-            .map(|(i, p)| call_cost(p, meta.planned_call(&next, i).unwrap_or_default()))
-            .sum();
+        let calls_gas: u64 =
+            calls.iter().enumerate().map(|(i, p)| call_cost(p, planned[i].unwrap_or_default())).sum();
         let resume_len = (resume_args.len() as u64) + MAX_REPORT_NOTE;
         let deps = next.caps.len().max(1) as u64;
         let children = calls_gas
@@ -1972,15 +2038,15 @@ fn schedule_step(
             resume_args = encode(&next);
         }
     }
-    let mut calls = calls.into_iter().enumerate().map(|(i, p)| p.build_in(meta.planned_call(&next, i)));
+    let mut calls = calls.into_iter().enumerate().map(|(i, p)| match weights[i] {
+        0 => p.build_in(planned[i]),
+        w => p.build_passing(w),
+    });
     // An empty `join_all` resumes at once.
     let joined = calls.next().map(|first| calls.fold(first, Promise::and));
-    let resume = own_call(
-        meta.resume_method,
-        resume_args,
-        near_sdk::Gas::from_gas(next.reserve),
-        meta.resume_weight(),
-    );
+    let resume_weight = if passes { passing.ahead } else { meta.resume_weight() };
+    let resume =
+        own_call(meta.resume_method, resume_args, near_sdk::Gas::from_gas(next.reserve), resume_weight);
     let finalize = own_call(meta.finalize_method, finalize_args, near_sdk::Gas::from_gas(finalize_gas), 0);
     match joined {
         Some(joined) => joined.then(resume).then(finalize),
@@ -2028,8 +2094,8 @@ pub fn entry<C: 'static, T: serde::Serialize>(
         // `Err` in step 0 reverts the step, as near-sdk's `#[handle_result]`
         // does: nothing external has happened yet.
         Outcome::Fail(msg, _) => env::panic_str(&msg),
-        Outcome::Await { calls, next } => {
-            PromiseOrValue::Promise(schedule_step(handle.meta, calls, next, None))
+        Outcome::Await { calls, next, passing } => {
+            PromiseOrValue::Promise(schedule_step(handle.meta, calls, next, passing, None))
         }
         // No finalizer above step 0: the caller receives the callee's result
         // directly.
@@ -2109,8 +2175,8 @@ impl Reporting {
 pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
     let charged = (meta.outcome)();
     let outcome = match result {
-        StepResult::Await { calls, next } => {
-            return schedule_step(meta, calls, next, Some(r)).as_return().detach();
+        StepResult::Await { calls, next, passing } => {
+            return schedule_step(meta, calls, next, passing, Some(r)).as_return().detach();
         }
         StepResult::Forward(p, exit) => {
             let trace_prefix = if TRACE { with_ended_step(|s| prefix(meta, &s.trace)) } else { None };

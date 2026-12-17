@@ -32,7 +32,8 @@ use proc_macro::TokenStream;
 ///   state may grow while a flow is in flight, which the budget charges
 ///   every receipt that loads it for.
 /// - `warn_prepaid_gas_above = <Gas>`: a flow that needs more prepaid gas
-///   than this gets a compile warning (default `Gas::from_tgas(500)`). A
+///   than this, with the depths its calls reserve, gets a compile warning
+///   (default `Gas::from_tgas(500)`). A
 ///   `Gas` expression the compiler evaluates, such as `Gas::from_tgas(300)`
 ///   or a named constant.
 /// - `report_gas_above_percent = <1..=100>`: a resume receipt or finalizer

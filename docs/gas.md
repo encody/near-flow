@@ -171,6 +171,51 @@ no share), as `ft_transfer_call` does by convention. near-flow-ext-nep's receive
 declare it in their interfaces (`#[exact_gas]`), so their calls need nothing written.
 Profiling warns that it is below the gas used, which is the point.
 
+## Calls that come back
+
+A call can come back to its own call site: a flow that awaits itself, flows that await
+each other, a callee that calls back. Each time it does, the flow's entry runs again, and
+demands its budget again. So a recursive call reserves gas for how deep it goes, with
+`.reserve_depth::<N>()` ([ADR 0010](adr/0010-calls-that-come-back.md)):
+
+```rust
+match ext_probe::ext_awaitable(env::current_account_id())
+    .descend(depth - 1)
+    .reserve_depth::<3>()
+    .await
+```
+
+`N` is how many times the call may come back to this call site, nested, inside the call.
+Every awaited call has a depth, 0 by default. Profiling sees where a call site comes back,
+through any contracts, and fails if a test nests it deeper than its depth, or if no test
+makes a call with a depth of 1 or more come back. It records the gas each level of the
+recursion burns outside the flow's own receipts.
+
+A flow with a depth has two figures:
+
+- **its minimum**, without the depths, which its entry demands: the flow itself can't run
+  out of gas halfway;
+- **its budget**, the minimum plus, per call with `.reserve_depth::<N>()`, `N + 1` levels,
+  each the minimum plus what the level burns elsewhere. Attaching it guarantees the depth.
+
+An entry refused for too little gas names both. The receipts on the way to a call with a
+depth pass their unused gas down to it, across `.await`s, by weight: the call gets a weight
+of what it reserves, the resume receipt one of what the receipts after it reserve, and every
+other call in those receipts 0, whatever its `.gas_weight`. A call that needs more than its
+profiled gas there says so with `.reserve_gas` or `.exact_gas`. A call with a depth has no
+static gas, so it can't have `.exact_gas`; it is only for calls started with
+`ext_awaitable`, and only for awaited ones.
+
+**`.reserve_depth` sizes gas; it doesn't end a recursion.** A recursive flow ends by its
+own base case (`if depth == 0 { return 0; }`). Deeper than `N`, a level runs on whatever gas
+reaches it, and the first that can't start is refused, which the level above sees as a
+failed call and has to handle. Don't rely on running out of gas to stop a recursion: a
+refused level does nothing, and a failed call is an error, not a base case.
+
+A flow awaiting another flow is a call whose callee needs more than it burns: a flow's
+entry demands its minimum. State it on the interface, `#[reserve_gas(g)]`, with `g` at
+least the callee's minimum, which its refusal message names.
+
 ## Sizes
 
 Costs that grow with a size are charged at the size's bound, so no input the tests didn't
@@ -201,7 +246,7 @@ its image's Rust, whatever rust-toolchain.toml says, so profile with that Rust t
 
 ## Warnings and reports
 
-A flow that needs more than 500 Tgas of prepaid gas gives a compile warning, since a
+A flow that needs more than 500 Tgas of prepaid gas, with the depths its calls reserve, gives a compile warning, since a
 contract calling the flow needs room for its own receipts (`#[flow(warn_prepaid_gas_above = Gas::from_tgas(300))]`, any `Gas`
 expression the compiler can evaluate). The warning gives the budget as far as the macro
 knows it: before sizes, counting bounds written as constants as 1, and without a
