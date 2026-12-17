@@ -172,8 +172,8 @@ pub mod prices {
 /// The largest messages near-flow sends between its own receipts, for their
 /// fees. near-flow's format test checks each against its largest encoding.
 pub mod messages {
-    /// A trace id: a 32-byte seed in base58.
-    pub const TRACE_ID_LEN: usize = 44;
+    /// A trace id: a 32-byte seed in hex.
+    pub const TRACE_ID_LEN: usize = 64;
     /// The longest trace line, note line or reject message.
     pub const MAX_LINE: usize = 512;
     /// `FinalizeArgs`: `flow`, `step`, `outermost` and a trace id.

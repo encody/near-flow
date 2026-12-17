@@ -139,6 +139,15 @@ pub struct StepGas {
 }
 
 impl StepGas {
+    /// What of the step, beyond its numbers, decides the code near-flow
+    /// generates: how many calls and detached calls it plans for, and which
+    /// were built with near-sdk's builder. A profiling build reads the
+    /// numbers in a way that leaves its code the same
+    /// (`near_flow::__private::Planned`), but not these.
+    fn shape(&self) -> (usize, usize, &[usize], bool) {
+        (self.calls.len(), self.detached.len(), &self.prebuilt, self.forward_prebuilt)
+    }
+
     /// Awaited call `i`'s bound, if profiled.
     pub fn call(&self, i: usize) -> Option<u64> {
         self.calls.get(i).copied().flatten()
@@ -356,6 +365,23 @@ impl Lockfile {
                 Measured::Code | Measured::Note | Measured::Reject | Measured::Wrap => {}
             }
         }
+    }
+
+    /// Whether a build with this lockfile generates other code than one
+    /// with `before` (none, if `None`): whether a step's shape
+    /// ([`StepGas::shape`]) changed. A step of `before` with another layout
+    /// is for other code, so the build ignores it, as one that isn't there.
+    pub fn reshapes(&self, before: Option<&Lockfile>) -> bool {
+        let empty = StepGas::default();
+        self.flows.iter().any(|(flow, gas)| {
+            gas.steps.iter().any(|(n, step)| {
+                let old = before
+                    .and_then(|b| b.flows.get(flow)?.steps.get(n))
+                    .filter(|old| old.layout == step.layout)
+                    .unwrap_or(&empty);
+                old.shape() != step.shape()
+            })
+        })
     }
 
     /// A release build whose compiler isn't the one profiled. The Wasm
@@ -1240,6 +1266,27 @@ mod tests {
         assert!(lock.flows.is_empty());
         assert_eq!(lock.code_violation(1000), None);
         assert!(lock.code_violation(1001).unwrap().contains("larger than the 1000 bytes profiled"));
+    }
+
+    /// Only the shape of a step decides whether the build's code changes.
+    #[test]
+    fn a_new_call_or_layout_reshapes_and_new_numbers_do_not() {
+        let step = |calls: Vec<Option<u64>>, layout: &str| StepGas {
+            layout: Some(layout.to_owned()),
+            calls,
+            ..Default::default()
+        };
+        let lock = |s: StepGas| {
+            let mut lock = Lockfile::new();
+            lock.flows.entry("f".to_owned()).or_default().steps.insert("1".to_owned(), s);
+            lock
+        };
+        let before = lock(step(vec![Some(10)], "a"));
+        assert!(!lock(step(vec![Some(20)], "a")).reshapes(Some(&before)), "numbers only");
+        assert!(lock(step(vec![Some(10), None], "a")).reshapes(Some(&before)), "a second call");
+        assert!(lock(step(vec![Some(10)], "b")).reshapes(Some(&before)), "other code");
+        assert!(lock(step(vec![Some(10)], "a")).reshapes(None), "a first lockfile");
+        assert!(!lock(step(vec![], "a")).reshapes(None), "a step with no calls has the empty shape");
     }
 
     /// A release built by another compiler than the profiled one fails.

@@ -186,7 +186,7 @@ fn an_interface_exact_setting_is_a_call_exact_setting() {
 /// will use.
 #[test]
 #[should_panic(
-    expected = "needs at least 44.9 Tgas of prepaid gas (44850799929300 gas), up to 69.8 Tgas (69762408605652 gas)"
+    expected = "needs at least 44.9 Tgas of prepaid gas (44851582830680 gas), up to 69.8 Tgas (69763191507032 gas)"
 )]
 fn the_default_budget_is_a_minimum() {
     tester(20).start(|c| c.read(svc()));

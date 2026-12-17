@@ -313,6 +313,7 @@ impl G {
     fn tokens(&self, names: &Names, render: Render) -> TokenStream {
         let p = quote!(::near_flow::__private);
         match self {
+            G::Lit(v) if matches!(render, Render::Runtime(_)) => planned(*v),
             G::Lit(v) => quote!(#v),
             G::Sum(v) if v.is_empty() => quote!(0u64),
             G::Sum(v) => {
@@ -355,6 +356,15 @@ impl G {
             G::Term(_, g) | G::Group(_, g) => g.tokens(names, render),
         }
     }
+}
+
+/// A number the code reads at run time, as [`near_flow::__private::Planned`]
+/// keeps it: in a profiling build, the code is the same whatever the value.
+fn planned(v: u64) -> TokenStream {
+    quote!({
+        static PLANNED: ::near_flow::__private::Planned = ::near_flow::__private::Planned::new(#v);
+        PLANNED.get()
+    })
 }
 
 #[derive(Default)]
@@ -584,7 +594,7 @@ impl Plan {
     /// [`Plan::budget`] with sizes, from the costs function's result `costs`.
     pub fn runtime_budget(&self, names: &Names, costs: &Ident) -> TokenStream {
         let entry = names.receipt_at(0);
-        let reject = self.shared.reject_cost();
+        let reject = planned(self.shared.reject_cost());
         quote!(#costs[Self::#entry].saturating_add(#reject))
     }
 
@@ -612,11 +622,13 @@ impl Plan {
                 let detached = s.detached.iter().map(bound);
                 let forward = bound(&s.forward);
                 let layout = s.layout;
+                // A profiling build enforces no call's bound: it leaves them
+                // out, so that they don't change its data.
                 quote!(::near_flow::__private::StepGas {
-                    finalize: #finalize,
-                    calls: #calls,
-                    detached: &[#(#detached),*],
-                    forward: #forward,
+                    finalize: ::near_flow::__private::Planned::new(#finalize),
+                    calls: if ::near_flow::__private::PROFILE { &[] } else { #calls },
+                    detached: if ::near_flow::__private::PROFILE { &[] } else { &[#(#detached),*] },
+                    forward: if ::near_flow::__private::PROFILE { ::core::option::Option::None } else { #forward },
                     layout: #layout,
                 })
             })

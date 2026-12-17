@@ -125,6 +125,13 @@ and records the gas profiles of their receipts, so no transaction goes unmeasure
 `trace`, so the bounds hold for traced deployments. A wasm build of a contract with no
 lockfile fails until it is profiled or opts out ([below](#unprofiled-flows)).
 
+A profiling build measures the same gas whatever its lockfile holds, so profiling again
+gives the same lockfile and `profile --check` passes after `profile`. It keeps each number of
+the plan as data and reads it at run time, leaves out the calls' bounds, which it doesn't
+enforce, and traces numbers that depend on the plan as `????`, reporting every receipt's
+usage. Only a change to which calls the plan has, which the code decides, changes the
+build's code: `profile` then profiles once more with the new plan.
+
 ## Gas settings
 
 Where profiling can't see the worst case (a callee that differs from the one tests use, a

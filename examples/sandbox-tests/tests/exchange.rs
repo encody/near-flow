@@ -318,9 +318,13 @@ async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
 }
 
 /// At the default threshold, a flow within its reservation reports nothing.
+/// (A profiling build reports every receipt.)
 #[tokio::test]
 async fn nothing_is_reported_within_the_default_threshold() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
+        if near_flow_profile::profiling() {
+            return Ok(());
+        }
         let probe = sb.deploy("probe", probe()).await?;
         send(&probe, probe.account_id(), call("new", json!({}))).await?.result()?;
         let ft = deploy_new(sb, "ft", "near-flow-example-mock-ft").await?;
@@ -414,6 +418,13 @@ fn logs(res: &FinalExecutionOutcome) -> Vec<String> {
     res.logs().filter(|l| l.starts_with("near-flow: ")).map(str::to_owned).collect()
 }
 
+/// [`logs`] without the lines that only report usage, which a profiling
+/// build writes for every receipt, so that the same lines are left in any
+/// build. (A step's report is a note on the next resume's line.)
+fn trace_lines(res: &FinalExecutionOutcome) -> Vec<String> {
+    logs(res).into_iter().filter(|l| !l.ends_with("reserved for its own code")).collect()
+}
+
 #[tokio::test]
 async fn debug_tracing_on_chain() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
@@ -426,7 +437,7 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
         // `Ok`: entry, resume, outermost finalizer, each with a source location.
         let res = run("ok").await?;
         assert!(res.is_success(), "{res:#?}");
-        let lines = logs(&res);
+        let lines = trace_lines(&res);
         assert_eq!(lines.len(), 3, "{lines:#?}");
         let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
         assert!(lines.iter().all(|l| l.contains(&id)), "every line carries the flow id: {lines:#?}");
@@ -443,12 +454,12 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
 
         // `Err` in a later step: the outermost finalizer names the exit, then
         // `__flow_reject` logs the failure.
-        let lines = logs(&run("err").await?);
+        let lines = trace_lines(&run("err").await?);
         assert!(lines.iter().any(|l| l.contains("failed: tail at examples/probe/src/lib.rs:")), "{lines:#?}");
         assert!(lines.iter().any(|l| l.contains("rejecting: probe: asked to fail")), "{lines:#?}");
 
         // A panic: the outermost finalizer reports it.
-        let lines = logs(&run("panic").await?);
+        let lines = trace_lines(&run("panic").await?);
         assert!(
             lines.iter().any(|l| l.contains("failed: flow `reserve_and_check` failed: step 1 panicked")),
             "{lines:#?}"
@@ -457,12 +468,12 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
         // A nested finalizer that only passes the outcome up logs nothing:
         // three awaits, so entry + 3 resumes + the outermost finalizer.
         let res = send(&user, &probe, call("three_reads", json!({ "token": ft }))).await?;
-        assert_eq!(logs(&res).len(), 5, "{:#?}", logs(&res));
+        assert_eq!(trace_lines(&res).len(), 5, "{:#?}", trace_lines(&res));
 
         // `.forward()` after an `.await`: `__flow_wrap` logs the forwarded call.
         let args = json!({ "token": ft, "forward_to": ft });
         let res = send(&user, &probe, call("read_then_forward", args)).await?;
-        let lines = logs(&res);
+        let lines = trace_lines(&res);
         let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
         assert!(lines.iter().all(|l| l.contains(&id)), "every line carries the flow id: {lines:#?}");
         assert!(lines.iter().any(|l| l.ends_with("forwarded call committed")), "{lines:#?}");
