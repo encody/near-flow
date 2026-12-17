@@ -11,6 +11,12 @@ pub trait Token {
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
+/// The probe itself, for a flow that awaits a call to itself.
+#[near_flow::ext(ext_probe)]
+pub trait SelfProbe {
+    fn descend(&mut self, depth: u32) -> u32;
+}
+
 /// Derives its bound through near-flow's re-export, with no dependency on
 /// `borsh-bounded`.
 #[near(serializers = [borsh])]
@@ -173,6 +179,19 @@ impl Probe {
             total += balance.0;
         }
         Ok(U128(total))
+    }
+
+    /// Recursion: awaits a call to itself, `depth` levels deep. Returns how
+    /// many levels below this one ran: a level whose call to the next fails
+    /// counts none below it.
+    pub async fn descend(&mut self, depth: u32) -> u32 {
+        if depth == 0 {
+            return 0;
+        }
+        match ext_probe::ext_awaitable(env::current_account_id()).descend(depth - 1).await {
+            Ok(Ok(below)) => below + 1,
+            _ => 0,
+        }
     }
 
     /// An `.await`, then a tail call: the forwarded result goes through
