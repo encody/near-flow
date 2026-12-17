@@ -172,9 +172,7 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   which the finalizers pass on; a forwarded call's result, which `__flow_wrap` passes on), a
   gas setting larger than any profiled test made it (it reverts its step), an unprofiled flow
   beyond the defaults or its declared `min_prepaid_gas`, and weights other than the default 1
-  on calls a receipt makes beside one built with near-sdk's builder. After
-  `cargo near-flow profile` creates a lockfile, run `cargo clean -p <contract>` once so
-  that cargo rebuilds it whenever the lockfile changes.
+  on calls a receipt makes beside one built with near-sdk's builder.
 - These ADR items are not implemented yet: `#[flow(stored)]`, `flow::signal`, and NEP-297
   events.
 - Loop and `join_all` budgets cover their full bound. A `continue` that skips an iteration's
