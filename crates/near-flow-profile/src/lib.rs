@@ -358,6 +358,24 @@ impl Lockfile {
         }
     }
 
+    /// A release build whose compiler isn't the one profiled. The Wasm
+    /// names its compiler: the standard library's source paths in its panic
+    /// messages are `/rustc/<commit>/library/..`. One that names none, or a
+    /// `rustc_version` with no commit (a local build of rustc), passes.
+    pub fn compiler_violation(&self, wasm: &[u8]) -> Option<String> {
+        let profiled = self.rustc_version.as_deref()?;
+        let short = profiled.split_once('(')?.1.split_whitespace().next()?;
+        let built = rustc_commit(wasm)?;
+        (!built.starts_with(short)).then(|| {
+            format!(
+                "the release Wasm was built by the Rust compiler at commit {}, but it was profiled with \
+                 `{profiled}`: another compiler builds other code, which uses other gas. Profile with the \
+                 Rust you deploy with (the reproducible-build image's, in rust-toolchain.toml)",
+                &built[..short.len()]
+            )
+        })
+    }
+
     /// A release build of `bytes` bytes, compared with the profiled Wasm.
     pub fn code_violation(&self, bytes: u64) -> Option<String> {
         match self.code_size {
@@ -474,6 +492,18 @@ pub fn defaults_exceeded(observations: &[Observation]) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The commit of the compiler that built `wasm`, from a standard library
+/// source path in it: `/rustc/<40 hex digits>/`.
+fn rustc_commit(wasm: &[u8]) -> Option<&str> {
+    const PREFIX: &[u8] = b"/rustc/";
+    (0..wasm.len()).find_map(|i| {
+        let commit = wasm.get(i..)?.strip_prefix(PREFIX)?.get(..41)?;
+        let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
+        (commit[..40].iter().all(hex) && commit[40] == b'/')
+            .then(|| std::str::from_utf8(&commit[..40]).ok())?
+    })
 }
 
 /// The largest Wasm the observations loaded, in bytes.
@@ -1210,6 +1240,23 @@ mod tests {
         assert!(lock.flows.is_empty());
         assert_eq!(lock.code_violation(1000), None);
         assert!(lock.code_violation(1001).unwrap().contains("larger than the 1000 bytes profiled"));
+    }
+
+    /// A release built by another compiler than the profiled one fails.
+    #[test]
+    fn the_release_compiler_is_checked() {
+        let lock = Lockfile {
+            rustc_version: Some("rustc 1.95.0 (59807616e 2026-04-14)".to_owned()),
+            ..Lockfile::new()
+        };
+        let path = |commit: &str| format!("\0x/rustc/{commit}/library/core/src/fmt.rs\0").into_bytes();
+        assert_eq!(lock.compiler_violation(&path(&format!("59807616e{}", "0".repeat(31)))), None);
+        let other = lock.compiler_violation(&path(&format!("58cf8f9c3{}", "1".repeat(31)))).unwrap();
+        assert!(other.contains("commit 58cf8f9c3") && other.contains("rustc 1.95.0"), "{other}");
+        // Nothing to compare: no path, or no commit recorded.
+        assert_eq!(lock.compiler_violation(b"/rustc/short/"), None);
+        let local = Lockfile { rustc_version: Some("rustc 1.95.0-dev".to_owned()), ..Lockfile::new() };
+        assert_eq!(local.compiler_violation(&path(&"a".repeat(40))), None);
     }
 
     /// The build tools' versions are written and read back.

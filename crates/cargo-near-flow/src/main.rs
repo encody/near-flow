@@ -1,7 +1,7 @@
 //! `cargo near-flow profile`: runs a workspace's sandbox tests with gas
 //! profiling on and writes each contract crate's `flow-gas.lock`.
 //! `cargo near-flow check-wasm`: fails when a release Wasm is larger than the
-//! one profiled.
+//! one profiled, or was built by another Rust compiler.
 //! `cargo near-flow budget`: runs a workspace's tests and shows what each
 //! flow's budget is made of.
 
@@ -396,15 +396,15 @@ fn wasm_violations(meta: &Metadata, wasm: &[PathBuf]) -> Result<Vec<String>, Str
             return Err(format!("{}: no workspace member's cdylib is named after it", wasm.display()));
         };
         let path = package.manifest_path.parent().expect("manifest has a directory").join(FILE_NAME);
-        let bytes = std::fs::metadata(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?.len();
+        let code = std::fs::read(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
+        let bytes = code.len() as u64;
         let lock = Lockfile::load(&path, false)?.lockfile().unwrap_or_else(Lockfile::new);
-        match lock.code_violation(bytes) {
-            Some(violation) => violations.push(format!("{}: {violation}", package.name)),
-            None => {
-                let profiled = lock.code_size.expect("a lockfile with no size is a violation");
-                println!("{}: {bytes} bytes, within the {profiled} bytes profiled", wasm.display());
-            }
+        let found = [lock.code_violation(bytes), lock.compiler_violation(&code)];
+        if found.iter().all(Option::is_none) {
+            let profiled = lock.code_size.expect("a lockfile with no size is a violation");
+            println!("{}: {bytes} bytes, within the {profiled} bytes profiled", wasm.display());
         }
+        violations.extend(found.into_iter().flatten().map(|v| format!("{}: {v}", package.name)));
     }
     Ok(violations)
 }

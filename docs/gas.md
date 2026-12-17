@@ -178,9 +178,12 @@ decoding, encoding and writing it at that length plus `#[flow(state_headroom = .
 by default). The length is the stored state's when the receipt plans: growth after that,
 the flow's own included, must fit the headroom. The entry's budget check fails outright, with
 the state's size, past 1 Pgas. `cargo near-flow check-wasm <release.wasm>` fails when the
-release Wasm is larger than the profiled one, since contract loading is charged per byte. Build
+release Wasm is larger than the profiled one, since contract loading is charged per byte, or
+when another Rust compiler built it than the lockfile's `rustc_version`, since other code uses
+other gas: the Wasm names its compiler's commit in the standard library's source paths. Build
 the release Wasm the way the profiled one was, with `cargo near build` of the same cargo-near
-version: a plain `cargo build` skips wasm-opt and comes out larger.
+version: a plain `cargo build` skips wasm-opt and comes out larger. A reproducible build uses
+its image's Rust, whatever rust-toolchain.toml says, so profile with that Rust too.
 
 ## Warnings and reports
 

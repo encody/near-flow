@@ -122,7 +122,7 @@ The runtime budget check uses the bounds, except where the entry already knows a
 
 **near-flow's own receipts.** `__flow_note`, `__flow_reject` and `__flow_wrap` are charged their code, profiled from any test that creates them or a default otherwise, plus the longest line each is sent, by size. Their code is near-flow's, the same in every contract, so a default isn't a gap.
 
-**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow check-wasm <wasm>..` fails when a release build is larger, since contract loading is charged per byte.
+**Code size.** The lockfile records the size of the profiled Wasm. `cargo near-flow check-wasm <wasm>..` fails when a release build is larger, since contract loading is charged per byte. *Amended:* it also fails when the release was built by another Rust compiler than the one profiled, read from the `/rustc/<commit>/` source paths in the Wasm: a reproducible build uses its image's Rust, which can differ from the developer's.
 
 **Calls built with near-sdk's builder.** Their arguments are already encoded inside a `Promise` near-flow can't read, so they are charged at the contract's argument cap but never checked against it.
 
