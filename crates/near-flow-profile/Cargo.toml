@@ -10,13 +10,10 @@ keywords = ["near", "gas", "profiling", "smart-contracts"]
 categories = ["cryptography::cryptocurrencies", "development-tools::profiling"]
 
 [features]
-# `sandbox`, the runner for sandbox tests built on near-workspaces.
+# `sandbox`, the runner for sandbox tests, with near-kit as the client.
 sandbox = [
-    "dep:near-workspaces",
+    "dep:near-kit",
     "dep:near-sandbox",
-    "dep:near-primitives",
-    "dep:near-jsonrpc-client",
-    "dep:near-jsonrpc-primitives",
     "dep:tokio",
     "dep:futures-util",
     "dep:cargo-near-build",
@@ -31,15 +28,11 @@ near-flow-gas.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-near-workspaces = { version = "0.24", default-features = false, features = ["experimental"], optional = true }
-# Starting the node near-workspaces attaches to, with its config.
-near-sandbox = { version = "0.4", optional = true }
-# near-workspaces' RPC types.
-near-primitives = { version = "0.38", optional = true }
-near-jsonrpc-client = { version = "0.23", optional = true }
-near-jsonrpc-primitives = { version = "0.38", optional = true }
-# Backoff between RPC retries; near-workspaces already runs on tokio.
-tokio = { version = "1", features = ["rt", "time"], optional = true }
+near-kit = { version = "0.35", optional = true }
+# Starting the node, with its config.
+near-sandbox = { version = "0.5", optional = true }
+# Building off the async runtime's threads; near-kit already runs on tokio.
+tokio = { version = "1", features = ["rt"], optional = true }
 # Recording after a test that panicked.
 futures-util = { version = "0.3", optional = true }
 # Running the installed `cargo near build`, without building cargo-near.

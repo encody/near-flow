@@ -98,9 +98,14 @@ tests run in `near_flow_profile::sandbox` (feature `sandbox`):
 #[tokio::test]
 async fn withdraw() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
-        let alice = sb.account("alice").await?;
+        let alice = sb.account("alice").await?; // a near-kit `SigningNear`
         let exchange = sb.deploy("exchange", "my-exchange").await?; // a package of the workspace
-        // near-workspaces from here: `sb` derefs to the sandbox's `Worker`.
+        // near-kit from here: `sb.near()` for views, an account to send.
+        alice
+            .transaction(exchange.account_id().clone())
+            .add_action(FunctionCall::new("withdraw").args(json!({ "amount": "10" })).gas(Gas::from_tgas(300)))
+            .await?
+            .result()?;
         Ok(())
     })
     .await
@@ -111,6 +116,8 @@ async fn withdraw() -> anyhow::Result<()> {
 [`cargo near build`](https://github.com/near/cargo-near#installation), adding near-flow's
 `profile` feature when profiling, and deploys it at a fixed name, as `sb.account` creates
 accounts: names decide where accounts sit in the state trie, and so what reading them costs.
+Each is a [near-kit](https://docs.rs/near-kit) `SigningNear` that signs as its account, a
+contract's included; the node runs with [near-sandbox](https://docs.rs/near-sandbox).
 `Build::package(..).features([..])` builds with some of the package's features. When the body
 is done, even if it failed, the runner reads every transaction the sandbox ran from its RPC
 and records the gas profiles of their receipts, so no transaction goes unmeasured (see

@@ -4,42 +4,33 @@
 
 mod common;
 
-use common::{example_token, ft_register};
-use near_workspaces::types::{Gas, NearToken};
+use common::{call, deploy_new, example_token, ft_register, send};
+use near_kit::{Gas, NearToken};
 use serde_json::{json, Value};
 
 #[tokio::test]
 async fn holdings_reads_every_token_at_once() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let (alice, bob) = (sb.account("alice").await?, sb.account("bob").await?);
-        let portfolio = sb.deploy("portfolio", "near-flow-example-portfolio").await?;
-        portfolio.call("new").transact().await?.into_result()?;
+        let portfolio = deploy_new(sb, "portfolio", "near-flow-example-portfolio").await?;
         let a = example_token(sb, "a", &alice, "1000").await?;
         let b = example_token(sb, "b", &bob, "500").await?;
-        ft_register(&bob, &b, alice.id()).await?;
-        bob.call(b.id(), "ft_transfer")
-            .args_json(json!({ "receiver_id": alice.id(), "amount": "20" }))
-            .deposit(NearToken::from_yoctonear(1))
-            .transact()
-            .await?
-            .into_result()?;
+        ft_register(&bob, &b, alice.account_id()).await?;
+        let transfer = call("ft_transfer", json!({ "receiver_id": alice.account_id(), "amount": "20" }));
+        send(&bob, &b, transfer.deposit(NearToken::from_yoctonear(1))).await?.result()?;
 
-        let missing = format!("missing.{}", sb.root_account()?.id());
-        let tokens = json!([a.id(), b.id(), missing, portfolio.id()]);
-        let res = bob
-            .call(portfolio.id(), "holdings")
-            .args_json(json!({ "account_id": alice.id(), "tokens": tokens }))
-            .max_gas()
-            .transact()
-            .await?;
-        let holdings: Value = res.clone().json()?;
+        let missing = format!("missing.{}", sb.root().account_id());
+        let tokens = json!([a, b, missing, portfolio]);
+        let args = json!({ "account_id": alice.account_id(), "tokens": tokens });
+        let res = send(&bob, &portfolio, call("holdings", args)).await?;
+        let holdings: Value = res.json()?;
         assert_eq!(
             holdings,
             json!([
-                { "token": a.id(), "balance": "1000" },
-                { "token": b.id(), "balance": "20" },
+                { "token": a, "balance": "1000" },
+                { "token": b, "balance": "20" },
                 { "token": missing, "balance": null },
-                { "token": portfolio.id(), "balance": null },
+                { "token": portfolio, "balance": null },
             ]),
             "{res:#?}"
         );
@@ -54,28 +45,19 @@ async fn holdings_reads_every_token_at_once() -> anyhow::Result<()> {
 async fn sixteen_reads_run_on_60_tgas() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let alice = sb.account("alice").await?;
-        let portfolio = sb.deploy("portfolio", "near-flow-example-portfolio").await?;
-        portfolio.call("new").transact().await?.into_result()?;
+        let portfolio = deploy_new(sb, "portfolio", "near-flow-example-portfolio").await?;
         let a = example_token(sb, "a", &alice, "1000").await?;
-        let tokens: Vec<_> = (0..16).map(|_| a.id().clone()).collect();
-        let res = alice
-            .call(portfolio.id(), "holdings")
-            .args_json(json!({ "account_id": alice.id(), "tokens": tokens }))
-            .gas(Gas::from_tgas(60))
-            .transact()
-            .await?;
-        let holdings: Vec<Value> = res.clone().json()?;
-        assert_eq!(holdings.len(), 16, "{res:#?}");
-        assert!(holdings.iter().all(|h| h["balance"] == "1000"));
+        let holdings = |n: usize| {
+            let args = json!({ "account_id": alice.account_id(), "tokens": vec![&a; n] });
+            send(&alice, &portfolio, call("holdings", args).gas(Gas::from_tgas(60)))
+        };
 
-        let tokens: Vec<_> = (0..17).map(|_| a.id().clone()).collect();
-        let res = alice
-            .call(portfolio.id(), "holdings")
-            .args_json(json!({ "account_id": alice.id(), "tokens": tokens }))
-            .gas(Gas::from_tgas(60))
-            .transact()
-            .await?;
-        let err = format!("{:?}", res.into_result().expect_err("seventeen tokens"));
+        let res = holdings(16).await?;
+        let read: Vec<Value> = res.json()?;
+        assert_eq!(read.len(), 16, "{res:#?}");
+        assert!(read.iter().all(|h| h["balance"] == "1000"));
+
+        let err = format!("{:?}", holdings(17).await?.result().expect_err("seventeen tokens"));
         assert!(err.contains("17 items, more than the 16 allowed"), "{err}");
         Ok(())
     })

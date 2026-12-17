@@ -2,42 +2,42 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 5
-code_size = 222486
+code_size = 223057
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
 
 [flows.cancel.steps.0]
 layout = "42b44a4ff7f9bd5d"
-receipt = 1856493609911
+receipt = 1853951674252
 
 [flows.cancel.steps.1]
 layout = "805795dce06ee2ae"
-receipt = 1186409845718
-finalize = 623294751463
-calls = [1188234125438]
+receipt = 1185772390617
+finalize = 623605569740
+calls = [1183644664379]
 
 [flows.claim.steps.0]
 layout = "7cbe82a9f01a54f6"
-receipt = 1882480190385
+receipt = 1880517962834
 
 [flows.claim.steps.1]
 layout = "8e701bf106f639c6"
-receipt = 1184650184037
-finalize = 622673476477
-calls = [1192300893425]
+receipt = 1184108054008
+finalize = 622984294754
+calls = [1187737760558]
 
 [flows.ft_on_transfer.steps.0]
 layout = "e5ce6553265cae32"
-receipt = 1893864248364
+receipt = 1891612537660
 
 [flows.ft_on_transfer.steps.1]
 layout = "2079e0b03eba679e"
-receipt = 1343045296514
-finalize = 629706106077
-calls = [1187121733952]
+receipt = 1342208909877
+finalize = 630016924354
+calls = [1182705874409]
 
 [flows.ft_on_transfer.steps.2]
 layout = "13c286925bbb1b7e"
-receipt = 1339928841464
-finalize = 577876570945
-calls = [1192300893425]
+receipt = 1338858639747
+finalize = 578187389222
+calls = [1187737760558]

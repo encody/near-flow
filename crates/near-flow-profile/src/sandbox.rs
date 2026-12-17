@@ -3,24 +3,18 @@
 //! deploys them at fixed names. Under `cargo near-flow profile`, it records
 //! every receipt the node ran.
 
-use std::collections::{BTreeSet, HashMap};
-use std::ops::Deref;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use futures_util::FutureExt;
-use near_jsonrpc_client::{methods, JsonRpcClient};
-use near_jsonrpc_primitives::types::chunks::ChunkReference;
-use near_jsonrpc_primitives::types::transactions::{RpcTransactionError, TransactionInfo};
-use near_primitives::hash::CryptoHash;
-use near_primitives::types::{AccountId, BlockId, BlockReference, Finality};
-use near_primitives::views::{FinalExecutionOutcomeViewEnum, TxExecutionStatus};
-use near_workspaces::error::SandboxErrorCode;
-use near_workspaces::network::{self, ValidatorKey};
-use near_workspaces::types::NearToken;
-use near_workspaces::{Account, Contract, Worker};
+use near_kit::protocol::Action;
+use near_kit::rpc::{BlockReference, Finality, TxExecutionStatus};
+use near_kit::signer::{InMemorySigner, SecretKey};
+use near_kit::{AccountId, CryptoHash, Near, NearToken, SigningNear};
+use serde::Deserialize;
 
 use crate::{
     append, observe, profiling, Measured, Observation, Receipt, CONTRACT_FEATURE, FILE_NAME, OUT_ENV,
@@ -40,15 +34,15 @@ use crate::{
 /// `fast_forward`s.
 pub async fn sandbox<T, E>(body: impl AsyncFnOnce(&Sandbox) -> Result<T, E>) -> Result<T, E>
 where
-    E: From<near_workspaces::error::Error>,
+    E: From<near_kit::Error>,
 {
-    let sandbox = Sandbox::start().await?;
+    let sandbox = Sandbox::start().await;
     if profiling() {
-        check_fees(&sandbox).await;
+        check_fees(sandbox.near()).await;
     }
     let result = AssertUnwindSafe(body(&sandbox)).catch_unwind().await;
     if let Some(path) = std::env::var_os(OUT_ENV) {
-        let recorded = AssertUnwindSafe(record(&sandbox, Path::new(&path))).catch_unwind().await;
+        let recorded = AssertUnwindSafe(record(sandbox.near(), Path::new(&path))).catch_unwind().await;
         // Its panic message is already out; a failed `body` says more.
         if let (Ok(Ok(_)), Err(panic)) = (&result, recorded) {
             std::panic::resume_unwind(panic);
@@ -57,34 +51,20 @@ where
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// A sandbox node, as near-workspaces runs it (this derefs to its
-/// [`Worker`]), with accounts and contracts at fixed names.
+/// A sandbox node, with accounts and contracts at fixed names under its
+/// root account.
 pub struct Sandbox {
-    worker: Worker<network::Sandbox>,
-    // The node, stopped when this is dropped.
-    _node: near_sandbox::Sandbox,
-}
-
-impl Deref for Sandbox {
-    type Target = Worker<network::Sandbox>;
-
-    fn deref(&self) -> &Worker<network::Sandbox> {
-        &self.worker
-    }
+    root: SigningNear,
+    node: near_sandbox::Sandbox,
 }
 
 impl Sandbox {
-    /// Starts a node as `near_workspaces::sandbox()` does (near-workspaces
-    /// 0.24's `SandboxServer::run_new_with_version`), but one that
-    /// keeps its blocks: [`record`] walks the chain back to genesis, and a
-    /// node garbage-collects the blocks of all but its last 5 epochs, which
-    /// are 60 blocks long in the sandbox. An archival node moves them to a
-    /// cold store instead, and its RPC reads both.
-    async fn start() -> near_workspaces::Result<Self> {
+    /// Starts a node that keeps its blocks: [`record`] walks the chain back
+    /// to genesis, and a node garbage-collects the blocks of all but its
+    /// last 5 epochs, which are 60 blocks long in the sandbox. An archival
+    /// node moves them to a cold store instead, and its RPC reads both.
+    async fn start() -> Self {
         let config = near_sandbox::SandboxConfig {
-            additional_accounts: vec![near_sandbox::GenesisAccount::default_with_name(
-                "registrar".parse().expect("a valid account id"),
-            )],
             additional_config: Some(serde_json::json!({
                 "archive": true,
                 "save_trie_changes": true,
@@ -95,33 +75,70 @@ impl Sandbox {
         };
         let node = near_sandbox::Sandbox::start_sandbox_with_config(config)
             .await
-            .map_err(|e| near_workspaces::error::Error::custom(SandboxErrorCode::RunFailure.into(), e))?;
-        let worker = near_workspaces::sandbox()
-            .rpc_addr(&node.rpc_addr)
-            .validator_key(ValidatorKey::HomeDir(node.home_dir.path().to_owned()))
-            .await?;
-        Ok(Sandbox { worker, _node: node })
+            .unwrap_or_else(|e| panic!("near-flow-profile: starting the sandbox: {e}"));
+        let key: SecretKey = near_sandbox::config::DEFAULT_GENESIS_ACCOUNT_PRIVATE_KEY
+            .parse()
+            .expect("near-sandbox's genesis key");
+        let root = Near::custom(node.rpc_addr.as_str(), "sandbox")
+            .build()
+            .with_signer(InMemorySigner::new(near_sandbox::config::DEFAULT_GENESIS_ACCOUNT, key));
+        Sandbox { root, node }
     }
 
-    /// An account at `name` under the root account, with 100 NEAR. Random
-    /// names (`dev_deploy`) put accounts at different places in the state
-    /// trie on each run, which changes the gas a receipt spends reading it:
-    /// fixed names make profiled gas reproducible.
-    pub async fn account(&self, name: &str) -> near_workspaces::Result<Account> {
-        Ok(self
-            .root_account()?
-            .create_subaccount(name)
-            .initial_balance(NearToken::from_near(100))
-            .transact()
-            .await?
-            .into_result()?)
+    /// The node, for reads and views.
+    pub fn near(&self) -> &Near {
+        self.root.near()
+    }
+
+    /// The root account, which every account here is under.
+    pub fn root(&self) -> &SigningNear {
+        &self.root
+    }
+
+    /// Produces `blocks` blocks at once.
+    pub async fn fast_forward(&self, blocks: u64) {
+        self.node
+            .fast_forward(blocks)
+            .await
+            .unwrap_or_else(|e| panic!("near-flow-profile: fast-forwarding: {e}"))
+    }
+
+    /// An account at `name` under the root account, with 100 NEAR, signing
+    /// as itself. Random names put accounts at different places in the
+    /// state trie on each run, which changes the gas a receipt spends
+    /// reading it: fixed names make profiled gas reproducible.
+    pub async fn account(&self, name: &str) -> Result<SigningNear, near_kit::Error> {
+        self.create(name, None).await
     }
 
     /// `contract` built with `cargo near build` (see [`Build`]) and
-    /// deployed at `name` (see [`Sandbox::account`]).
-    pub async fn deploy(&self, name: &str, contract: impl Into<Build>) -> near_workspaces::Result<Contract> {
+    /// deployed at `name` (see [`Sandbox::account`]): its account, signing
+    /// as itself.
+    pub async fn deploy(
+        &self,
+        name: &str,
+        contract: impl Into<Build>,
+    ) -> Result<SigningNear, near_kit::Error> {
         let wasm = contract.into().wasm().await;
-        Ok(self.account(name).await?.deploy(&wasm).await?.into_result()?)
+        self.create(name, Some(wasm)).await
+    }
+
+    async fn create(&self, name: &str, wasm: Option<Vec<u8>>) -> Result<SigningNear, near_kit::Error> {
+        let id: AccountId = format!("{name}.{}", self.root.account_id())
+            .parse()
+            .unwrap_or_else(|e| panic!("near-flow-profile: account name `{name}`: {e}"));
+        let key = SecretKey::generate_ed25519();
+        let mut tx = self
+            .root
+            .transaction(id.clone())
+            .add_action(Action::create_account())
+            .add_action(Action::transfer(NearToken::from_near(100)))
+            .add_action(Action::add_full_access_key(key.public_key()));
+        if let Some(wasm) = wasm {
+            tx = tx.add_action(Action::deploy_contract(wasm));
+        }
+        tx.await?.result()?;
+        Ok(self.near().clone().with_signer(InMemorySigner::new(id, key)))
     }
 }
 
@@ -308,68 +325,53 @@ fn record_code(package: &str, wasm: &[u8]) {
 }
 
 /// Appends the observations of every transaction the node ran, in order.
-async fn record(sandbox: &Sandbox, path: &Path) {
-    let client = JsonRpcClient::connect(sandbox.rpc_addr());
-    for (hash, signer) in transactions(&client).await {
-        let receipts = receipts(&client, hash, signer).await;
+async fn record(near: &Near, path: &Path) {
+    for (hash, signer) in transactions(near).await {
+        let receipts = receipts(near, hash, &signer).await;
         append(path, &observe(&receipts)).expect("near-flow-profile: writing observations");
     }
 }
 
-/// How many times a request to the node is made: 200 ms apart at first,
-/// doubling, so it waits about 3 s in all. A sandbox node under load
-/// (several in parallel, one per test) can turn a query down ("unable to
-/// fulfill the query request").
-const RPC_ATTEMPTS: u32 = 5;
+/// A chunk's transactions, as the `chunk` RPC method gives them.
+#[derive(Deserialize)]
+struct Chunk {
+    transactions: Vec<ChunkTransaction>,
+}
 
-async fn retry<T, E: std::fmt::Display>(what: &str, mut request: impl AsyncFnMut() -> Result<T, E>) -> T {
-    let mut attempt = 0;
-    loop {
-        match request().await {
-            Ok(response) => return response,
-            Err(e) if attempt + 1 == RPC_ATTEMPTS => {
-                panic!("near-flow-profile: {what} ({RPC_ATTEMPTS} attempts): {e}")
-            }
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis((1 << attempt) * 200)).await;
-                attempt += 1;
-            }
-        }
-    }
+#[derive(Deserialize)]
+struct ChunkTransaction {
+    hash: CryptoHash,
+    signer_id: AccountId,
 }
 
 /// Every transaction on the node's chain, oldest first: from its head back
 /// to genesis, the transactions of each block's new chunks. A chunk with no
 /// transactions has the empty Merkle root, and isn't asked for.
-async fn transactions(client: &JsonRpcClient) -> Vec<(CryptoHash, AccountId)> {
-    let block = async |block_reference: BlockReference| {
-        retry("reading a block", async || {
-            client.call(methods::block::RpcBlockRequest { block_reference: block_reference.clone() }).await
-        })
-        .await
+async fn transactions(near: &Near) -> Vec<(CryptoHash, AccountId)> {
+    let block = async |reference: BlockReference| {
+        near.rpc()
+            .block(reference)
+            .await
+            .unwrap_or_else(|e| panic!("near-flow-profile: reading a block: {e}"))
     };
     let mut transactions = Vec::new();
-    let mut head = block(BlockReference::Finality(Finality::None)).await;
+    let mut head = block(Finality::Optimistic.into()).await;
     loop {
         for chunk in head.chunks.iter().rev() {
-            if chunk.height_included != head.header.height || chunk.tx_root == CryptoHash::default() {
+            if chunk.height_included != head.header.height || chunk.tx_root == CryptoHash::ZERO {
                 continue;
             }
-            let chunk_id = chunk.chunk_hash;
-            let chunk = retry("reading a chunk", async || {
-                client
-                    .call(methods::chunk::RpcChunkRequest {
-                        chunk_reference: ChunkReference::ChunkHash { chunk_id },
-                    })
-                    .await
-            })
-            .await;
+            let chunk: Chunk = near
+                .rpc()
+                .request("chunk", serde_json::json!({ "chunk_id": chunk.chunk_hash.to_string() }))
+                .await
+                .unwrap_or_else(|e| panic!("near-flow-profile: reading a chunk: {e}"));
             transactions.extend(chunk.transactions.into_iter().rev().map(|t| (t.hash, t.signer_id)));
         }
-        if head.header.prev_hash == CryptoHash::default() {
+        if head.header.prev_hash == CryptoHash::ZERO {
             break;
         }
-        head = block(BlockReference::BlockId(BlockId::Hash(head.header.prev_hash))).await;
+        head = block(BlockReference::from(head.header.prev_hash)).await;
     }
     transactions.reverse();
     transactions
@@ -377,49 +379,31 @@ async fn transactions(client: &JsonRpcClient) -> Vec<(CryptoHash, AccountId)> {
 
 /// One transaction's receipts, with their gas profiles: none for one a
 /// chunk included that turned out invalid, which never ran.
-async fn receipts(client: &JsonRpcClient, tx_hash: CryptoHash, sender_account_id: AccountId) -> Vec<Receipt> {
-    let transaction_info = TransactionInfo::TransactionId { tx_hash, sender_account_id };
-    let outcome = retry("reading a transaction's receipts", async || {
-        // As near-workspaces asks, for nodes before `tx_status` had receipts.
-        #[allow(deprecated)]
-        let request = methods::EXPERIMENTAL_tx_status::RpcTransactionStatusRequest {
-            transaction_info: transaction_info.clone(),
-            wait_until: TxExecutionStatus::Final,
-        };
-        match client.call(request).await {
-            Ok(response) => Ok(response.final_execution_outcome),
-            Err(e) if matches!(e.handler_error(), Some(RpcTransactionError::UnknownTransaction { .. })) => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
-    })
-    .await;
-    let tx = match outcome {
-        None => {
+async fn receipts(near: &Near, tx_hash: CryptoHash, sender: &AccountId) -> Vec<Receipt> {
+    let response = match near.rpc().tx_status(&tx_hash, sender, TxExecutionStatus::Final).await {
+        Ok(response) => response,
+        Err(near_kit::rpc::RpcError::TransactionNotFound { .. }) => {
             eprintln!(
                 "near-flow-profile: skipping transaction {tx_hash}: the node has no outcome for it, as for one \
                  that was included but invalid"
             );
             return Vec::new();
         }
-        Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(tx)) => tx,
-        Some(_) => panic!("near-flow-profile: the node returned no receipts for a transaction"),
+        Err(e) => panic!("near-flow-profile: reading a transaction's receipts: {e}"),
     };
-    let refunds: std::collections::HashSet<_> =
+    let tx = response.outcome.expect("a final transaction has an outcome");
+    let refunds: HashSet<_> =
         tx.receipts.iter().filter(|r| r.predecessor_id == "system").map(|r| r.receipt_id).collect();
-    tx.final_outcome
-        .receipts_outcome
+    tx.receipts_outcome
         .into_iter()
         .map(|o| {
-            let costs = o.outcome.metadata.gas_profile.unwrap_or_default();
-            let gas = |c: &near_primitives::views::CostGasUsed| c.gas_used.as_gas();
+            let costs = o.outcome.metadata.and_then(|m| m.gas_profile).unwrap_or_default();
             // Every action cost a receipt pays is for receipts it creates,
             // but the data it returns to the receipts waiting for it.
             let creating = costs
                 .iter()
                 .filter(|c| c.cost_category == "ACTION_COST" && c.cost != "NEW_DATA_RECEIPT_BYTE")
-                .map(gas)
+                .map(|c| c.gas_used.as_gas())
                 .sum();
             Receipt {
                 refund: refunds.contains(&o.id),
@@ -427,7 +411,7 @@ async fn receipts(client: &JsonRpcClient, tx_hash: CryptoHash, sender_account_id
                 logs: o.outcome.logs,
                 children: o.outcome.receipt_ids.iter().map(ToString::to_string).collect(),
                 gas_burnt: o.outcome.gas_burnt.as_gas(),
-                spent: costs.iter().map(gas).sum(),
+                spent: costs.iter().map(|c| c.gas_used.as_gas()).sum(),
                 creating,
             }
         })
@@ -436,64 +420,77 @@ async fn receipts(client: &JsonRpcClient, tx_hash: CryptoHash, sender_account_id
 
 /// Fails unless the node charges [`costs::fees`] for the receipts
 /// near-flow creates and the host functions it prices.
-async fn check_fees(worker: &Worker<network::Sandbox>) {
+async fn check_fees(near: &Near) {
     use crate::costs::fees::*;
-    let config = worker
-        .protocol_config(BlockReference::Finality(Finality::Final))
+    let config: serde_json::Value = near
+        .rpc()
+        .request("EXPERIMENTAL_protocol_config", serde_json::json!({ "finality": "final" }))
         .await
         .unwrap_or_else(|e| panic!("near-flow-profile: reading the protocol config: {e}"));
     let mismatch = |what: &str| {
         format!(
             "near-flow-profile: the sandbox (protocol version {}) has another {what} than near-flow knows \
              (protocol version 88): update `near_flow_gas::costs::fees`",
-            config.protocol_version
+            config["protocol_version"]
         )
     };
-    let costs = &config.runtime_config.transaction_costs;
-    macro_rules! fee {
-        ($f:expr) => {
-            [$f.send_sir, $f.send_not_sir, $f.execution].map(|g| g.as_gas())
-        };
-    }
+    let at = |pointer: &str| {
+        config
+            .pointer(&format!("/runtime_config{pointer}"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("near-flow-profile: the protocol config has no {pointer}"))
+    };
+    let fee = |f: &str| {
+        let f = format!("/transaction_costs/{f}");
+        ["send_sir", "send_not_sir", "execution"].map(|k| at(&format!("{f}/{k}")))
+    };
     for (what, charged, known) in [
-        ("action receipt fee", fee!(costs.action_receipt_creation_config), [ACTION_RECEIPT; 3]),
-        ("data receipt fee", fee!(costs.data_receipt_creation_config.base_cost), [DATA_RECEIPT; 3]),
+        ("action receipt fee", fee("action_receipt_creation_config"), [ACTION_RECEIPT; 3]),
+        ("data receipt fee", fee("data_receipt_creation_config/base_cost"), [DATA_RECEIPT; 3]),
         (
             "data receipt byte fee",
-            fee!(costs.data_receipt_creation_config.cost_per_byte),
+            fee("data_receipt_creation_config/cost_per_byte"),
             [DATA_RECEIPT_BYTE_EXEC, DATA_RECEIPT_BYTE_SEND, DATA_RECEIPT_BYTE_EXEC],
         ),
         (
             "function call fee",
-            fee!(costs.action_creation_config.function_call_cost),
+            fee("action_creation_config/function_call_cost"),
             [FUNCTION_CALL_SEND, FUNCTION_CALL_SEND, FUNCTION_CALL_EXEC],
         ),
         (
             "function call byte fee",
-            fee!(costs.action_creation_config.function_call_cost_per_byte),
+            fee("action_creation_config/function_call_cost_per_byte"),
             [FUNCTION_CALL_BYTE_SEND_SIR, FUNCTION_CALL_BYTE_SEND, FUNCTION_CALL_BYTE_EXEC],
         ),
     ] {
         assert_eq!(charged, known, "{}", mismatch(what));
     }
-    let ext = &config.runtime_config.wasm_config.ext_costs;
-    for (what, charged, known) in [
-        ("`storage_read_base`", ext.storage_read_base, STORAGE_READ_BASE),
-        ("`storage_read_key_byte`", ext.storage_read_key_byte, STORAGE_READ_KEY_BYTE),
-        ("`storage_read_value_byte`", ext.storage_read_value_byte, STORAGE_READ_VALUE_BYTE),
-        ("`storage_write_value_byte`", ext.storage_write_value_byte, STORAGE_WRITE_VALUE_BYTE),
-        ("`storage_write_evicted_byte`", ext.storage_write_evicted_byte, STORAGE_WRITE_EVICTED_BYTE),
-        ("`read_register_byte`", ext.read_register_byte, READ_REGISTER_BYTE),
-        ("`write_register_byte`", ext.write_register_byte, WRITE_REGISTER_BYTE),
-        ("`read_memory_byte`", ext.read_memory_byte, READ_MEMORY_BYTE),
-        ("`write_memory_byte`", ext.write_memory_byte, WRITE_MEMORY_BYTE),
-        ("`log_byte`", ext.log_byte, LOG_BYTE),
-        ("`utf8_decoding_byte`", ext.utf8_decoding_byte, UTF8_DECODING_BYTE),
-        ("`contract_loading_base`", ext.contract_loading_base, CONTRACT_LOADING_BASE),
-        ("`contract_loading_bytes`", ext.contract_loading_bytes, CONTRACT_LOADING_BYTE),
+    for (cost, known) in [
+        ("storage_read_base", STORAGE_READ_BASE),
+        ("storage_read_key_byte", STORAGE_READ_KEY_BYTE),
+        ("storage_read_value_byte", STORAGE_READ_VALUE_BYTE),
+        ("storage_write_value_byte", STORAGE_WRITE_VALUE_BYTE),
+        ("storage_write_evicted_byte", STORAGE_WRITE_EVICTED_BYTE),
+        ("read_register_byte", READ_REGISTER_BYTE),
+        ("write_register_byte", WRITE_REGISTER_BYTE),
+        ("read_memory_byte", READ_MEMORY_BYTE),
+        ("write_memory_byte", WRITE_MEMORY_BYTE),
+        ("log_byte", LOG_BYTE),
+        ("utf8_decoding_byte", UTF8_DECODING_BYTE),
+        ("contract_loading_base", CONTRACT_LOADING_BASE),
+        ("contract_loading_bytes", CONTRACT_LOADING_BYTE),
     ] {
-        assert_eq!(charged.as_gas(), known, "{}", mismatch(what));
+        assert_eq!(
+            at(&format!("/wasm_config/ext_costs/{cost}")),
+            known,
+            "{}",
+            mismatch(&format!("`{cost}`"))
+        );
     }
-    let limits = &config.runtime_config.wasm_config.limit_config;
-    assert_eq!(limits.max_contract_size, MAX_CONTRACT_SIZE, "{}", mismatch("`max_contract_size`"));
+    assert_eq!(
+        at("/wasm_config/limit_config/max_contract_size"),
+        MAX_CONTRACT_SIZE,
+        "{}",
+        mismatch("`max_contract_size`")
+    );
 }
