@@ -34,12 +34,12 @@ The profiler doesn't look for flows among callees. It records what the call burn
 
 ### B. Every `.await` has a depth; the default is 0
 
-`.max_depth(N)` on an awaited call, to any contract, says: inside this call, this same call site may run again, nested, at most `N` times. A call without it has depth 0: it doesn't come back to this site.
+`.reserve_depth(N)` on an awaited call, to any contract, reserves gas for this same call site to run again, nested, up to `N` times inside this call. A call without it has depth 0: no gas is reserved for it to come back to this site. Nothing counts levels in production: a deeper chain runs if enough gas reaches it, and is refused where it runs out (D).
 
 ```rust
 let below = ext_probe::ext_awaitable(env::current_account_id())
     .descend(depth - 1)
-    .max_depth(8)
+    .reserve_depth(8)
     .await;
 ```
 
@@ -51,26 +51,26 @@ The depth counts how often the *call site* recurs, not a function, so it covers 
 
 A **level** of a call is one trip from the call site back to the same call site. Its cost **L** is the gas the level keeps: the gas attached to the call into it, minus the gas attached to the next nested call from the same site. Profiling measures it from the receipts: each near-flow receipt's tag names its flow, step and call, so the profiler sees where the same call site appears again inside a call's receipts, through any number of contracts, third-party ones included. No source analysis is involved.
 
-- A call with `.max_depth(N)` reserves `(N + 1) × L`.
+- A call with `.reserve_depth(N)` reserves `(N + 1) × L`.
 - A call with the default depth 0 reserves what it does today: its measured gas, or its interface's floor.
-- **A test that nests a call site deeper than its `.max_depth` fails profiling,** naming the site and the depth it reached. That is how a declaration stays honest, and how an unexpected reentrant path is found, whenever a test exercises it.
+- **A test that nests a call site deeper than its `.reserve_depth` fails profiling,** naming the site and the depth it reached. That is how a declaration stays honest, and how an unexpected reentrant path is found, whenever a test exercises it.
 
 ### D. The entry demands its minimum; the budget guarantees the depth
 
 A level can't tell whether it is the top of a chain or nested in one, so its entry can't demand the whole chain's gas. Each flow gets two figures:
 
-- **The minimum (D):** the budget with every `.max_depth(N ≥ 1)` call counted at 0. The entry demands this. It covers the flow's own receipts and its depth-0 calls, so the flow itself still can't run out of gas halfway.
-- **The budget (B):** the minimum plus `(N + 1) × L` for each `.max_depth(N)` call. Attaching it guarantees that depth: each level keeps at most L and passes the rest down, so every level up to the declared depth gets at least its minimum.
+- **The minimum (D):** the budget with every `.reserve_depth(N ≥ 1)` call counted at 0. The entry demands this. It covers the flow's own receipts and its depth-0 calls, so the flow itself still can't run out of gas halfway.
+- **The budget (B):** the minimum plus `(N + 1) × L` for each `.reserve_depth(N)` call. Attaching it guarantees that depth: each level keeps at most L and passes the rest down, so every level up to the declared depth gets at least its minimum.
 
-At run time, a `.max_depth(N ≥ 1)` call gets the larger of what is left of its reservation and its share of the unused gas. That is fuel: whatever the top level was given flows down the chain. A level that gets less than its minimum is refused, and the level above handles a failed call, as with any callee that fails.
+At run time, a `.reserve_depth(N ≥ 1)` call gets the larger of what is left of its reservation and its share of the unused gas. That is fuel: whatever the top level was given flows down the chain. A level that gets less than its minimum is refused, and the level above handles a failed call, as with any callee that fails.
 
-For a flow with no `.max_depth` above 0, D = B: nothing changes. The entry's refusal, and #72, report both figures when they differ.
+For a flow with no `.reserve_depth` above 0, D = B: nothing changes. The entry's refusal, and #72, report both figures when they differ.
 
-Counting the recursive call at 0 in D also removes a circular definition. A self-recursive flow's minimum would otherwise include its own minimum. Two flows calling each other through interfaces that declare each other's minimum at depth 0 still form a cycle of constants. That is a compile error, which points at the missing `.max_depth`.
+Counting the recursive call at 0 in D also removes a circular definition. A self-recursive flow's minimum would otherwise include its own minimum. Two flows calling each other through interfaces that declare each other's minimum at depth 0 still form a cycle of constants. That is a compile error, which points at the missing `.reserve_depth`.
 
-### E. `.max_depth` sizes gas; it doesn't control flow
+### E. `.reserve_depth` sizes gas; it doesn't control flow
 
-A recursive flow ends by its own base case: `if depth == 0 { return 0; }`. `.max_depth` only decides how much gas is set aside. A chain that reaches the limit, or gas that runs out, is an error the caller sees as a failed call. It is not a way to stop: a refused level does nothing, and the level above has to handle the failure. Code that relies on running out of gas to end a recursion is a bug. The guide says so where it introduces `.max_depth`.
+A recursive flow ends by its own base case: `if depth == 0 { return 0; }`. `.reserve_depth` only decides how much gas is set aside. A chain that reaches the limit, or gas that runs out, is an error the caller sees as a failed call. It is not a way to stop: a refused level does nothing, and the level above has to handle the failure. Code that relies on running out of gas to end a recursion is a bug. The guide says so where it introduces `.reserve_depth`.
 
 ## Consequences
 
@@ -83,6 +83,7 @@ A recursive flow ends by its own base case: `if depth == 0 { return 0; }`. `.max
 ## Alternatives considered
 
 - **The profiler bounds calls into flows by the callee's budget**, which the entry would log. That makes the profiler treat a call to a flow differently from any other call, and it can't bound recursion: the bound would include itself.
+- **The name `max_depth`.** "Max" promises a cap, and in production there is none: a chain deeper than `N` still runs if enough gas reaches it. `reserve_depth` says what it does, like `reserve_gas`: it reserves gas for `N` nested levels, a floor and not a ceiling.
 - **A depth on the flow (`#[flow(max_depth = ..)]`)** instead of the call site. Mutual recursion and third-party reentrancy are paths, not functions: a call site is what recurs. WCET tools put recursion bounds on call sites for the same reason.
 - **Recursive flows must be unprofiled.** Simple, but it gives up the guarantee where it is most useful.
 - **Fuel alone (EIP-150 style).** Safe on Ethereum because a transaction reverts as a whole. A NEAR flow's steps commit one by one, so near-flow must check up front.
@@ -90,6 +91,6 @@ A recursive flow ends by its own base case: `if depth == 0 { return 0; }`. `.max
 
 ## Open questions
 
-- **The name.** `.max_depth` reads as "how many times this call site may run inside this call". `.max_reentries` is the alternative.
+- **A constant or a runtime value.** As written, `N` is a runtime setting like `reserve_gas`: profiling records the largest, and a larger one panics when scheduled. A constant, read by the macro like `#[max_iterations(N)]` and `join_all::<N>`, fixes the budget at compile time, records nothing and has no panic case. A runtime value would allow `.reserve_depth(depth - 1)`, but the budget still covers the largest profiled, so it saves nothing at the entry. Leaning towards a constant.
 - **What L includes.** A level that also makes other calls keeps their shares of unused gas, which depend on what was attached, so L measured with 300 Tgas overestimates. That is safe, but it could be tightened by counting floors instead of shares.
 - **Cycles through contracts the tests don't deploy.** Their levels can't be measured; their interface has to declare the callee's minimum, and a test with a mock that calls back is how to measure the rest.
