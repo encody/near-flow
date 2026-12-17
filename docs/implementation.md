@@ -606,4 +606,4 @@ These are deliberate restrictions, or residual approximations, of the implementa
 | Gas planning | unit tests in `crates/near-flow-macros/src/gas.rs`; `crates/near-flow/tests/unprofiled_gas.rs` |
 | Encodings and bounds | `crates/near-flow/tests/format.rs` (golden fixtures, guarded by `FORMAT_VERSION`) |
 | Size caps | `crates/near-flow/tests/caps.rs` |
-| Real receipts and gas | `examples/sandbox-tests` (near-workspaces), which also drives `cargo near-flow profile` |
+| Real receipts and gas | `examples/sandbox-tests` (near-kit and near-sandbox), which also drives `cargo near-flow profile` |

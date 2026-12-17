@@ -2,59 +2,59 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 5
-code_size = 216012
+code_size = 216472
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
-reject = 569610966334
+reject = 569805809402
 
 [flows.audit.steps.0]
 layout = "b2706d3757dc9ea0"
-receipt = 1737189398802
+receipt = 1733482061085
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
-receipt = 1049568595447
-finalize = 618564517441
-calls = [493683558552, 482003999103]
+receipt = 1048633835363
+finalize = 618759360509
+calls = [493376579683, 482063330782]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1045721093086
-forward = 490161359658
+receipt = 1044706413377
+forward = 489965239973
 
 [flows.holdings_untyped.steps.0]
 layout = "d07a4b07dea623bb"
-receipt = 1684681393091
+receipt = 1682350035360
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
-receipt = 1025889200135
-finalize = 625343990677
-calls = [493683558552]
+receipt = 1026079106667
+finalize = 625538833745
+calls = [493376579683]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "a68d484524dd6bc1"
-receipt = 1925070935892
+receipt = 1923005228462
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
-receipt = 1358605607834
-finalize = 643581254311
+receipt = 1357684129092
+finalize = 643211661947
 calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "fc2e7a69d6337214"
-receipt = 1725832662878
+receipt = 1723478771645
 
 [flows.withdraw_checked.steps.1]
 layout = "2ac711cf27516f5f"
-receipt = 1514489916002
-finalize = 625343990677
-calls = [493683558552]
+receipt = 1511622733698
+finalize = 625538833745
+calls = [493376579683]
 
 [flows.withdraw_checked.steps.3]
 layout = "7caf349a13239e12"
-receipt = 1203482865056
-finalize = 573134478514
-calls = [609080563699]
+receipt = 1202903744394
+finalize = 573329321582
+calls = [608159012036]

@@ -1,7 +1,7 @@
 # near-flow-profile
 
 Gas profiling for [near-flow](https://crates.io/crates/near-flow): the `flow-gas.lock` format,
-and (feature `sandbox`) `sandbox`, a runner for a contract's near-workspaces sandbox tests. It
+and (feature `sandbox`) `sandbox`, a runner for a contract's sandbox tests, with [near-kit](https://docs.rs/near-kit) as the client. It
 deploys contracts built with the installed [`cargo near`](https://github.com/near/cargo-near#installation)
 and, under `cargo near-flow profile`, records every receipt the sandbox ran.
 

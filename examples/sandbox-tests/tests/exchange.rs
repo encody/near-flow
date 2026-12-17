@@ -5,66 +5,68 @@
 
 mod common;
 
-use common::{failure_text, probe};
+use common::{call, deploy_new, failure_text, probe, send, succeeded, view};
 use near_flow_profile::{Build, Sandbox};
-use near_workspaces::operations::Function;
-use near_workspaces::result::ExecutionFinalResult;
-use near_workspaces::types::{Gas, NearToken};
-use near_workspaces::{Account, Contract};
+use near_kit::protocol::Action;
+use near_kit::rpc::{FinalExecutionOutcome, Finality};
+use near_kit::transaction::{Final, FunctionCall, Included};
+use near_kit::{AccountId, Gas, SigningNear};
 use serde_json::{json, Value};
 
-struct Env {
-    exchange: Contract,
-    ft: Contract,
-    ft2: Contract,
-    user: Account,
+struct Env<'a> {
+    sb: &'a Sandbox,
+    exchange: SigningNear,
+    ft: AccountId,
+    ft2: AccountId,
+    user: SigningNear,
 }
 
-async fn setup(sb: &Sandbox) -> anyhow::Result<Env> {
+async fn setup(sb: &Sandbox) -> anyhow::Result<Env<'_>> {
     let exchange = sb.deploy("exchange", "near-flow-example-exchange").await?;
-    let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-    let ft2 = sb.deploy("ft2", "near-flow-example-mock-ft").await?;
-    for c in [&exchange, &ft, &ft2] {
-        c.call("new").transact().await?.into_result()?;
-    }
+    send(&exchange, exchange.account_id(), call("new", json!({}))).await?.result()?;
+    let ft = deploy_new(sb, "ft", "near-flow-example-mock-ft").await?;
+    let ft2 = deploy_new(sb, "ft2", "near-flow-example-mock-ft").await?;
     let user = sb.account("user").await?;
 
     // The user owns 100 tokens and deposits them into the exchange.
-    ft.call("mint")
-        .args_json(json!({ "account_id": user.id(), "amount": "100" }))
-        .transact()
-        .await?
-        .into_result()?;
-    user.call(ft.id(), "deposit")
-        .args_json(json!({ "receiver_id": exchange.id(), "amount": "100" }))
-        .max_gas()
-        .transact()
-        .await?
-        .into_result()?;
-    Ok(Env { exchange, ft, ft2, user })
+    mint(sb, &ft, user.account_id(), "100").await?;
+    let deposit = json!({ "receiver_id": exchange.account_id(), "amount": "100" });
+    send(&user, &ft, call("deposit", deposit)).await?.result()?;
+    Ok(Env { sb, exchange, ft, ft2, user })
 }
 
-impl Env {
+/// The mock token at `ft` mints `amount` for `account`.
+async fn mint(sb: &Sandbox, ft: &AccountId, account: &AccountId, amount: &str) -> anyhow::Result<()> {
+    let args = json!({ "account_id": account, "amount": amount });
+    send(sb.root(), ft, call("mint", args)).await?.result()?;
+    Ok(())
+}
+
+/// The probe and the mock token, `amount` of which the probe holds, and a
+/// user to call them.
+async fn probe_env(sb: &Sandbox, amount: &str) -> anyhow::Result<(AccountId, AccountId, SigningNear)> {
+    let probe = deploy_new(sb, "probe", probe()).await?;
+    let ft = deploy_new(sb, "ft", "near-flow-example-mock-ft").await?;
+    mint(sb, &ft, &probe, amount).await?;
+    Ok((probe, ft, sb.account("user").await?))
+}
+
+impl Env<'_> {
+    fn id(&self) -> &AccountId {
+        self.exchange.account_id()
+    }
+
     async fn exchange_balance(&self) -> anyhow::Result<String> {
-        let v: String = self
-            .exchange
-            .view("balance_of")
-            .args_json(json!({ "account_id": self.user.id(), "token": self.ft.id() }))
-            .await?
-            .json()?;
-        Ok(v)
+        let args = json!({ "account_id": self.user.account_id(), "token": self.ft });
+        view(self.sb, self.id(), "balance_of", args).await
     }
 
-    async fn ft_balance(
-        &self,
-        ft: &Contract,
-        account: &near_workspaces::AccountId,
-    ) -> anyhow::Result<String> {
-        Ok(ft.view("ft_balance_of").args_json(json!({ "account_id": account })).await?.json()?)
+    async fn ft_balance(&self, ft: &AccountId, account: &AccountId) -> anyhow::Result<String> {
+        view(self.sb, ft, "ft_balance_of", json!({ "account_id": account })).await
     }
 
-    async fn call(&self, method: &str, args: Value) -> anyhow::Result<ExecutionFinalResult> {
-        Ok(self.user.call(self.exchange.id(), method).args_json(args).max_gas().transact().await?)
+    async fn call(&self, method: &str, args: Value) -> anyhow::Result<FinalExecutionOutcome> {
+        send(&self.user, self.id(), call(method, args)).await
     }
 }
 
@@ -72,55 +74,52 @@ impl Env {
 async fn on_chain_flows() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let env = setup(sb).await?;
+        let user = env.user.account_id();
         assert_eq!(env.exchange_balance().await?, "100");
 
         // Success: one awaited call; the caller receives the flow's value.
-        let res = env.call("withdraw", json!({ "token": env.ft.id(), "amount": "60" })).await?;
+        let res = env.call("withdraw", json!({ "token": env.ft, "amount": "60" })).await?;
         assert!(res.is_success(), "{res:#?}");
-        let called: Vec<String> = res.receipt_outcomes().iter().map(|o| o.executor_id.to_string()).collect();
+        let called: Vec<&AccountId> = res.receipts_outcome.iter().map(|o| &o.outcome.executor_id).collect();
         // entry, resume, finalize on the exchange.
-        assert!(called.iter().filter(|id| *id == env.exchange.id().as_str()).count() >= 3, "{called:?}");
+        assert!(called.iter().filter(|id| **id == env.id()).count() >= 3, "{called:?}");
         assert_eq!(res.json::<String>()?, "60");
         assert_eq!(env.exchange_balance().await?, "40");
-        assert_eq!(env.ft_balance(&env.ft, env.user.id()).await?, "60");
+        assert_eq!(env.ft_balance(&env.ft, user).await?, "60");
 
         // The token rejects the transfer: the flow refunds and then fails, so
         // the caller sees a failure but the refund is committed.
-        let res = env.call("withdraw", json!({ "token": env.ft.id(), "amount": "13" })).await?;
+        let res = env.call("withdraw", json!({ "token": env.ft, "amount": "13" })).await?;
         assert!(res.is_failure(), "{res:#?}");
         assert!(failure_text(&res).contains("TransferFailed"), "{}", failure_text(&res));
         assert_eq!(env.exchange_balance().await?, "40");
-        assert_eq!(env.ft_balance(&env.ft, env.user.id()).await?, "60");
+        assert_eq!(env.ft_balance(&env.ft, user).await?, "60");
 
         // Failing in step 0 (before any `.await`).
-        let res = env.call("withdraw", json!({ "token": env.ft.id(), "amount": "1000" })).await?;
+        let res = env.call("withdraw", json!({ "token": env.ft, "amount": "1000" })).await?;
         assert!(res.is_failure());
         assert!(failure_text(&res).contains("InsufficientBalance"), "{}", failure_text(&res));
 
         // An `.await` inside a branch, then a second `.await`: three receipts
         // of flow code (entry, two resumes) plus finalizers.
-        let res = env
-            .call(
-                "withdraw_checked",
-                json!({ "token": env.ft.id(), "amount": "20", "check_liquidity": true }),
-            )
-            .await?;
+        let args = json!({ "token": env.ft, "amount": "20", "check_liquidity": true });
+        let res = env.call("withdraw_checked", args).await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, "20");
         assert_eq!(env.exchange_balance().await?, "20");
 
         // `join!` of two calls.
-        let res = env.call("audit", json!({ "token_a": env.ft.id(), "token_b": env.ft2.id() })).await?;
+        let res = env.call("audit", json!({ "token_a": env.ft, "token_b": env.ft2 })).await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<(String, String)>()?, ("20".to_owned(), "0".to_owned()));
 
         // Tail call: the caller receives the token's answer.
-        let res = env.call("holdings", json!({ "token": env.ft.id() })).await?;
+        let res = env.call("holdings", json!({ "token": env.ft })).await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, "20");
 
         // near-sdk's untyped builder, made awaitable with `.returns::<U128>()`.
-        let res = env.call("holdings_untyped", json!({ "token": env.ft.id() })).await?;
+        let res = env.call("holdings_untyped", json!({ "token": env.ft })).await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, "20");
 
@@ -131,8 +130,6 @@ async fn on_chain_flows() -> anyhow::Result<()> {
         assert!(failure_text(&res).contains("private"), "{}", failure_text(&res));
         let res = env.call("__flow_wrap", json!({})).await?;
         assert!(failure_text(&res).contains("private"), "{}", failure_text(&res));
-
-        let _ = NearToken::from_yoctonear(0);
         Ok(())
     })
     .await
@@ -141,33 +138,21 @@ async fn on_chain_flows() -> anyhow::Result<()> {
 #[tokio::test]
 async fn failure_semantics_on_chain() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
-        let probe = sb.deploy("probe", probe()).await?;
-        let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-        probe.call("new").transact().await?.into_result()?;
-        ft.call("new").transact().await?.into_result()?;
-        ft.call("mint")
-            .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
-            .transact()
-            .await?
-            .into_result()?;
-        let user = sb.account("user").await?;
-
+        let (probe, ft, user) = probe_env(sb, "42").await?;
         let state = || async {
-            let s: (String, String, u64) = probe.view("state").await?.json()?;
-            let in_flight: u32 = probe.view("in_flight").await?.json()?;
+            let s: (String, String, u64) = view(sb, &probe, "state", json!({})).await?;
+            let in_flight: u32 = view(sb, &probe, "in_flight", json!({})).await?;
             anyhow::Ok((s, in_flight))
         };
-        let run = |token: &near_workspaces::AccountId, amount: &'static str, end: &'static str| {
-            user.call(probe.id(), "reserve_and_check")
-                .args_json(json!({ "token": token, "amount": amount, "end": end }))
-                .max_gas()
-                .transact()
+        let run = |token: &AccountId, amount: &str, end: &str| {
+            let args = json!({ "token": token, "amount": amount, "end": end });
+            send(&user, &probe, call("reserve_and_check", args))
         };
 
         // A panic in the step after a successful call: that step's write
         // reverts, step 0's reservation stands (no compensation runs), the
         // finalizer ends the flow and it fails.
-        let res = run(ft.id(), "5", "panic").await?;
+        let res = run(&ft, "5", "panic").await?;
         assert!(res.is_failure(), "{res:#?}");
         let text = failure_text(&res);
         assert!(text.contains("step 1 panicked"), "{text}");
@@ -175,20 +160,20 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
 
         // `Err` in a later step: the step commits, then the caller sees a
         // failure.
-        let res = run(ft.id(), "3", "err").await?;
+        let res = run(&ft, "3", "err").await?;
         assert!(res.is_failure(), "{res:#?}");
         assert!(failure_text(&res).contains("asked to fail"), "{}", failure_text(&res));
         assert_eq!(state().await?, (("8".into(), "0".into(), 1), 0));
 
         // The call reverts (the probe account itself is not a token): the
         // `else` branch undoes the reservation and that undo commits.
-        let res = run(probe.id(), "4", "ok").await?;
+        let res = run(&probe, "4", "ok").await?;
         assert!(res.is_failure(), "{res:#?}");
         assert!(failure_text(&res).contains("balance read reverted"), "{}", failure_text(&res));
         assert_eq!(state().await?, (("8".into(), "4".into(), 1), 0));
 
         // `Ok`: committed.
-        let res = run(ft.id(), "7", "ok").await?;
+        let res = run(&ft, "7", "ok").await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, "42");
         assert_eq!(state().await?, (("15".into(), "4".into(), 2), 0));
@@ -200,49 +185,28 @@ async fn failure_semantics_on_chain() -> anyhow::Result<()> {
 #[tokio::test]
 async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
-        let probe = sb.deploy("probe", probe()).await?;
-        let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-        probe.call("new").transact().await?.into_result()?;
-        ft.call("new").transact().await?.into_result()?;
-        ft.call("mint")
-            .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
-            .transact()
-            .await?
-            .into_result()?;
-        let user = sb.account("user").await?;
+        let (probe, ft, user) = probe_env(sb, "42").await?;
 
         // Depth 3: the value comes back through three nested finalizers.
-        let res = user
-            .call(probe.id(), "three_reads")
-            .args_json(json!({ "token": ft.id() }))
-            .max_gas()
-            .transact()
-            .await?;
+        let res = send(&user, &probe, call("three_reads", json!({ "token": ft }))).await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, "126");
 
         // `.forward()` after an `.await`: `__flow_wrap`, then the outermost
         // finalizer returns the callee's bytes.
-        let res = user
-            .call(probe.id(), "read_then_forward")
-            .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
-            .max_gas()
-            .transact()
-            .await?;
+        let forward = |to: &AccountId| {
+            send(&user, &probe, call("read_then_forward", json!({ "token": ft, "forward_to": to })))
+        };
+        let res = forward(&ft).await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, "42");
 
         // A forwarded call that reverts: the caller sees a failure, and the
         // step's own write committed.
-        let res = user
-            .call(probe.id(), "read_then_forward")
-            .args_json(json!({ "token": ft.id(), "forward_to": probe.id() }))
-            .max_gas()
-            .transact()
-            .await?;
+        let res = forward(&probe).await?;
         assert!(res.is_failure(), "{res:#?}");
         assert!(failure_text(&res).contains("forwarded call reverted"), "{}", failure_text(&res));
-        let s: (String, String, u64) = probe.view("state").await?.json()?;
+        let s: (String, String, u64) = view(sb, &probe, "state", json!({})).await?;
         assert_eq!(s.2, 2);
         Ok(())
     })
@@ -255,24 +219,31 @@ async fn nested_finalizers_and_forward_on_chain() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_flow_awaits_a_yielded_signature() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
-        let probe = sb.deploy("probe", probe()).await?;
+        let probe = deploy_new(sb, "probe", probe()).await?;
         let signer = sb.deploy("signer", "near-flow-example-mock-signer").await?;
-        probe.call("new").transact().await?.into_result()?;
-        signer.call("new").transact().await?.into_result()?;
+        send(&signer, signer.account_id(), call("new", json!({}))).await?.result()?;
         let user = sb.account("user").await?;
-        let sign = || {
-            user.call(probe.id(), "sign_hash")
-                .args_json(json!({ "signer": signer.id(), "hash": vec![7u8; 32] }))
-                .max_gas()
-                .transact_async()
+        // Sent, but not waited for: its outcome, once the signer answers.
+        let sign = || async {
+            let args = json!({ "signer": signer.account_id(), "hash": vec![7u8; 32] });
+            let sent = user
+                .transaction(probe.clone())
+                .add_action(call("sign_hash", args))
+                .wait_until::<Included>()
+                .await?;
+            anyhow::Ok(async move {
+                let outcome =
+                    sb.near().tx_status(&sent.transaction_hash, sent.sender_id).wait_until::<Final>();
+                anyhow::Ok(outcome.await?)
+            })
         };
         // Waits until the signer holds a request.
         let requested = || async {
             for _ in 0..50 {
-                if signer.view("pending").await?.json::<u32>()? > 0 {
+                if view::<u32>(sb, signer.account_id(), "pending", json!({})).await? > 0 {
                     return anyhow::Ok(());
                 }
-                sb.fast_forward(1).await?;
+                sb.fast_forward(1).await;
             }
             anyhow::bail!("the signer never got the request")
         };
@@ -286,23 +257,20 @@ async fn a_flow_awaits_a_yielded_signature() -> anyhow::Result<()> {
             "s": { "scalar": scalar },
             "recovery_id": 0,
         });
-        signer
-            .call("respond")
-            .args_json(json!({ "signature": signature }))
-            .transact()
+        send(&signer, signer.account_id(), call("respond", json!({ "signature": signature })))
             .await?
-            .into_result()?;
+            .result()?;
         let res = pending.await?;
         assert!(res.is_success(), "{res:#?}");
         assert_eq!(res.json::<String>()?, scalar);
-        let s: (String, String, u64) = probe.view("state").await?.json()?;
+        let s: (String, String, u64) = view(sb, &probe, "state", json!({})).await?;
         assert_eq!(s.2, 1, "the step after the signature committed");
 
         // No answer: the request times out (after 200 blocks), `sign` fails,
         // and so does the flow.
         let pending = sign().await?;
         requested().await?;
-        sb.fast_forward(250).await?;
+        sb.fast_forward(250).await;
         let res = pending.await?;
         assert!(res.is_failure(), "{res:#?}");
         assert!(failure_text(&res).contains("not signed"), "{}", failure_text(&res));
@@ -315,14 +283,11 @@ async fn a_flow_awaits_a_yielded_signature() -> anyhow::Result<()> {
 async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let probe = sb.deploy("probe", probe()).await?;
-        let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-        probe.call("new").transact().await?.into_result()?;
-        ft.call("new").transact().await?.into_result()?;
-        let run = |method: &'static str| {
-            probe.call(method).args_json(json!({ "token": ft.id() })).max_gas().transact()
-        };
+        send(&probe, probe.account_id(), call("new", json!({}))).await?.result()?;
+        let ft = deploy_new(sb, "ft", "near-flow-example-mock-ft").await?;
+        let run = |method: &str| send(&probe, probe.account_id(), call(method, json!({ "token": ft })));
         let res = run("reported_reads").await?;
-        assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+        assert!(succeeded(&res), "{res:#?}");
         let lines = logs(&res);
         // A resume step's report starts its line's text or follows another note
         // in it (after `, ` with tracing, `; ` without); a finalizer's says so.
@@ -357,11 +322,9 @@ async fn receipts_near_their_reservation_are_reported() -> anyhow::Result<()> {
 async fn nothing_is_reported_within_the_default_threshold() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let probe = sb.deploy("probe", probe()).await?;
-        let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-        probe.call("new").transact().await?.into_result()?;
-        ft.call("new").transact().await?.into_result()?;
-        let res =
-            probe.call("three_reads").args_json(json!({ "token": ft.id() })).max_gas().transact().await?;
+        send(&probe, probe.account_id(), call("new", json!({}))).await?.result()?;
+        let ft = deploy_new(sb, "ft", "near-flow-example-mock-ft").await?;
+        let res = send(&probe, probe.account_id(), call("three_reads", json!({ "token": ft }))).await?;
         assert!(res.is_success(), "{res:#?}");
         let lines = logs(&res);
         assert!(!lines.iter().any(|l| l.contains("reserved for its own code")), "{lines:#?}");
@@ -382,8 +345,9 @@ async fn decoding_ceilings_cover_costly_shapes() -> anyhow::Result<()> {
             JSON_DECODE_BYTE as JSON_DECODE, JSON_ENCODE_BYTE as JSON_ENCODE,
         };
         let probe = sb.deploy("probe", probe()).await?;
-        probe.call("new").transact().await?.into_result()?;
-        let gas = |res: &ExecutionFinalResult| res.receipt_outcomes()[0].gas_burnt.as_gas();
+        let id = probe.account_id();
+        send(&probe, id, call("new", json!({}))).await?.result()?;
+        let gas = |res: &FinalExecutionOutcome| res.receipts_outcome[0].outcome.gas_burnt.as_gas();
         let json = |v: Value| serde_json::to_vec(&json!({ "v": v })).unwrap();
         let mut over = Vec::new();
         let shapes = |n: usize| -> Vec<(&str, u64, Vec<u8>)> {
@@ -409,9 +373,12 @@ async fn decoding_ceilings_cover_costly_shapes() -> anyhow::Result<()> {
                 ),
             ]
         };
+        let raw = |method: &str, args: Vec<u8>| {
+            send(&probe, id, FunctionCall::new(method).args_raw(args).gas(common::MAX_GAS))
+        };
         for ((method, ceiling, a), (_, _, b)) in shapes(1000).into_iter().zip(shapes(16_000)) {
-            let ra = probe.call(method).args(a.clone()).max_gas().transact().await?;
-            let rb = probe.call(method).args(b.clone()).max_gas().transact().await?;
+            let ra = raw(method, a.clone()).await?;
+            let rb = raw(method, b.clone()).await?;
             assert!(ra.is_success() && rb.is_success(), "{method}: {ra:#?}");
             let per_byte = (gas(&rb) - gas(&ra)).div_ceil((b.len() - a.len()) as u64);
             if per_byte > ceiling {
@@ -419,25 +386,17 @@ async fn decoding_ceilings_cover_costly_shapes() -> anyhow::Result<()> {
             }
         }
         for shape in ["digits", "strings", "options", "arrays", "units", "bools", "set", "u128s"] {
-            let encode = |n: u32| {
-                let probe = probe.clone();
-                async move {
-                    let res = probe
-                        .call("encode")
-                        .args_json(json!({ "shape": shape, "n": n }))
-                        .max_gas()
-                        .transact()
-                        .await?;
-                    anyhow::Ok(res.json::<[u64; 4]>()?)
-                }
+            let encode = async |n: u32| {
+                let res = send(&probe, id, call("encode", json!({ "shape": shape, "n": n }))).await?;
+                anyhow::Ok(res.json::<[u64; 4]>()?)
             };
             let (a, b) = (encode(100).await?, encode(2000).await?);
             let borsh = (b[1] - a[1]).div_ceil(b[0] - a[0]);
             let json = (b[3] - a[3]).div_ceil(b[2] - a[2]);
             if borsh > BORSH_ENCODE {
                 over.push(format!(
-                "encoding {shape} in Borsh: {borsh} gas a byte, over the {BORSH_ENCODE} near-flow charges"
-            ));
+                    "encoding {shape} in Borsh: {borsh} gas a byte, over the {BORSH_ENCODE} near-flow charges"
+                ));
             }
             if json > JSON_ENCODE {
                 over.push(format!(
@@ -451,28 +410,17 @@ async fn decoding_ceilings_cover_costly_shapes() -> anyhow::Result<()> {
     .await
 }
 
-fn logs(res: &ExecutionFinalResult) -> Vec<String> {
-    res.logs().into_iter().map(str::to_owned).filter(|l| l.starts_with("near-flow: ")).collect()
+fn logs(res: &FinalExecutionOutcome) -> Vec<String> {
+    res.logs().filter(|l| l.starts_with("near-flow: ")).map(str::to_owned).collect()
 }
 
 #[tokio::test]
 async fn debug_tracing_on_chain() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
-        let probe = sb.deploy("probe", probe()).await?;
-        let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-        probe.call("new").transact().await?.into_result()?;
-        ft.call("new").transact().await?.into_result()?;
-        ft.call("mint")
-            .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
-            .transact()
-            .await?
-            .into_result()?;
-        let user = sb.account("user").await?;
-        let run = |end: &'static str| {
-            user.call(probe.id(), "reserve_and_check")
-                .args_json(json!({ "token": ft.id(), "amount": "1", "end": end }))
-                .max_gas()
-                .transact()
+        let (probe, ft, user) = probe_env(sb, "42").await?;
+        let run = |end: &str| {
+            let args = json!({ "token": ft, "amount": "1", "end": end });
+            send(&user, &probe, call("reserve_and_check", args))
         };
 
         // `Ok`: entry, resume, outermost finalizer, each with a source location.
@@ -490,7 +438,7 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
         );
         assert!(lines[0].ends_with("Tgas"), "{}", lines[0]);
         assert!(lines[1].contains("step 1 at examples/probe/src/lib.rs:"), "{}", lines[1]);
-        assert!(lines[1].contains(&format!("{} ft_balance_of committed", ft.id())), "{}", lines[1]);
+        assert!(lines[1].contains(&format!("{ft} ft_balance_of committed")), "{}", lines[1]);
         assert!(lines[2].contains("ok: tail at examples/probe/src/lib.rs:"), "{}", lines[2]);
 
         // `Err` in a later step: the outermost finalizer names the exit, then
@@ -508,21 +456,12 @@ async fn debug_tracing_on_chain() -> anyhow::Result<()> {
 
         // A nested finalizer that only passes the outcome up logs nothing:
         // three awaits, so entry + 3 resumes + the outermost finalizer.
-        let res = user
-            .call(probe.id(), "three_reads")
-            .args_json(json!({ "token": ft.id() }))
-            .max_gas()
-            .transact()
-            .await?;
+        let res = send(&user, &probe, call("three_reads", json!({ "token": ft }))).await?;
         assert_eq!(logs(&res).len(), 5, "{:#?}", logs(&res));
 
         // `.forward()` after an `.await`: `__flow_wrap` logs the forwarded call.
-        let res = user
-            .call(probe.id(), "read_then_forward")
-            .args_json(json!({ "token": ft.id(), "forward_to": ft.id() }))
-            .max_gas()
-            .transact()
-            .await?;
+        let args = json!({ "token": ft, "forward_to": ft });
+        let res = send(&user, &probe, call("read_then_forward", args)).await?;
         let lines = logs(&res);
         let id = lines[0].split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
         assert!(lines.iter().all(|l| l.contains(&id)), "every line carries the flow id: {lines:#?}");
@@ -540,7 +479,7 @@ async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
             return Ok(());
         }
         let env = setup(sb).await?;
-        let res = env.call("withdraw", json!({ "token": env.ft.id(), "amount": "1" })).await?;
+        let res = env.call("withdraw", json!({ "token": env.ft, "amount": "1" })).await?;
         assert!(res.is_success(), "{res:#?}");
         assert!(logs(&res).is_empty(), "{:#?}", logs(&res));
         // And the strings are compiled out of the exchange's wasm.
@@ -553,7 +492,7 @@ async fn no_tracing_without_the_feature() -> anyhow::Result<()> {
 }
 
 /// The budget a transaction reports when it can't fund it, if it does.
-fn reported(res: &ExecutionFinalResult) -> Option<u64> {
+fn reported(res: &FinalExecutionOutcome) -> Option<u64> {
     let text = failure_text(res);
     text.split("of prepaid gas (").nth(1).and_then(|t| t.split(" gas)").next()).and_then(|g| g.parse().ok())
 }
@@ -562,8 +501,8 @@ fn reported(res: &ExecutionFinalResult) -> Option<u64> {
 /// it (with less gas still, the receipt fails before the budget check), then,
 /// funded with that, from the check of the calls its entry makes first, at
 /// what they send.
-async fn budget(user: &Account, contract: &Contract, method: &str, args: &Value) -> anyhow::Result<u64> {
-    let call = |gas: Gas| user.call(contract.id(), method).args_json(args).gas(gas).transact();
+async fn budget(user: &SigningNear, contract: &AccountId, method: &str, args: &Value) -> anyhow::Result<u64> {
+    let call = |gas: Gas| send(user, contract, FunctionCall::new(method).args(args).gas(gas));
     for tgas in 2..30 {
         let res = call(Gas::from_tgas(tgas)).await?;
         if let Some(before_step_0) = reported(&res) {
@@ -581,44 +520,29 @@ async fn budget(user: &Account, contract: &Contract, method: &str, args: &Value)
 async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let env = setup(sb).await?;
-        let probe = sb.deploy("probe", probe()).await?;
-        probe.call("new").transact().await?.into_result()?;
-        env.ft
-            .call("mint")
-            .args_json(json!({ "account_id": probe.id(), "amount": "42" }))
-            .transact()
-            .await?
-            .into_result()?;
-        let ft = env.ft.id();
-        let five = vec![probe.id().clone(); 5];
-        let cases: Vec<(&Contract, &str, Value)> = vec![
-            (&env.exchange, "withdraw", json!({ "token": ft, "amount": "10" })),
-            (
-                &env.exchange,
-                "withdraw_checked",
-                json!({ "token": ft, "amount": "10", "check_liquidity": true }),
-            ),
-            (&env.exchange, "audit", json!({ "token_a": ft, "token_b": env.ft2.id() })),
-            (&env.exchange, "holdings_untyped", json!({ "token": ft })),
+        let probe = deploy_new(sb, "probe", probe()).await?;
+        mint(sb, &env.ft, &probe, "42").await?;
+        let ft = &env.ft;
+        let five = vec![&probe; 5];
+        let cases: Vec<(&AccountId, &str, Value)> = vec![
+            (env.id(), "withdraw", json!({ "token": ft, "amount": "10" })),
+            (env.id(), "withdraw_checked", json!({ "token": ft, "amount": "10", "check_liquidity": true })),
+            (env.id(), "audit", json!({ "token_a": ft, "token_b": env.ft2 })),
+            (env.id(), "holdings_untyped", json!({ "token": ft })),
             (&probe, "three_reads", json!({ "token": ft })),
             (&probe, "read_then_forward", json!({ "token": ft, "forward_to": ft })),
             // Loops and `join_all` are budgeted for their full bound, so use it.
             (&probe, "balances_in_turn", json!({ "token": ft, "accounts": five })),
             (&probe, "balances_at_once", json!({ "token": ft, "accounts": five })),
             // Reaches its bound in the entry receipt and ends there: `__flow_note`.
-            (&probe, "balances_except", json!({ "token": ft, "accounts": five, "skip": [probe.id()] })),
+            (&probe, "balances_except", json!({ "token": ft, "accounts": five, "skip": [probe] })),
         ];
         for (contract, method, args) in cases {
             let gas = budget(&env.user, contract, method, &args).await?;
-            let res = env
-                .user
-                .call(contract.id(), method)
-                .args_json(&args)
-                .gas(Gas::from_gas(gas))
-                .transact()
-                .await?;
-            assert!(res.is_success(), "{method} with exactly {gas} gas: {res:#?}");
-            assert!(res.receipt_failures().is_empty(), "{method} with exactly {gas} gas: {res:#?}");
+            let res =
+                send(&env.user, contract, FunctionCall::new(method).args(&args).gas(Gas::from_gas(gas)))
+                    .await?;
+            assert!(succeeded(&res), "{method} with exactly {gas} gas: {res:#?}");
         }
         Ok(())
     })
@@ -631,26 +555,24 @@ async fn flows_complete_with_exactly_their_budget() -> anyhow::Result<()> {
 async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
         let env = setup(sb).await?;
-        let withdraw = json!({ "token": env.ft.id(), "amount": "1" });
+        let withdraw = json!({ "token": env.ft, "amount": "1" });
         let exchange_code = Build::package("near-flow-example-exchange").wasm().await;
-        let upgrade = |code: Vec<u8>| {
-            let exchange = env.exchange.as_account();
-            async move {
-                let res = exchange
-                    .batch(exchange.id())
-                    .deploy(&code)
-                    .call(Function::new("migrate").args_json(json!({})).gas(Gas::from_tgas(50)))
-                    .transact()
-                    .await?;
-                Ok::<_, anyhow::Error>(res)
-            }
+        let upgrade = async |code: Vec<u8>| {
+            let res = env
+                .exchange
+                .transaction(env.id().clone())
+                .add_action(Action::deploy_contract(code))
+                .add_action(FunctionCall::new("migrate").args(json!({})).gas(Gas::from_tgas(50)))
+                .await?;
+            anyhow::Ok(res)
         };
+        let code = async || anyhow::Ok(sb.near().rpc().view_code(env.id(), Finality::Final).await?.code);
 
         // Without a drain, `migrate` refuses, and the deploy in the same
         // transaction is undone: the account still runs the exchange's code.
         let res = upgrade(probe().wasm().await).await?;
         assert!(failure_text(&res).contains("no drain is in progress"), "{}", failure_text(&res));
-        assert!(env.exchange.view_code().await? == exchange_code, "the refused deploy was undone");
+        assert!(code().await? == exchange_code, "the refused deploy was undone");
 
         let res = env.call("start_drain", json!({})).await?;
         assert!(
@@ -658,12 +580,12 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
             "only the contract may drain: {}",
             failure_text(&res)
         );
-        env.exchange.call("start_drain").transact().await?.into_result()?;
+        send(&env.exchange, env.id(), call("start_drain", json!({}))).await?.result()?;
 
         let res = env.call("withdraw", withdraw.clone()).await?;
         assert!(failure_text(&res).contains("the contract is draining flows"), "{}", failure_text(&res));
         assert_eq!(env.exchange_balance().await?, "100", "methods that aren't flows still work");
-        assert!(env.exchange.view("drain_complete").await?.json::<bool>()?);
+        assert!(view::<bool>(sb, env.id(), "drain_complete", json!({})).await?);
 
         // Drained: the upgrade goes through, and `migrate` let flows start again.
         let res = upgrade(exchange_code.clone()).await?;
@@ -678,22 +600,8 @@ async fn upgrades_drain_flows_first() -> anyhow::Result<()> {
 #[tokio::test]
 async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
     near_flow_profile::sandbox(async |sb| {
-        let probe = sb.deploy("probe", probe()).await?;
-        let ft = sb.deploy("ft", "near-flow-example-mock-ft").await?;
-        probe.call("new").transact().await?.into_result()?;
-        ft.call("new").transact().await?.into_result()?;
-        ft.call("mint")
-            .args_json(json!({ "account_id": probe.id(), "amount": "7" }))
-            .transact()
-            .await?
-            .into_result()?;
-        let user = sb.account("user").await?;
-        let run = |method: &'static str, accounts: usize| {
-            user.call(probe.id(), method)
-                .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); accounts] }))
-                .max_gas()
-                .transact()
-        };
+        let (probe, ft, user) = probe_env(sb, "7").await?;
+        let run = |method: &str, args: Value| send(&user, &probe, call(method, args));
 
         // Past five accounts, each takes the first five. The loop stops at its
         // bound, and the trace says so: in the next resume's first line, or in a
@@ -701,7 +609,7 @@ async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
         // truncated in the flow's own code, so it has no bound to reach.
         for method in ["balances_in_turn", "balances_at_once"] {
             for (accounts, total) in [(3, "21"), (6, "35")] {
-                let res = run(method, accounts).await?;
+                let res = run(method, json!({ "token": ft, "accounts": vec![&probe; accounts] })).await?;
                 assert!(res.is_success(), "{method}: {res:#?}");
                 let lines = logs(&res);
                 let reached = lines.iter().any(|l| l.contains("reached its bound (5)"));
@@ -713,13 +621,9 @@ async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
 
         // Every account skipped: the loop reaches its bound in the entry receipt,
         // where the flow also ends, so a `__flow_note` receipt carries the note.
-        let res = user
-            .call(probe.id(), "balances_except")
-            .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); 3], "skip": [probe.id()] }))
-            .max_gas()
-            .transact()
-            .await?;
-        assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+        let args = json!({ "token": ft, "accounts": vec![&probe; 3], "skip": [probe] });
+        let res = run("balances_except", args).await?;
+        assert!(succeeded(&res), "{res:#?}");
         let lines = logs(&res);
         assert!(
             lines.iter().any(|l| l.contains("loop at") && l.contains("reached its bound (2)")),
@@ -728,13 +632,9 @@ async fn loops_and_join_all_on_chain() -> anyhow::Result<()> {
         assert_eq!(res.json::<String>()?, "0");
 
         // Nothing skipped: two reads, and the bound is reached after the second.
-        let res = user
-            .call(probe.id(), "balances_except")
-            .args_json(json!({ "token": ft.id(), "accounts": vec![probe.id(); 3], "skip": [] }))
-            .max_gas()
-            .transact()
-            .await?;
-        assert!(res.is_success() && res.receipt_failures().is_empty(), "{res:#?}");
+        let args = json!({ "token": ft, "accounts": vec![&probe; 3], "skip": [] });
+        let res = run("balances_except", args).await?;
+        assert!(succeeded(&res), "{res:#?}");
         assert_eq!(res.json::<String>()?, "14");
         Ok(())
     })
