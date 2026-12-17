@@ -368,8 +368,9 @@ impl Lockfile {
     }
 
     /// Whether a build with this lockfile generates other code than one
-    /// with `before` (none, if `None`): whether a step's shape
-    /// ([`StepGas::shape`]) changed. A step of `before` with another layout
+    /// with `before` (none, if `None`): whether a step's shape changed: how
+    /// many calls and detached calls it plans for, and which were built with
+    /// near-sdk's builder. A step of `before` with another layout
     /// is for other code, so the build ignores it, as one that isn't there.
     pub fn reshapes(&self, before: Option<&Lockfile>) -> bool {
         let empty = StepGas::default();
