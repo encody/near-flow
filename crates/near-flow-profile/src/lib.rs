@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "flow-gas.lock";
 
 /// Lockfile format version.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// Added to the worst observed usage to get a bound, in percent.
 pub const DEFAULT_MARGIN_PERCENT: u64 = 20;
@@ -136,16 +136,38 @@ pub struct StepGas {
     pub forward: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_prebuilt: bool,
+    /// Per awaited call, the depth its `.reserve_depth::<N>()` reserves: how
+    /// many times it may come back to its own call site, nested (ADR 0010).
+    /// Empty when no call reserves one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depths: Vec<u32>,
+    /// Per awaited call that reserves a depth, the gas one level of its
+    /// recursion burns outside the flow's own receipts, which the flow's
+    /// minimum covers: other contracts' code. With the flow's minimum, it
+    /// makes the level the budget reserves `N + 1` of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "bounds")]
+    pub levels: Vec<Option<u64>>,
 }
 
 impl StepGas {
+    /// Awaited call `i`'s reserved depth.
+    pub fn depth(&self, i: usize) -> u32 {
+        self.depths.get(i).copied().unwrap_or(0)
+    }
+
+    /// Awaited call `i`'s gas per level, if it reserves a depth and was
+    /// profiled.
+    pub fn level(&self, i: usize) -> Option<u64> {
+        self.levels.get(i).copied().flatten()
+    }
+
     /// What of the step, beyond its numbers, decides the code near-flow
-    /// generates: how many calls and detached calls it plans for, and which
-    /// were built with near-sdk's builder. A profiling build reads the
+    /// generates: how many calls and detached calls it plans for, which
+    /// were built with near-sdk's builder, and the depths its calls reserve. A profiling build reads the
     /// numbers in a way that leaves its code the same
     /// (`near_flow::__private::Planned`), but not these.
-    fn shape(&self) -> (usize, usize, &[usize], bool) {
-        (self.calls.len(), self.detached.len(), &self.prebuilt, self.forward_prebuilt)
+    fn shape(&self) -> (usize, usize, &[usize], bool, &[u32]) {
+        (self.calls.len(), self.detached.len(), &self.prebuilt, self.forward_prebuilt, &self.depths)
     }
 
     /// Awaited call `i`'s bound, if profiled.
@@ -352,6 +374,27 @@ impl Lockfile {
                 Measured::Call { index } => {
                     let b = bound(step.call(index));
                     set_index(&mut step.calls, index, b);
+                    let depth = if raise_only { step.depth(index).max(worst.depth) } else { worst.depth };
+                    if depth > 0 || index < step.depths.len() {
+                        if step.depths.len() <= index {
+                            step.depths.resize(index + 1, 0);
+                        }
+                        step.depths[index] = depth;
+                    }
+                    if depth > 0 {
+                        let level = margin.bound(worst.level);
+                        let level =
+                            if raise_only { step.level(index).unwrap_or(0).max(level) } else { level };
+                        set_index(&mut step.levels, index, level);
+                    } else if index < step.levels.len() {
+                        step.levels[index] = None;
+                    }
+                    while step.depths.last() == Some(&0) {
+                        step.depths.pop();
+                    }
+                    while step.levels.last() == Some(&None) {
+                        step.levels.pop();
+                    }
                     step.prebuilt.retain(|&i| i != index);
                     if worst.prebuilt {
                         step.prebuilt.push(index);
@@ -460,9 +503,55 @@ impl Lockfile {
                 }
                 _ => {}
             }
+            // A call's reserved depth, and what a level of it burns (ADR 0010).
+            if let Measured::Call { index } = key.measured {
+                let (depth, level) = step.map_or((0, None), |s| (s.depth(index), s.level(index)));
+                if worst.depth != depth {
+                    out.push(format!(
+                        "{key}: reserves a depth of {}, but {FILE_NAME} records {depth}",
+                        worst.depth
+                    ));
+                } else if depth > 0 {
+                    match level {
+                        Some(l) if worst.level <= l => {}
+                        Some(l) => out
+                            .push(format!("{key}: a level needs {} gas, over its bound of {l}", worst.level)),
+                        None => out.push(format!("{key}: {FILE_NAME} has no bound for a level of it")),
+                    }
+                }
+            }
         }
         out
     }
+}
+
+/// Awaited calls whose recursion the tests contradict (ADR 0010): one that
+/// came back to its own call site deeper than the depth it reserves, and
+/// one that reserves a depth no test made it use. Profiling again can't fix
+/// either: the code or the tests have to change.
+pub fn depth_problems(observations: &[Observation]) -> Vec<String> {
+    worst(observations)
+        .into_iter()
+        .filter(|(k, _)| matches!(k.measured, Measured::Call { .. }))
+        .filter_map(|(key, w)| {
+            if w.nested > w.depth {
+                Some(format!(
+                    "{key}: came back to its own call site {} time(s), nested, in a test, but reserves a depth \
+                     of {}: write `.reserve_depth::<{}>()` on the call, or more if production goes deeper",
+                    w.nested, w.depth, w.nested
+                ))
+            } else if w.depth > 0 && w.nested == 0 {
+                Some(format!(
+                    "{key}: reserves a depth of {}, but no test made it come back to its own call site: add a \
+                     test where it does (with a mock callee that calls back, if the real one can't be \
+                     deployed), or reserve no depth",
+                    w.depth
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// A gas setting below the gas its item used.
@@ -484,6 +573,10 @@ pub struct BelowUsage {
 pub fn settings_below_usage(observations: &[Observation]) -> Vec<BelowUsage> {
     worst(observations)
         .into_iter()
+        // A call that reserves a depth is reserved by level, which counts
+        // its setting (ADR 0010): what its whole recursion used isn't its
+        // bound.
+        .filter(|(_, worst)| worst.depth == 0)
         .filter_map(|(key, worst)| {
             let setting = worst.setting.filter(|&s| s < worst.gas)?;
             let gas = worst.gas;
@@ -581,6 +674,10 @@ struct Worst {
     /// Some observation was exact.
     any_exact: bool,
     prebuilt: bool,
+    /// A call's reserved depth, its deepest nesting, and its gas per level.
+    depth: u32,
+    nested: u32,
+    level: u64,
 }
 
 impl Worst {
@@ -604,8 +701,14 @@ fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
             exact: true,
             any_exact: false,
             prebuilt: false,
+            depth: 0,
+            nested: 0,
+            level: 0,
         });
         w.gas = w.gas.max(o.gas);
+        w.depth = w.depth.max(o.depth);
+        w.nested = w.nested.max(o.nested);
+        w.level = w.level.max(o.level);
         w.setting = w.setting.max(o.setting);
         if !o.settings_unknown {
             w.exact &= o.exact;
@@ -642,6 +745,21 @@ pub struct Observation {
     /// it neither has nor lacks an exact setting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_unknown: bool,
+    /// An awaited call's `.reserve_depth::<N>()`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: u32,
+    /// How many times an awaited call came back to its own call site,
+    /// nested, among its receipts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nested: u32,
+    /// The gas the call's first level burnt outside the flow's own receipts
+    /// (see [`StepGas::levels`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub level: u64,
+}
+
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -808,6 +926,9 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                 exact: false,
                 prebuilt: false,
                 settings_unknown: false,
+                depth: 0,
+                nested: 0,
+                level: 0,
             };
             match tag.kind {
                 TagKind::Entry | TagKind::Resume => {
@@ -867,13 +988,21 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
                     let prebuilt = tag.numbers("prebuilt");
                     let call_settings = tag.numbers("call_settings");
                     let call_exact = tag.numbers("call_exact");
+                    let call_depths = tag.numbers("call_depths");
                     for index in 0..tag.number("calls") as usize {
                         let Some(child) = children.next() else { break };
                         let exact = call_exact.contains(&(index as u64));
+                        let site = Site { package: &tag.package, flow: &tag.flow, next, index };
+                        let depth = call_depths.get(index).copied().unwrap_or(0) as u32;
+                        let floor = call_settings.get(index).copied().unwrap_or(0);
                         out.push(Observation {
-                            setting: setting(call_settings.get(index).copied().unwrap_or(0), exact),
+                            setting: setting(floor, exact),
                             exact,
                             prebuilt: prebuilt.contains(&(index as u64)),
+                            depth,
+                            nested: site.nested(&by_id, child),
+                            // Only a call that reserves a depth has levels.
+                            level: if depth > 0 { site.level(&by_id, child, floor) } else { 0 },
                             ..observation(next, Measured::Call { index }, subtree(child))
                         });
                     }
@@ -882,6 +1011,87 @@ pub fn observe(receipts: &[Receipt]) -> Vec<Observation> {
         }
     }
     out
+}
+
+/// An awaited call's site: the call at `index` of the `.await` into step
+/// `next` of `flow`, in `package`'s contract (ADR 0010).
+struct Site<'a> {
+    package: &'a str,
+    flow: &'a str,
+    next: u16,
+    index: usize,
+}
+
+impl Site<'_> {
+    /// The call `r` makes from this site, if `r` is a receipt of this flow
+    /// whose step awaits into `next`.
+    fn call_in<'r>(&self, by_id: &HashMap<&str, &'r Receipt>, r: &'r Receipt) -> Option<&'r str> {
+        let tag = r.logs.iter().filter_map(|l| Tag::parse(l)).find(|t| {
+            t.kind == TagKind::Schedule
+                && t.package == self.package
+                && t.flow == self.flow
+                && t.number("forward") != 1
+                && t.number("next") == u64::from(self.next)
+        })?;
+        if self.index as u64 >= tag.number("calls") {
+            return None;
+        }
+        let mut children = r.children.iter().filter(|c| by_id.get(c.as_str()).is_some_and(|c| !c.refund));
+        children.nth(tag.number("detached") as usize + self.index).map(String::as_str)
+    }
+
+    /// Whether `r` is one of this flow's own receipts.
+    fn owns(&self, r: &Receipt) -> bool {
+        r.logs.iter().filter_map(|l| Tag::parse(l)).any(|t| {
+            t.package == self.package
+                && t.flow == self.flow
+                && matches!(t.kind, TagKind::Entry | TagKind::Resume | TagKind::Finalize | TagKind::Schedule)
+        })
+    }
+
+    /// How many times the call made from this site, whose receipt is
+    /// `call`, came back to the site, nested, at most: through any number
+    /// of receipts and contracts.
+    fn nested(&self, by_id: &HashMap<&str, &Receipt>, call: &str) -> u32 {
+        let mut deepest = 0;
+        let mut stack = vec![call];
+        while let Some(id) = stack.pop() {
+            let Some(r) = by_id.get(id).filter(|r| !r.refund) else { continue };
+            let again = self.call_in(by_id, r);
+            if let Some(again) = again {
+                deepest = deepest.max(1 + self.nested(by_id, again));
+            }
+            stack.extend(r.children.iter().map(String::as_str).filter(|c| Some(*c) != again));
+        }
+        deepest
+    }
+
+    /// What a level of the call needs beyond this flow's minimum: the gas
+    /// its receipts burnt outside this flow's own receipts (and so outside
+    /// the nested levels, which only this flow's receipts create), or the
+    /// call's `floor`, the callee's stated need, if larger. A receipt of
+    /// this flow that another contract's receipt created is charged its own
+    /// execution fee, which that receipt prepaid; the call's own is
+    /// prepaid by this flow. A call straight back into this flow needs
+    /// nothing more: its callee is the minimum.
+    fn level(&self, by_id: &HashMap<&str, &Receipt>, call: &str, floor: u64) -> u64 {
+        let Some(first) = by_id.get(call) else { return 0 };
+        if self.owns(first) {
+            return 0;
+        }
+        let mut total = 0u64;
+        let mut stack = vec![call];
+        while let Some(id) = stack.pop() {
+            let Some(r) = by_id.get(id).filter(|r| !r.refund) else { continue };
+            if self.owns(r) {
+                total = total.saturating_add(r.own_fee());
+                continue;
+            }
+            total = total.saturating_add(r.gas_burnt);
+            stack.extend(r.children.iter().map(String::as_str));
+        }
+        total.saturating_sub(first.own_fee()).max(floor)
+    }
 }
 
 use near_flow_gas::costs;
@@ -950,7 +1160,76 @@ mod tests {
             exact: false,
             prebuilt: false,
             settings_unknown: false,
+            depth: 0,
+            nested: 0,
+            level: 0,
         }
+    }
+
+    /// A call that comes back to its own site through another contract:
+    /// A's flow `f` calls X, X calls A's `f` again, which calls X again, and
+    /// that X stops. The nesting is counted through X, and the level is X's
+    /// gas: `f`'s own receipts, and the levels below them, are left out.
+    #[test]
+    fn observes_a_call_that_comes_back_through_another_contract() {
+        let schedule =
+            "near-flow-profile: pkg f schedule 0 setting=0 exact=0 detached=0 next=1 calls=1 call_depths=3";
+        let receipts = vec![
+            // f's entry -> [call X(2), resume(9)]
+            receipt(1, &["near-flow-profile: pkg f entry 0 layout=00000000000000aa", schedule], &[2, 9], 10),
+            // X, the first level -> f's entry again(3)
+            receipt(2, &[], &[3], 100),
+            receipt(3, &["near-flow-profile: pkg f entry 0 layout=00000000000000aa", schedule], &[4, 8], 10),
+            // X, the second level -> a helper(5)
+            receipt(4, &[], &[5], 200),
+            receipt(5, &[], &[], 7),
+            receipt(8, &["near-flow-profile: pkg f resume 1 layout=00000000000000bb"], &[], 1),
+            receipt(9, &["near-flow-profile: pkg f resume 1 layout=00000000000000bb"], &[], 1),
+        ];
+        let calls: Vec<Observation> =
+            observe(&receipts).into_iter().filter(|o| o.measured == (Measured::Call { index: 0 })).collect();
+        // The outer call: one nested return, and X's 100 at its first level.
+        assert_eq!((calls[0].depth, calls[0].nested, calls[0].level), (3, 1, 100));
+        // The nested call: no deeper, and X's 200 + 7.
+        assert_eq!((calls[1].depth, calls[1].nested, calls[1].level), (3, 0, 207));
+        let problems = depth_problems(&calls);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        // Reserving no depth, a call that comes back is a problem; reserving
+        // one no test reaches is a gap.
+        let mut none = calls.clone();
+        none.iter_mut().for_each(|o| o.depth = 0);
+        assert!(depth_problems(&none)[0].contains("reserves a depth of 0"), "{:?}", depth_problems(&none));
+        let mut never = calls;
+        never.iter_mut().for_each(|o| o.nested = 0);
+        assert!(
+            depth_problems(&never)[0].contains("no test made it come back"),
+            "{:?}",
+            depth_problems(&never)
+        );
+    }
+
+    /// A level is at least the call's floor, the callee's stated need;
+    /// except when the call goes straight back into the flow, whose
+    /// minimum is that need.
+    #[test]
+    fn a_level_is_at_least_the_callee_floor_unless_it_is_the_flow_itself() {
+        let schedule = "near-flow-profile: pkg f schedule 0 setting=0 exact=0 detached=0 next=1 calls=1 \
+                        call_settings=500 call_depths=1";
+        let entry = "near-flow-profile: pkg f entry 0 layout=00000000000000aa";
+        let level = |receipts: &[Receipt]| {
+            observe(receipts).into_iter().find(|o| o.measured == (Measured::Call { index: 0 })).unwrap().level
+        };
+        // Through X, which burns 100: its floor, 500.
+        let through_x = [
+            receipt(1, &[entry, schedule], &[2], 10),
+            receipt(2, &[], &[3], 100),
+            receipt(3, &[entry], &[], 10),
+        ];
+        assert_eq!(level(&through_x), 500);
+        // Straight back: nothing beyond the minimum.
+        let direct = [receipt(1, &[entry, schedule], &[2], 10), receipt(2, &[entry], &[], 10)];
+        assert_eq!(level(&direct), 0);
     }
 
     #[test]

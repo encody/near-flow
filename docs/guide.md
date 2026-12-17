@@ -67,6 +67,10 @@ finalizer that sees its resume step panic ends the flow and reports a failure.
   each of up to 16 tokens.
   **`return call.forward()`** is a tail call.
   **`call.detach()`** is fire-and-forget.
+- **Calls that come back.** A call that can come back to its own call site, a flow
+  awaiting itself or flows awaiting each other, reserves gas for how deep it goes with
+  `.reserve_depth::<N>()`: see [Calls that come back](gas.md#calls-that-come-back). It sizes
+  gas only: the flow's own base case ends the recursion, never running out of gas.
 - **Loops.** A loop containing `.await` states how many times it may run, and stops there:
 
   ```rust

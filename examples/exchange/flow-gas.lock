@@ -1,61 +1,61 @@
 # Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
-version = 5
-code_size = 214719
+version = 6
+code_size = 217722
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
-note = 597314415493
-reject = 567896275267
+note = 600585568378
+reject = 571167428152
 
 [flows.audit.steps.0]
-layout = "b2706d3757dc9ea0"
-receipt = 1738153178861
+layout = "55afa7d74f130cd7"
+receipt = 1744380962714
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
-receipt = 1086832165849
-finalize = 690283664362
+receipt = 1090104964246
+finalize = 693554817247
 calls = [493376579683, 482063330782]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1038141069445
+receipt = 1041554559118
 forward = 489965239973
 
 [flows.holdings_untyped.steps.0]
-layout = "d07a4b07dea623bb"
-receipt = 1685376242818
+layout = "b4a1240acc9d48df"
+receipt = 1691630683965
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
-receipt = 1063849411037
-finalize = 700756184659
+receipt = 1067122209434
+finalize = 704027337544
 calls = [493376579683]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
-layout = "a68d484524dd6bc1"
-receipt = 1925531858476
+layout = "7e96b5b52a013e7b"
+receipt = 1931709289661
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
-receipt = 1396358720717
-finalize = 716209663105
+receipt = 1399631519114
+finalize = 719480815990
 calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
-layout = "fc2e7a69d6337214"
-receipt = 1740819946196
+layout = "7d7698123df25344"
+receipt = 1747011199682
 
 [flows.withdraw_checked.steps.1]
-layout = "2ac711cf27516f5f"
-receipt = 1534201369350
-finalize = 700756184659
+layout = "3134b530a3802fb3"
+receipt = 1540431127817
+finalize = 704027337544
 calls = [493376579683]
 
 [flows.withdraw_checked.steps.3]
 layout = "7caf349a13239e12"
-receipt = 1265274555023
-finalize = 641971087240
+receipt = 1268561340272
+finalize = 645242240125
 calls = [608159012036]

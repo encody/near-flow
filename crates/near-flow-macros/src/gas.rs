@@ -216,13 +216,24 @@ enum G {
     Term(String, Box<G>),
     /// A part of the breakdown shown with its value and then its terms.
     Group(String, Box<G>),
+    /// What a call with `.reserve_depth::<N>()` reserves: `N + 1` levels,
+    /// each the flow's minimum plus `level`, what the level burns outside
+    /// it (ADR 0010). Counted in the full budget only: the minimum, and
+    /// what receipts reserve, count it as 0.
+    Depth {
+        depth: u32,
+        level: u64,
+    },
 }
 
 /// How [`G::tokens`] renders references: to the `const` items (sizes as
-/// zero), or inside the generated costs function.
+/// zero) of the minimum, or of the full budget, or inside the generated
+/// costs function, which computes the full budget's when given the minimum
+/// `m`.
 #[derive(Clone, Copy)]
 enum Render<'a> {
     Const,
+    Full,
     Runtime(&'a HashMap<Key, usize>),
 }
 
@@ -257,8 +268,18 @@ impl G {
             G::Times(c, g) => c.counting(constant).saturating_mul(g.eval_counting(n, constant)),
             G::Receipt(mode, s) => n.receipts[&(*mode, *s)],
             G::Loop(l) => n.loops[l],
-            G::Send(_) | G::Recv(_) => 0,
+            G::Send(_) | G::Recv(_) | G::Depth { .. } => 0,
             G::Term(_, g) | G::Group(_, g) => g.eval_counting(n, constant),
+        }
+    }
+
+    /// Whether it holds a [`G::Depth`].
+    fn has_depth(&self) -> bool {
+        match self {
+            G::Depth { .. } => true,
+            G::Sum(v) | G::Max(v) => v.iter().any(G::has_depth),
+            G::Times(_, g) | G::Term(_, g) | G::Group(_, g) => g.has_depth(),
+            _ => false,
         }
     }
 
@@ -299,6 +320,8 @@ impl G {
             }
             G::Send(i) => quote!(#b::Send(#i)),
             G::Recv(i) => quote!(#b::Recv(#i)),
+            // The breakdown is of the minimum.
+            G::Depth { .. } => quote!(#b::Lit(0)),
             G::Term(label, g) => {
                 let g = boxed(g);
                 quote!(#b::Term(#label, #g))
@@ -333,6 +356,10 @@ impl G {
                     let c = names.receipt(*mode, *s);
                     quote!(Self::#c)
                 }
+                Render::Full => {
+                    let c = names.full(&names.receipt(*mode, *s));
+                    quote!(Self::#c)
+                }
                 Render::Runtime(at) => {
                     let i = at[&Key::Receipt(*mode, *s)];
                     quote!(c[#i])
@@ -343,13 +370,31 @@ impl G {
                     let c = names.iteration(*l);
                     quote!(Self::#c)
                 }
+                Render::Full => {
+                    let c = names.full(&names.iteration(*l));
+                    quote!(Self::#c)
+                }
                 Render::Runtime(at) => {
                     let i = at[&Key::Loop(*l)];
                     quote!(c[#i])
                 }
             },
+            G::Depth { depth, level } => {
+                let levels = u64::from(*depth) + 1;
+                match render {
+                    Render::Const => quote!(0u64),
+                    Render::Full => {
+                        let minimum = names.minimum();
+                        quote!((#levels).saturating_mul(Self::#minimum.saturating_add(#level)))
+                    }
+                    Render::Runtime(_) => {
+                        let level = planned(*level);
+                        quote!(m.map_or(0u64, |m| (#levels).saturating_mul(m.saturating_add(#level))))
+                    }
+                }
+            }
             G::Send(i) | G::Recv(i) => match render {
-                Render::Const => quote!(0u64),
+                Render::Const | Render::Full => quote!(0u64),
                 Render::Runtime(_) if matches!(self, G::Send(_)) => quote!(s[#i].send),
                 Render::Runtime(_) => quote!(s[#i].recv),
             },
@@ -391,6 +436,22 @@ impl Names<'_> {
         format_ident!("{}LOOP{}", self.prefix, l)
     }
 
+    /// A cost's counterpart in the full budget (ADR 0010).
+    fn full(&self, c: &Ident) -> Ident {
+        format_ident!("{}FULL_{}", self.prefix, c.to_string().trim_start_matches(self.prefix))
+    }
+
+    /// The flow's minimum, with sizes as zero.
+    fn minimum(&self) -> Ident {
+        format_ident!("{}MINIMUM", self.prefix)
+    }
+
+    /// Whether a call reserves a depth, so the full budget differs from the
+    /// minimum.
+    pub fn has_depth(&self) -> Ident {
+        format_ident!("{}HAS_DEPTH", self.prefix)
+    }
+
     /// The index of a receipt's or loop iteration's cost in the costs
     /// function's result.
     pub fn receipt_at(&self, s: u16) -> Ident {
@@ -421,6 +482,9 @@ struct StepPlan {
     repeated: Option<(Count, Option<u64>)>,
     detached: Vec<Option<u64>>,
     forward: Option<u64>,
+    /// Per awaited call, the depth it reserves, and its gas per level.
+    depths: Vec<u32>,
+    levels: Vec<Option<u64>>,
     layout: u64,
 }
 
@@ -432,6 +496,8 @@ impl Default for StepPlan {
             repeated: None,
             detached: Vec::new(),
             forward: None,
+            depths: Vec::new(),
+            levels: Vec::new(),
             layout: 0,
         }
     }
@@ -495,21 +561,41 @@ impl Plan {
         n.receipts[&(Mode::Flow, 0)] > self.numbers.receipts[&(Mode::Flow, 0)]
     }
 
+    /// Whether a call reserves a depth (ADR 0010): the full budget differs
+    /// from the minimum.
+    pub fn has_depth(&self) -> bool {
+        self.receipts.values().chain(self.loops.values()).any(G::has_depth)
+    }
+
     /// `const` items for every receipt's and loop iteration's cost with
-    /// sizes as zero, where the costs function puts each with sizes, and
+    /// sizes as zero, in the minimum and, if a call reserves a depth, in
+    /// the full budget; where the costs function puts each with sizes, and
     /// where each `.await`'s sizes are in the table.
     pub fn cost_consts(&self, names: &Names) -> TokenStream {
-        let render = Render::Const;
-        let receipts = self.receipts.iter().map(|((mode, s), g)| {
-            let c = names.receipt(*mode, *s);
-            let g = g.tokens(names, render);
-            quote!(const #c: u64 = #g;)
+        let depth = self.has_depth();
+        let renders: &[Render] = if depth { &[Render::Const, Render::Full] } else { &[Render::Const] };
+        let named = |c: Ident, render: Render| match render {
+            Render::Full => names.full(&c),
+            _ => c,
+        };
+        let receipts = renders.iter().flat_map(|&render| {
+            self.receipts.iter().map(move |((mode, s), g)| {
+                let c = named(names.receipt(*mode, *s), render);
+                let g = g.tokens(names, render);
+                quote!(const #c: u64 = #g;)
+            })
         });
-        let loops = self.loops.iter().map(|(l, g)| {
-            let c = names.iteration(*l);
-            let g = g.tokens(names, render);
-            quote!(const #c: u64 = #g;)
+        let loops = renders.iter().flat_map(|&render| {
+            self.loops.iter().map(move |(l, g)| {
+                let c = named(names.iteration(*l), render);
+                let g = g.tokens(names, render);
+                quote!(const #c: u64 = #g;)
+            })
         });
+        let has_depth = names.has_depth();
+        let minimum = names.minimum();
+        let budget = self.budget(names);
+        let flags = quote!(const #has_depth: bool = #depth; const #minimum: u64 = #budget;);
         let at = self.order.iter().enumerate().filter_map(|(i, key)| {
             let c = match key {
                 Key::Receipt(Mode::Flow, s) => names.receipt_at(*s),
@@ -522,7 +608,9 @@ impl Plan {
             let (c, e) = (names.sizes_at(*s), names.sizes_end(*s));
             quote!(const #c: usize = #start; const #e: usize = #end;)
         });
-        receipts.chain(loops).chain(at).chain(sizes).collect()
+        let mut out: TokenStream = receipts.chain(loops).chain(at).chain(sizes).collect();
+        out.extend(flags);
+        out
     }
 
     /// The sizes table, as the step function computes it.
@@ -542,7 +630,8 @@ impl Plan {
     }
 
     /// A function from the sizes table to every receipt's and loop
-    /// iteration's cost, at the `_AT` indices.
+    /// iteration's cost, at the `_AT` indices: in the minimum, or given
+    /// the minimum, in the full budget.
     pub fn costs_fn(&self, names: &Names, ident: &Ident) -> TokenStream {
         let at: HashMap<Key, usize> = self.order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
         let render = Render::Runtime(&at);
@@ -557,7 +646,7 @@ impl Plan {
         });
         quote! {
             #[allow(unused_variables, clippy::all)]
-            fn #ident(s: &[::near_flow::__private::bound::Size]) -> [u64; #len] {
+            fn #ident(s: &[::near_flow::__private::bound::Size], m: ::core::option::Option<u64>) -> [u64; #len] {
                 let mut c = [0u64; #len];
                 #(#lines)*
                 c
@@ -569,6 +658,17 @@ impl Plan {
     /// from the outermost finalizer; with sizes as zero.
     pub fn budget(&self, names: &Names) -> TokenStream {
         let entry = names.receipt(Mode::Flow, 0);
+        let reject = self.shared.reject_cost();
+        quote!(Self::#entry.saturating_add(#reject))
+    }
+
+    /// The prepaid gas that guarantees the depths calls reserve: the full
+    /// budget, with sizes as zero. The minimum when no call reserves one.
+    pub fn full_budget(&self, names: &Names) -> TokenStream {
+        if !self.has_depth() {
+            return self.budget(names);
+        }
+        let entry = names.full(&names.receipt(Mode::Flow, 0));
         let reject = self.shared.reject_cost();
         quote!(Self::#entry.saturating_add(#reject))
     }
@@ -621,6 +721,8 @@ impl Plan {
                 };
                 let detached = s.detached.iter().map(bound);
                 let forward = bound(&s.forward);
+                let depths = &s.depths;
+                let levels = s.levels.iter().map(bound);
                 let layout = s.layout;
                 // A profiling build enforces no call's bound: it leaves them
                 // out, so that they don't change its data.
@@ -629,6 +731,8 @@ impl Plan {
                     calls: if ::near_flow::__private::PROFILE { &[] } else { #calls },
                     detached: if ::near_flow::__private::PROFILE { &[] } else { &[#(#detached),*] },
                     forward: if ::near_flow::__private::PROFILE { ::core::option::Option::None } else { #forward },
+                    depths: if ::near_flow::__private::PROFILE { &[] } else { &[#(#depths),*] },
+                    levels: if ::near_flow::__private::PROFILE { &[] } else { &[#(#levels),*] },
                     layout: #layout,
                 })
             })
@@ -704,6 +808,12 @@ fn source(profiled: Option<u64>) -> &'static str {
     } else {
         "unprofiled"
     }
+}
+
+/// How a call that reserves a depth reads in the budget breakdown: what it
+/// reserves is passed down, outside the minimum the breakdown shows.
+fn depth_source(depth: u32) -> String {
+    format!("reserving {depth} nested level(s), passed down outside the minimum")
 }
 
 impl Count {
@@ -879,16 +989,24 @@ impl<'a> Planner<'a> {
                     format!("the joined calls' arguments and results, {n} of them"),
                     G::Times(count.clone(), Box::new(G::Sum(vec![G::Send(base + 1), G::Send(base + 2)]))),
                 ));
-                // Calls of one type: each gets the worst any of them used.
+                // Calls of one type: each gets the worst any of them used,
+                // or reserves the deepest any of them did.
                 let profiled = there.and_then(|s| s.calls.iter().flatten().copied().max());
-                let item = G::bound(profiled, 0);
+                let depth = there.and_then(|s| s.depths.iter().copied().max()).unwrap_or(0);
+                let level = there.and_then(|s| s.levels.iter().flatten().copied().max()).unwrap_or(0);
+                let item = if depth > 0 { G::Depth { depth, level } } else { G::bound(profiled, 0) };
+                if let Some(s) = there.filter(|_| depth > 0) {
+                    self.steps[a].depths = s.depths.clone();
+                    self.steps[a].levels = s.levels.clone();
+                }
                 let prebuilt = there.is_some_and(|s| !s.prebuilt.is_empty());
                 path.push(G::term(
                     format!("creating the joined calls, {n} of them"),
                     G::Times(count.clone(), Box::new(G::Lit(CALL_FEE + fees::DEPENDENCY))),
                 ));
+                let each = if depth > 0 { depth_source(depth) } else { source(profiled).to_owned() };
                 path.push(G::term(
-                    format!("the joined calls, {} each, {n} of them", source(profiled)),
+                    format!("the joined calls, {each} each, {n} of them"),
                     G::Times(count.clone(), Box::new(item.clone())),
                 ));
                 if prebuilt {
@@ -906,7 +1024,21 @@ impl<'a> Planner<'a> {
             None => {
                 let count = self.call_count(a);
                 let profiled: Vec<Option<u64>> = (0..count).map(|i| there.and_then(|s| s.call(i))).collect();
-                let items: Vec<G> = profiled.iter().map(|&b| G::bound(b, 0)).collect();
+                let depths: Vec<u32> = (0..count).map(|i| there.map_or(0, |s| s.depth(i))).collect();
+                let items: Vec<G> = (0..count)
+                    .map(|i| match depths[i] {
+                        0 => G::bound(profiled[i], 0),
+                        depth => G::Depth { depth, level: there.and_then(|s| s.level(i)).unwrap_or(0) },
+                    })
+                    .collect();
+                let label = |i: usize| match depths[i] {
+                    0 => source(profiled[i]).to_owned(),
+                    depth => depth_source(depth),
+                };
+                if let Some(s) = there.filter(|_| depths.iter().any(|&d| d > 0)) {
+                    self.steps[a].depths = s.depths.clone();
+                    self.steps[a].levels = s.levels.clone();
+                }
                 for i in 0..count {
                     path.push(G::term(
                         format!("call {i}'s arguments and result"),
@@ -916,7 +1048,7 @@ impl<'a> Planner<'a> {
                 let prebuilt = |i: usize| there.is_some_and(|s| s.prebuilt.contains(&i));
                 let own: Vec<G> = (0..count)
                     .filter(|&i| !prebuilt(i))
-                    .map(|i| G::term(format!("call {i}, {}", source(profiled[i])), items[i].clone()))
+                    .map(|i| G::term(format!("call {i}, {}", label(i)), items[i].clone()))
                     .collect();
                 let shared: Vec<G> = (0..count).filter(|&i| prebuilt(i)).map(|i| items[i].clone()).collect();
                 // Creating each call, and the resume's wait for it.
@@ -1437,6 +1569,40 @@ mod tests {
         // the resume and finalizer receipts.
         let expected = TGAS + TGAS + TGAS + 3 * (4 * TGAS + CALL) + CREATED + NOTE() + REJECT();
         assert_eq!(p.min_budget(), expected);
+    }
+
+    /// A call that reserves a depth counts as 0 in the minimum, whatever
+    /// its measured gas; the full budget reserves its levels (ADR 0010).
+    #[test]
+    fn a_call_that_reserves_a_depth_is_outside_the_minimum() {
+        let g = graph(vec![edges(&[1], &[], 0), edges(&[], &[], 0)]);
+        let lock = |call: StepGas| {
+            let mut flow = FlowGas::default();
+            flow.steps.extend([
+                lock_step(&g, 0, StepGas { receipt: Some(TGAS), ..Default::default() }),
+                lock_step(&g, 1, StepGas { receipt: Some(TGAS), finalize: Some(TGAS), ..call }),
+            ]);
+            flow
+        };
+        let deep = lock(StepGas {
+            calls: vec![Some(40 * TGAS)],
+            depths: vec![3],
+            levels: vec![Some(TGAS)],
+            ..Default::default()
+        });
+        let p = plan("f", &g, &[], Some(Some(&deep)), shared(), NO_CAPS, flow_sizes());
+        assert!(p.gaps.is_empty(), "{:?}", p.gaps);
+        assert!(p.has_depth());
+        let flat = lock(StepGas { calls: vec![Some(0)], ..Default::default() });
+        let q = plan("f", &g, &[], Some(Some(&flat)), shared(), NO_CAPS, flow_sizes());
+        assert!(!q.has_depth());
+        assert_eq!(p.min_budget(), q.min_budget(), "the depth call counts as 0");
+        // The full budget's constants reserve 4 levels of the minimum and 1 Tgas.
+        let consts = p.cost_consts(&Names { prefix: "F_" }).to_string();
+        assert!(consts.contains("const F_FULL_STEP0"), "{consts}");
+        assert!(consts
+            .contains("(4u64) . saturating_mul (Self :: F_MINIMUM . saturating_add (1000000000000u64))"));
+        assert!(!q.cost_consts(&Names { prefix: "F_" }).to_string().contains("FULL"));
     }
 
     #[test]

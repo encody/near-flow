@@ -34,7 +34,7 @@ The profiler doesn't look for flows among callees. It records what the call burn
 
 ### B. Every `.await` has a depth; the default is 0
 
-`.reserve_depth::<N>()` on an awaited call, to any contract, reserves gas for this same call site to run again, nested, up to `N` times inside this call. A call without it has depth 0: no gas is reserved for it to come back to this site. Nothing counts levels in production: a deeper chain runs if enough gas reaches it, and is refused where it runs out (D).
+`.reserve_depth::<N>()` on an awaited call to any contract, started with `ext_awaitable`, reserves gas for this same call site to run again, nested, up to `N` times inside this call. A call without it has depth 0: no gas is reserved for it to come back to this site. Nothing counts levels in production: a deeper chain runs if enough gas reaches it, and is refused where it runs out (D).
 
 ```rust
 let below = ext_probe::ext_awaitable(env::current_account_id())
@@ -54,9 +54,9 @@ A **level** of a call is one trip from the call site back to the same call site.
 **Profiling observes the recursion.** Each near-flow receipt's tag names its flow, step and call, so the profiler sees where the same call site appears again inside a call's receipts, through any number of contracts, third-party ones included. No source analysis is involved. For each call site it records:
 
 - **the deepest nesting a test reached;**
-- **the call's gas per level:** what the receipts of one level burnt, leaving out the nested level below it and this flow's own receipts. That is the part of a level near-flow can't plan: other contracts' code. Like every bound, it is gas burnt, so it doesn't depend on how much gas the tests attached (ADR 0007 I).
+- **the call's gas per level:** what the receipts of one level burnt, leaving out the nested level below it and this flow's own receipts. That is the part of a level near-flow can't plan: other contracts' code. Like every bound, it is gas burnt, so it doesn't depend on how much gas the tests attached (ADR 0007 I). Where the call has a floor (A), the callee's stated need, the gas per level is at least that. A call straight back into the flow has none: its callee is the flow, whose minimum the level already counts.
 
-**The macro computes L** from the lockfile, as it computes budgets: **L = the flow's minimum (D below) + the call's gas per level**, or the call's interface floor (A) where that is larger. A level holds back its own receipts' reservations, which D already counts, plus what other contracts in the level burn.
+**The macro computes L** from the lockfile, as it computes budgets: **L = the flow's minimum (D below) + the call's gas per level**. A level holds back its own receipts' reservations, which D already counts, plus what the other contracts in the level need.
 
 L is not measured as "gas attached into a level minus gas attached to the next one". A level that makes another call in the same step shares its unused gas with that call, so the difference counts gas the level was given, not gas it needs: 160 Tgas instead of 21 in one example. It would also depend on how much gas the tests attached. Nor is it measured from the reservations a profiling build logs: those come from the lockfile, so each profile would change the next.
 
@@ -74,9 +74,11 @@ A level can't tell whether it is the top of a chain or nested in one, so its ent
 - **The minimum (D):** the budget with every call that reserves a depth of 1 or more counted at 0. The entry demands this. It covers the flow's own receipts and its depth-0 calls, so the flow itself still can't run out of gas halfway.
 - **The budget (B):** the minimum plus `(N + 1) × L` for each `.reserve_depth::<N>()` call. Attaching it guarantees that depth.
 
-**Gas left over is passed down as floors, not shares.** A call that reserves a depth of 1 or more gets, as its static gas, everything its receipt doesn't hold back for its own receipts and its other calls' floors. Funded with B, that is at least `(N + 1) × L`; at a nested level, it is whatever reached that level less what the level holds back. Each level holds back at most L, so every level up to the declared depth gets at least its minimum. Weight shares are not used for this, since they would split the gas with any other call in the same step. Two such calls in one step split it in proportion to their reservations.
+**Gas left over is passed down by weight.** A receipt can't compute, while it schedules its calls, what it will still burn after them (saving the contract's state, for one), so it can't give a call "everything it doesn't hold back" as static gas. The protocol can: a call's weight is its share of the gas a receipt leaves unused, worked out once the receipt has ended (NEP-264). So a call that reserves a depth of 1 or more has no static gas, and a weight of its reservation, `(N + 1) × L`. Funded with B, it gets at least that; at a nested level, it gets whatever reached that level less what the level holds back. Each level holds back at most L, so every level up to the declared depth gets at least its minimum.
 
-**It crosses `.await`s.** A profiled resume receipt gets only its planned floor (weight 0), so gas passed down would stop at the first `.await` before the recursive call. Every receipt on the way from the entry to a step that makes a call reserving a depth of 1 or more passes on, as its resume receipt's floor, everything it doesn't hold back. The macro knows which steps lead there, since it builds the plan.
+In a receipt that passes gas down, every other call has a weight of 0, whatever its `.gas_weight`: no share is split off. That costs nothing near-flow guarantees. Every call's need is reserved as static gas; a share is gas beyond the budget, which a test-covered flow never needs. A callee that lives on its share, like an `exact_gas(0)` NEP-141 receiver hook, gets fixed gas with `.exact_gas(g)` instead. A call near-sdk's builder built keeps the weight it was built with, as near-flow can't change it; that is why `.reserve_depth` is only on calls started with `ext_awaitable`. A call that reserves a depth can't have `.exact_gas`, since its gas is what is passed down.
+
+**It crosses `.await`s.** A profiled resume receipt gets only its planned floor (weight 0), so gas passed down would stop at the first `.await` before the recursive call. A receipt on the way to a step that makes a call reserving a depth gives its resume receipt, on top of that floor, a weight of what the receipts after it reserve for depth calls: the full budget's reservation for the resume receipt less the minimum's. The weights split the unused gas in proportion to what each part still needs, which also covers a depth call in a loop or a `join_all`: each iteration's call gets its reservation, and the resume receipt the remaining iterations'. Two such calls in one step split it the same way.
 
 A level that gets less than its minimum is refused, and the level above handles a failed call, as with any callee that fails.
 
@@ -97,6 +99,7 @@ A recursive flow ends by its own base case: `if depth == 0 { return 0; }`. `.res
 - Profiling observes recursion only on paths tests exercise, like every bound it records. In production, a deeper path than declared is refused at the level that runs out.
 - Reserving a depth needs a test where the call site recurs, which for a third-party callee means a mock that calls back.
 - In a flow that reserves a depth, the steps leading to that call hand their unused gas onward instead of returning it, so a transaction refunds less until the chain ends. The total is the same.
+- In those steps, other calls get no share of unused gas. A callee that needs more than its profiled gas states it with `.exact_gas` or `.reserve_gas`.
 
 ## Alternatives considered
 
@@ -106,6 +109,8 @@ A recursive flow ends by its own base case: `if depth == 0 { return 0; }`. `.res
 - **The name `max_depth`.** "Max" promises a cap, and in production there is none: a chain deeper than `N` still runs if enough gas reaches it. `reserve_depth` says what it does, like `reserve_gas`: it reserves gas for `N` nested levels, a floor and not a ceiling.
 - **A depth on the flow (`#[flow(max_depth = ..)]`)** instead of the call site. Mutual recursion and third-party reentrancy are paths, not functions: a call site is what recurs. WCET tools put recursion bounds on call sites for the same reason.
 - **Recursive flows must be unprofiled.** Simple, but it gives up the guarantee where it is most useful.
+- **Passing gas down as static gas.** Exact in principle, but a receipt doesn't know what it will still burn when it schedules its calls; the protocol's weights do the same split exactly, at the end of the receipt.
+- **No reserved depth in a loop or `join_all`.** Unneeded: weights in proportion to each part's reservation split the gas between this iteration and the rest.
 - **Fuel alone (EIP-150 style).** Safe on Ethereum because a transaction reverts as a whole. A NEAR flow's steps commit one by one, so near-flow must check up front.
 - **Measuring L as gas attached into a level minus gas attached out of it.** It counts shares of unused gas a level was given but didn't need, and depends on how much gas the tests attached.
 - **Detecting recursion in the source.** It misses A → B → C → A through code we can't see, and the general problem is undecidable. The profiler observes recursion instead, and the run-time check makes an unobserved one safe.

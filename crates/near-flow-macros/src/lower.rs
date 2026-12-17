@@ -568,6 +568,7 @@ impl<'a> Lowerer<'a> {
             quote!(+ __flow_costs[Self::#cost] * (#count - #iter))
         });
         let reserve = quote!(__flow_costs[Self::#step_cost] #(#loop_terms)*);
+        let has_depth = names.has_depth();
         let (sizes_at, sizes_end) = (names.sizes_at(next), names.sizes_end(next));
         // Inside a loop, a later iteration of this `.await` may send more.
         let actual = self.loop_stack.is_empty();
@@ -593,7 +594,23 @@ impl<'a> Lowerer<'a> {
                 __flow_plan_await(Self::#sizes_at..Self::#sizes_end, #actual, &__flow_pending);
             let __flow_planned = &__flow_sizes[Self::#sizes_at..Self::#sizes_end];
             let (__flow_calls, __flow_meta) = ::near_flow::__private::await_calls(__flow_pending, __flow_planned, &#meta);
-            return #meta.await_exit(#next, #layout, #stash, __flow_meta, #reserve, __flow_calls, __flow_planned[0]);
+            // The resume receipt's reservation; and, toward calls that
+            // reserve a depth, what the receipts after it reserve for them
+            // (ADR 0010).
+            let __flow_reserve = |__flow_costs: &[u64]| -> u64 { #reserve };
+            let __flow_passing = if Self::#has_depth {
+                let (minimum, full) = __flow_full(&__flow_sizes);
+                ::near_flow::__private::Passing {
+                    minimum,
+                    ahead: __flow_reserve(&full).saturating_sub(__flow_reserve(&__flow_costs)),
+                }
+            } else {
+                ::near_flow::__private::Passing::default()
+            };
+            return #meta.await_exit(
+                #next, #layout, #stash, __flow_meta, __flow_reserve(&__flow_costs), __flow_passing, __flow_calls,
+                __flow_planned[0],
+            );
         };
 
         let mut body = quote!(::near_flow::__private::check_layout(&#meta, #next, #layout, &__flow_schema););

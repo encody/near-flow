@@ -320,6 +320,9 @@ fn record_code(package: &str, wasm: &[u8]) {
         exact: false,
         prebuilt: false,
         settings_unknown: false,
+        depth: 0,
+        nested: 0,
+        level: 0,
     };
     append(Path::new(&path), &[o]).expect("near-flow-profile: writing observations");
 }
