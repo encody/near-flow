@@ -1,6 +1,6 @@
 # ADR 0010: Calls into flows, and calls that come back
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-17
 - **Amends:** [ADR 0002](0002-gas-never-underestimates.md), the entry's budget check; [ADR 0007](0007-gas-settings-are-profiled.md), what profiling records for a call
 - **Issue:** [#74](https://github.com/encody/near-flow/issues/74)
