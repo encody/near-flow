@@ -1494,6 +1494,9 @@ fn log_schedule(step: &StepState, next: Option<u16>, calls: &[Pending], forward:
             joined(calls.iter().enumerate().filter(|(_, p)| p.prebuilt()).map(|(i, _)| i)),
             settings_fields("call", &settings)
         ));
+        if calls.iter().any(|p| p.depth() > 0) {
+            fields.push_str(&format!(" call_depths={}", joined(calls.iter().map(Pending::depth))));
+        }
     }
     if let Some(p) = forward {
         let (ask, exact) = p.setting();

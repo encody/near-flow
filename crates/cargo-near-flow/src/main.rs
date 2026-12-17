@@ -358,6 +358,16 @@ fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass
                 .into_iter()
                 .map(|v| format!("{package}: {v}")),
         );
+        // Tests that contradict a call's reserved depth: profiling again
+        // can't fix them. A failed run may have stopped before a call came
+        // back, so only a passing one can show one never does.
+        if tests_ok {
+            violations.extend(
+                near_flow_profile::depth_problems(&observations)
+                    .into_iter()
+                    .map(|v| format!("{package}: {v}")),
+            );
+        }
         // `--check` rejects a setting below its usage unless it's exact.
         for low in near_flow_profile::settings_below_usage(&observations) {
             if args.check && !low.exact {

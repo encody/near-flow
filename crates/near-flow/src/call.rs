@@ -235,6 +235,7 @@ impl<R, F> Call<R, F, Configurable> {
             max_result_len: bounds.result_cap,
             args_bound: bounds.args,
             result_bound: bounds.result,
+            depth: 0,
         })
     }
 
@@ -290,6 +291,7 @@ impl<R, F, S> Call<R, F, S> {
             max_result_len: None,
             args_bound: None,
             result_bound: None,
+            depth: 0,
         })
     }
 
@@ -310,6 +312,26 @@ impl<R, F, S> Call<R, F, S> {
         self.pending.build_with_min_gas(Gas::from_gas(0))
     }
 
+    /// Reserves gas for this call to come back to this same call site,
+    /// nested, up to `N` times: a flow that awaits itself, flows that await
+    /// each other, or a callee that calls back. The flow's budget holds
+    /// `N + 1` levels of the recursion, so a transaction that attaches it
+    /// can go `N` levels deep; its entry demands only a minimum without
+    /// them (ADR 0010).
+    ///
+    /// This sizes gas; it doesn't end a recursion. The flow's own base case
+    /// does that. Deeper than `N`, a level runs on whatever gas reaches it,
+    /// and is refused where that runs out, which its caller sees as a failed
+    /// call. Profiling fails if a test goes deeper than `N`, or if no test
+    /// makes the call come back.
+    ///
+    /// Only for an awaited call: a forwarded or detached call with a depth
+    /// panics.
+    pub fn reserve_depth<const N: u32>(mut self) -> Self {
+        self.pending.depth = N;
+        self
+    }
+
     /// Skips decoding: resolves to the raw bytes. Only
     /// [`Unreadable::TooLong`] can occur.
     pub fn raw(self) -> Call<Vec<u8>, Raw, S> {
@@ -320,13 +342,26 @@ impl<R, F, S> Call<R, F, S> {
     /// receives the callee's result. Only valid in `return` / tail position of a flow: anywhere
     /// else in a flow it is a compile error.
     pub fn forward(self) -> Forwarded<R> {
+        no_depth(&self.pending, "forwarded");
         Forwarded { pending: self.pending, _marker: PhantomData }
     }
 
     /// Fire and forget: scheduled from the current receipt, and nothing
     /// waits for it.
     pub fn detach(self) {
+        no_depth(&self.pending, "detached");
         crate::__private::detach(self.pending);
+    }
+}
+
+/// A depth is reserved only for an awaited call, whose level the flow
+/// waits for (ADR 0010).
+fn no_depth(p: &Pending, how: &str) {
+    if p.depth > 0 {
+        near_sdk::env::panic_str(&format!(
+            "near-flow: the call to {} reserves a depth, but is {how}: only an awaited call can",
+            p.label()
+        ));
     }
 }
 
@@ -388,9 +423,17 @@ pub struct Pending {
     /// `#[near_flow::ext]` started the call and they have one.
     args_bound: Option<usize>,
     result_bound: Option<usize>,
+    /// [`Call::reserve_depth`]'s `N`: how many times the call may come back
+    /// to its own call site, nested, with gas reserved for it (ADR 0010).
+    depth: u32,
 }
 
 impl Pending {
+    /// [`Call::reserve_depth`]'s `N`; 0 if not set.
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
     /// `callee method`, for traces.
     pub(crate) fn label(&self) -> String {
         match &self.source {
