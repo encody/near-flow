@@ -2,129 +2,129 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 5
-code_size = 331466
+code_size = 331913
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
-note = 716635996191
-reject = 723618913821
-wrap = 721632245655
+note = 744801210852
+reject = 724105828686
+wrap = 728495315340
 
 [flows.balances_at_once.steps.0]
 layout = "11718d5e5c990e0b"
-receipt = 2003080761634
+receipt = 2009472412263
 
 [flows.balances_at_once.steps.1]
 layout = "d5396058cc29c716"
-receipt = 1254385397791
-finalize = 748802256552
+receipt = 1293545930452
+finalize = 826423461270
 calls = [493330265905, 493330265905, 493330265905, 493330265905, 493330265905]
 
 [flows.balances_except.steps.0]
 layout = "30b9cf3d52db984d"
-receipt = 1853449982421
+receipt = 1860326400885
 
 [flows.balances_except.steps.2]
 layout = "426fc281f4e1b14f"
-receipt = 1287344042847
-finalize = 748171889631
+receipt = 1307534158605
+finalize = 825481222722
 calls = [487040543710]
 
 [flows.balances_in_turn.steps.0]
 layout = "4c6e0d35e40b37e5"
-receipt = 1867013368521
+receipt = 1874201776060
 
 [flows.balances_in_turn.steps.2]
 layout = "2f02de331c316a03"
-receipt = 1298029064894
-finalize = 748802256552
+receipt = 1337623228145
+finalize = 826423461270
 calls = [493330265905]
 
 [flows.read_then_forward.steps.0]
 layout = "9b4eacd66a07053d"
-receipt = 1828856122740
+receipt = 1839270062902
 
 [flows.read_then_forward.steps.1]
 layout = "1ecc1a69048620bc"
-receipt = 1384349953552
-finalize = 771735133320
+receipt = 1424304466414
+finalize = 849709347465
 calls = [493330265905]
-forward = 611099702433
+forward = 725030996712
 
 [flows.reported_failure.steps.0]
 layout = "50be6eae6d97fed2"
-receipt = 1816638923409
+receipt = 1822153845244
 
 [flows.reported_failure.steps.1]
 layout = "0411e85ccae4dcd2"
-receipt = 1177591517875
-finalize = 832608161049
+receipt = 1183602106603
+finalize = 847309981965
 calls = [481972588180]
 
 [flows.reported_forward.steps.0]
 layout = "c79240eafb6bbb2e"
-receipt = 1824659994190
+receipt = 1835462933388
 
 [flows.reported_forward.steps.1]
 layout = "17c337f45257fa7b"
-receipt = 1251176162587
-finalize = 813470877681
+receipt = 1257913577971
+finalize = 827897075337
 calls = [481972588180]
-forward = 715976989053
+forward = 724701493143
 
 [flows.reported_reads.steps.0]
 layout = "9d6eecf88f66e1a2"
-receipt = 1786396142145
+receipt = 1801181878588
 
 [flows.reported_reads.steps.1]
 layout = "4ea3f76f55eb3694"
-receipt = 1273935052252
-finalize = 809850327354
+receipt = 1284100022029
+finalize = 824276525010
 calls = [481972588180]
 
 [flows.reported_reads.steps.2]
 layout = "3247c0450f2185f1"
-receipt = 1200189067575
-finalize = 759166572060
+receipt = 1208848468200
+finalize = 767086295964
 calls = [481972588180]
 
 [flows.reserve_and_check.steps.0]
 layout = "f8db615033c8effe"
-receipt = 1829164700787
+receipt = 1834155362499
 
 [flows.reserve_and_check.steps.1]
 layout = "ae3df2f346918d74"
-receipt = 1314484434856
-finalize = 1000931171151
-calls = [611099702433]
+receipt = 1353230808802
+finalize = 1078905385296
+calls = [611586617298]
 
 [flows.sign_hash.steps.0]
 layout = "8bd5e359f49d3044"
-receipt = 1904949125032
+receipt = 1908965314538
 
 [flows.sign_hash.steps.1]
 layout = "529500e2cdeabcaf"
-receipt = 1324188767094
-finalize = 766112921001
+receipt = 1363542366276
+finalize = 841564188426
 calls = [15000000000000]
 
 [flows.three_reads.steps.0]
 layout = "cb873efba019f1f2"
-receipt = 1829102162242
+receipt = 1853163649829
 
 [flows.three_reads.steps.1]
 layout = "1b3c892038b8953c"
-receipt = 1266714303103
-finalize = 745385655507
+receipt = 1289164529593
+finalize = 821447502090
 calls = [493330265905]
 
 [flows.three_reads.steps.2]
 layout = "ed3c17340a08c7e0"
-receipt = 1266360371740
-finalize = 696010829961
+receipt = 1312927276858
+finalize = 765497091288
 calls = [493330265905]
 
 [flows.three_reads.steps.3]
 layout = "8e897ca60542e2e4"
-receipt = 1142027024793
-finalize = 696010829961
+receipt = 1206471643569
+finalize = 765497091288
 calls = [493330265905]

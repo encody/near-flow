@@ -249,13 +249,24 @@ fn clean_builds(meta: &Metadata, package: &str) -> Result<(), String> {
 fn run(args: Args) -> Result<(), String> {
     let meta = metadata()?;
     let tools = BuildTools::installed()?;
+    let mut reshaped_before = false;
     for pass in 1..=MAX_PASSES {
-        let Pass { tests_ok, changed, created } = profile_pass(&args, &meta, &tools)?;
+        let Pass { tests_ok, changed, created, reshaped } = profile_pass(&args, &meta, &tools)?;
         for package in &created {
             clean_builds(&meta, package)?;
         }
-        if tests_ok || args.check {
+        if args.check || (tests_ok && !reshaped) {
             return Ok(());
+        }
+        if tests_ok {
+            // The measured build had the old shape. The new one is decided
+            // by the code alone, so it can't change again.
+            if reshaped_before {
+                return Err(format!("profiling changed the shape of a flow's plan in {FILE_NAME} twice"));
+            }
+            reshaped_before = true;
+            eprintln!("note: the new {FILE_NAME} plans other calls than the build measured; profiling it");
+            continue;
         }
         if !changed {
             return Err(format!("`cargo test` failed, and profiling changed no {FILE_NAME}"));
@@ -276,6 +287,9 @@ struct Pass {
     changed: bool,
     /// Packages whose lockfile it created.
     created: Vec<String>,
+    /// Whether a lockfile's new plan generates other code than the measured
+    /// build's (`Lockfile::reshapes`): only then can measuring again change it.
+    reshaped: bool,
 }
 
 /// Runs the tests once and applies what they observed, even when they fail:
@@ -318,6 +332,7 @@ fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass
     let mut violations = Vec::new();
     let mut defaults_exceeded = Vec::new();
     let mut changed = false;
+    let mut reshaped = false;
     let mut created_any = Vec::new();
     for (package, observations) in by_package {
         let Some(manifest) = meta.packages.iter().find(|p| p.name == package).map(|p| &p.manifest_path)
@@ -370,6 +385,7 @@ fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass
             continue;
         }
         changed = true;
+        reshaped |= lock.reshapes(existing.as_ref());
         std::fs::write(&path, lock.render()).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("wrote {}", path.display());
         if created {
@@ -393,7 +409,7 @@ fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass
             violations.join("\n  ")
         ));
     }
-    Ok(Pass { tests_ok, changed, created: created_any })
+    Ok(Pass { tests_ok, changed, created: created_any, reshaped })
 }
 
 /// Release Wasm files larger than their crate's profiled one.

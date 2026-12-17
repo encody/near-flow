@@ -415,12 +415,12 @@ fn contract_meta(contract: &Contract) -> TokenStream {
             trace_labels: #trace_labels,
             trace_notes: #trace_notes,
             max_args_len: #max_args_len,
-            note_gas: #note_gas,
-            note_cost: #note_cost,
-            reject_gas: #reject_gas,
-            reject_cost: #reject_cost,
-            wrap_gas: #wrap_gas,
-            wrap_cost: #wrap_cost,
+            note_gas: ::near_flow::__private::Planned::new(#note_gas),
+            note_cost: ::near_flow::__private::Planned::new(#note_cost),
+            reject_gas: ::near_flow::__private::Planned::new(#reject_gas),
+            reject_cost: ::near_flow::__private::Planned::new(#reject_cost),
+            wrap_gas: ::near_flow::__private::Planned::new(#wrap_gas),
+            wrap_cost: ::near_flow::__private::Planned::new(#wrap_cost),
         };
     }
 }

@@ -799,13 +799,68 @@ pub trait ProbeInfallible {
 }
 impl<R> ProbeInfallible for ReturnProbe<R> {}
 
+/// A gas figure of a flow's plan, which `flow-gas.lock` decides. A
+/// profiling build keeps it in memory, with no zero byte, and reads it with
+/// a volatile load, so that no value changes the Wasm's code or size: the
+/// gas it measures doesn't depend on the bounds it is measuring for. Any
+/// other build holds the number itself.
+#[derive(Clone, Copy)]
+pub struct Planned(#[cfg(feature = "profile")] [u8; PLANNED_LEN], #[cfg(not(feature = "profile"))] u64);
+
+/// Seven bits a byte, the eighth set, so that no byte is zero: the Wasm
+/// optimizer splits data around runs of zero bytes, which would make the
+/// data's size depend on the values in it.
+#[cfg(feature = "profile")]
+const PLANNED_LEN: usize = 10;
+
+impl Planned {
+    pub const fn new(gas: u64) -> Planned {
+        #[cfg(feature = "profile")]
+        {
+            let mut bytes = [0u8; PLANNED_LEN];
+            let mut i = 0;
+            while i < PLANNED_LEN {
+                bytes[i] = 0x80 | ((gas >> (7 * i)) & 0x7f) as u8;
+                i += 1;
+            }
+            Planned(bytes)
+        }
+        #[cfg(not(feature = "profile"))]
+        Planned(gas)
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> u64 {
+        #[cfg(feature = "profile")]
+        return planned_value(self);
+        #[cfg(not(feature = "profile"))]
+        self.0
+    }
+}
+
+/// One copy, called from every read, to keep the profiling build close to
+/// the release's size.
+#[cfg(feature = "profile")]
+#[inline(never)]
+fn planned_value(p: &Planned) -> u64 {
+    // SAFETY: a reference is valid for reads.
+    let bytes = unsafe { core::ptr::read_volatile(&p.0) };
+    let mut gas = 0u64;
+    for (i, b) in bytes.iter().enumerate() {
+        gas |= u64::from(b & 0x7f) << (7 * i);
+    }
+    gas
+}
+
 /// Gas for the receipts of one step, in gas units. Step 0 is the entry.
 pub struct StepGas {
     /// Static gas of the finalizer after it (plus `ContractMeta::reject_cost`
     /// when outermost).
-    pub finalize: u64,
+    pub finalize: Planned,
     /// Minimum static gas of each awaited call the step resumes from; `None`
-    /// for one never profiled, which is built with its own settings.
+    /// for one never profiled, which is built with its own settings. This
+    /// and `detached` and `forward` are empty in a profiling build, which
+    /// enforces no call's bound.
     pub calls: &'static [Option<u64>],
     /// Minimum static gas of each call the step's receipt detaches.
     pub detached: &'static [Option<u64>],
@@ -832,12 +887,12 @@ pub struct ContractMeta {
     /// The contract-wide receipts: their static gas, and what creating one
     /// costs its creator, that gas included (`__flow_wrap`'s with its wait
     /// for the forwarded call).
-    pub note_gas: u64,
-    pub note_cost: u64,
-    pub reject_gas: u64,
-    pub reject_cost: u64,
-    pub wrap_gas: u64,
-    pub wrap_cost: u64,
+    pub note_gas: Planned,
+    pub note_cost: Planned,
+    pub reject_gas: Planned,
+    pub reject_cost: Planned,
+    pub wrap_gas: Planned,
+    pub wrap_cost: Planned,
 }
 
 /// Static description of one flow.
@@ -1587,7 +1642,7 @@ fn prefix(meta: &FlowMeta, trace: &str) -> String {
 
 /// The entry receipt's trace line. Returns the new flow's trace id (empty
 /// without the `trace` feature): the entry receipt's random seed, in full,
-/// so an explorer search for it finds every receipt of the flow.
+/// in hex, so an explorer search for it finds every receipt of the flow.
 pub fn trace_start(meta: &FlowMeta) -> String {
     if PROFILE {
         log_step_tag(meta, "entry", 0);
@@ -1595,14 +1650,15 @@ pub fn trace_start(meta: &FlowMeta) -> String {
     if !TRACE {
         return String::new();
     }
-    let seed = env::random_seed();
-    let id = near_sdk::bs58::encode(&seed).into_string();
-    log_trace(format!(
-        "{}started at {}, {}",
-        prefix(meta, &id),
-        meta.entry,
-        tgas(env::prepaid_gas().as_gas())
-    ));
+    // Hex, not Base58: encoding takes the same gas for every seed, so
+    // profiling measures the same gas every time.
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let id: String = env::random_seed()
+        .iter()
+        .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
+        .map(char::from)
+        .collect();
+    log_trace(format!("{}started at {}, {}", prefix(meta, &id), meta.entry, traced_prepaid()));
     id
 }
 
@@ -1658,7 +1714,7 @@ pub fn trace_resume(meta: &FlowMeta, cont: &Continuation, results: &[RawResult])
         cont.step,
         at,
         calls.join("; "),
-        tgas(env::prepaid_gas().as_gas())
+        traced_prepaid()
     ));
 }
 
@@ -1709,7 +1765,7 @@ fn send_notes(meta: &FlowMeta, flow: u64) {
         let text = notes.join("; ");
         let trace = with_ended_step(|s| s.trace.clone()).unwrap_or_default();
         let line = format!("{}{text}", flow_prefix(meta, &trace, flow));
-        own_call("__flow_note", line_bytes(line), near_sdk::Gas::from_gas(meta.contract.note_gas), 0)
+        own_call("__flow_note", line_bytes(line), near_sdk::Gas::from_gas(meta.contract.note_gas.get()), 0)
             .detach();
     }
 }
@@ -1726,9 +1782,35 @@ pub(crate) fn over_threshold(used: u64, reserve: u64, threshold: u8) -> Option<u
 
 /// The report line for a receipt (`what`) whose own code used more than
 /// `report_gas_above_percent` percent of `room`, the gas its reservation left it.
+///
+/// A profiling build reports every receipt, with [`PLANNED_TGAS`] and
+/// `????` for the numbers: whether a receipt reports, and the numbers, depend
+/// on the plan, so the gas measured would too. This way the measured note is
+/// at least as long as any deployment's, and the same whatever the plan.
 fn usage_report(meta: &FlowMeta, what: impl FnOnce() -> String, used: u64, room: u64) -> Option<String> {
-    let percent = over_threshold(used, room, meta.contract.report_gas_above_percent)?;
-    Some(format!("{} used {percent}% of the {} reserved for its own code", what(), tgas(room)))
+    let (percent, room) = if PROFILE {
+        ("????".to_owned(), PLANNED_TGAS.to_owned())
+    } else {
+        let percent = over_threshold(used, room, meta.contract.report_gas_above_percent)?;
+        let percent = if percent > 999 { ">999".to_owned() } else { percent.to_string() };
+        (percent, tgas(room))
+    };
+    Some(format!("{} used {percent}% of the {room} reserved for its own code", what()))
+}
+
+/// What a profiling build traces for gas that depends on the plan (a
+/// receipt's prepaid gas, its reservation): as long as the [`tgas`] of the
+/// most gas a receipt can have, so that the measured trace is at least as
+/// long as any deployment's, and the same whatever the plan.
+const PLANNED_TGAS: &str = "????.? Tgas";
+
+/// A receipt's prepaid gas as its trace line shows it.
+fn traced_prepaid() -> String {
+    if PROFILE {
+        PLANNED_TGAS.to_owned()
+    } else {
+        tgas(env::prepaid_gas().as_gas())
+    }
 }
 
 /// Reports a resume receipt whose own code came close to the room its
@@ -1853,8 +1935,9 @@ fn schedule_step(
     let finalize_args = borsh::to_vec(&finalize_args).unwrap();
     // Each finalizer passes the flow's outcome on; the outermost may create
     // `__flow_reject`.
-    let finalize_gas =
-        gas.finalize + (meta.outcome)().recv + if outermost { meta.contract.reject_cost } else { 0 };
+    let finalize_gas = gas.finalize.get()
+        + (meta.outcome)().recv
+        + if outermost { meta.contract.reject_cost.get() } else { 0 };
     let encode = |next: &Continuation| {
         borsh::to_vec(next).unwrap_or_else(|_| env::panic_str("near-flow: continuation"))
     };
@@ -1920,7 +2003,7 @@ fn check_args(p: &Pending, meta: &FlowMeta, charged: usize) {
 fn reject(meta: &FlowMeta, message: Vec<u8>) -> Promise {
     let message =
         String::from_utf8(message).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    own_call("__flow_reject", line_bytes(message), near_sdk::Gas::from_gas(meta.contract.reject_gas), 0)
+    own_call("__flow_reject", line_bytes(message), near_sdk::Gas::from_gas(meta.contract.reject_gas.get()), 0)
 }
 
 /// Called by the public entry method after step 0.
@@ -2034,11 +2117,12 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             let value_len = charged.len.saturating_sub(bound::OUTCOME_HEADER as u64);
             let max_len = u32::try_from(value_len).unwrap_or(u32::MAX);
             let args = borsh::to_vec(&WrapArgs { exit, max_len, trace_prefix }).unwrap();
-            let wrap_gas = meta.contract.wrap_gas + charged.recv;
+            let wrap_gas = meta.contract.wrap_gas.get() + charged.recv;
             // Built, but created only when dropped: still to come.
             let forward_gas = call_cost(&p, planned_forward().unwrap_or_default());
             let forward = build_forward(p);
-            let children = forward_gas + meta.contract.wrap_cost + charged.recv + meta.contract.note_cost;
+            let children =
+                forward_gas + meta.contract.wrap_cost.get() + charged.recv + meta.contract.note_cost.get();
             report_usage(meta, r, children, config::fees::RETURN);
             send_notes(meta, r.flow);
             return forward
@@ -2060,7 +2144,7 @@ pub fn finish_resume(meta: &FlowMeta, result: StepResult, r: Reporting) {
             charged.len
         ));
     }
-    report_usage(meta, r, meta.contract.note_cost, return_cost(bytes.len()));
+    report_usage(meta, r, meta.contract.note_cost.get(), return_cost(bytes.len()));
     send_notes(meta, r.flow);
     env::value_return(&bytes)
 }
@@ -2123,7 +2207,7 @@ fn report_finalizer(meta: &FlowMeta, args: &FinalizeArgs, len: usize) {
     let used = env::used_gas().as_gas() + return_cost(len);
     // The outermost finalizer's reservation also holds `__flow_reject`'s.
     let room = env::prepaid_gas().as_gas().saturating_sub(if args.outermost {
-        meta.contract.reject_cost
+        meta.contract.reject_cost.get()
     } else {
         0
     });

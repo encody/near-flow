@@ -99,6 +99,17 @@ The name `min_prepaid_gas` uses NEAR's own term for the gas a transaction attach
 - **The same opt-out at both levels:** `#[flow(unprofiled)]` on a flow and on the impl block. `#[flow(gas = "..")]` is a compile error naming it.
 - **Floors and exact settings:** profiling's records and tags call what a `reserve_gas` or `exact_gas` asked for its `setting`, and mark the latter `exact`. `settings_below_usage` lists those below the gas used; `--check` rejects all but the exact ones, which it warns about.
 
+### I. A profiling build's gas doesn't depend on its bounds
+
+*Added later.* A profiling build compiled the lockfile's bounds in as constants, so new bounds changed its code, its size, and so the gas profiling measured: `profile` ran until the lockfile stopped changing, which it usually but not always did, and `--check` right after could fail. Now the build measures the same gas whatever bounds it has:
+
+- **Numbers are data.** A profiling build keeps each number of the plan in memory (`Planned`), seven bits a byte with the eighth set, so the Wasm optimizer, which splits data at runs of zero bytes, gives the data the same size for any value. It reads each with a volatile load, so the compiler can't fold it. The code and the size stay the same; only the data's bytes differ. A release build keeps constants.
+- **Calls' bounds are left out.** A profiling build doesn't enforce them, so it doesn't hold them.
+- **Logs don't print the plan.** Trace lines print `????.? Tgas` for prepaid gas and every receipt reports its usage, with `????` for the numbers, so whether a line is logged and how long it is don't depend on the plan. The placeholders are as long as any real number, so a profiling build measures at least what a deployment's logs cost. The trace id is the seed in hex, whose encoding takes the same gas for every seed, not in Base58.
+- **A new shape profiles once more.** Which calls a step plans for (how many awaited and detached calls, which were built with near-sdk's builder) changes the generated code. That is decided by the code, not by gas, so `profile` compares it before and after a pass and profiles again once when it changed (`Lockfile::reshapes`); it can't change twice.
+
+Profiling twice gives the same lockfile.
+
 ## Consequences
 
 - Settings can follow the data: per-item floors in joins, floors from state, settings in branches and helpers.

@@ -134,7 +134,7 @@ fn a_result_cap_above_its_charge_reads_at_the_charge() {
 }
 
 /// Before step 0 runs, the entry checks everything but the calls' arguments.
-const BEFORE_STEP_0: u64 = 44_928_946_760_508;
+const BEFORE_STEP_0: u64 = 44929729661888;
 
 fn with_prepaid(gas: u64) -> FlowTester<Caps> {
     let t = tester();
@@ -147,8 +147,8 @@ fn with_prepaid(gas: u64) -> FlowTester<Caps> {
 }
 
 #[test]
-#[should_panic(expected = "needs at least 44.9 Tgas of prepaid gas (44928946760508 gas), up to 44.9 Tgas \
-                           (44941110631932 gas) with the arguments of the calls it makes first, got 20.0 Tgas")]
+#[should_panic(expected = "needs at least 44.9 Tgas of prepaid gas (44929729661888 gas), up to 44.9 Tgas \
+                           (44941893533312 gas) with the arguments of the calls it makes first, got 20.0 Tgas")]
 fn bounded_interfaces_are_charged_at_their_bounds() {
     // An unprofiled flow's 43.7 Tgas of defaults and receipt fees, then 0.6
     // Tgas by size: the call's result at its type's bound (a `u64`, 20), the
@@ -175,7 +175,7 @@ fn step_0s_calls_are_charged_their_arguments_as_sent() {
     assert_eq!(start("k").ok(), Some(true), "11 bytes of arguments fit");
     let err = start(&"k".repeat(16)).unwrap_err();
     let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(msg.contains("(44938829906040 gas)"), "26 bytes don't: {msg}");
+    assert!(msg.contains("(44939612807420 gas)"), "26 bytes don't: {msg}");
 }
 
 #[test]
