@@ -194,6 +194,15 @@ impl Probe {
         }
     }
 
+    /// Awaits another flow, `descend(0)`, which makes no call: `None` if the
+    /// call failed.
+    pub async fn ask_flow(&mut self, target: AccountId) -> Option<u32> {
+        match ext_probe::ext_awaitable(target).descend(0).await {
+            Ok(Ok(levels)) => Some(levels),
+            _ => None,
+        }
+    }
+
     /// An `.await`, then a tail call: the forwarded result goes through
     /// `__flow_wrap` and the finalizer back to the caller.
     pub async fn read_then_forward(&mut self, token: AccountId, forward_to: AccountId) -> U128 {
