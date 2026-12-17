@@ -381,8 +381,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #[cfg(target_arch = "wasm32")]
             const _: () = ::core::assert!(
                 ::near_flow::__private::PROFILE,
-                "near-flow: this contract has no flow-gas.lock beside its Cargo.toml. Run `cargo near-flow profile`, \
-                 or opt out with `#[flow(unprofiled)]` on a flow or `#[near_flow::flow(unprofiled)]`."
+                "near-flow: this contract has no flow-gas.lock beside its Cargo.toml. Run `cargo near-flow profile` \
+                 with tests that reach every flow, or opt out with `#[flow(unprofiled)]` on a flow or \
+                 `#[near_flow::flow(unprofiled)]`."
             );
         },
     };
@@ -960,18 +961,13 @@ fn expand_flow(
         gaps.push(format!("changed since it was profiled at step(s) {}", steps.join(", ")));
     }
     // Defaults would be guesses: a wasm build fails unless it is the profiling
-    // build. The entry method evaluates the constant.
+    // build. The entry method evaluates the constant. With no lockfile at
+    // all, the contract's one error says so instead of one per flow.
     let gaps_const = format_ident!("__FLOW_{}_GAPS", upper);
-    let (gap_error, gap_check) = if gaps.is_empty() {
+    let (gap_error, gap_check) = if gaps.is_empty() || lockfile.is_none() {
         (TokenStream::new(), TokenStream::new())
     } else {
-        let advice = if lockfile.is_none() {
-            format!(
-                "There is no {}: run `cargo near-flow profile` with tests that reach every flow, or opt out \
-                 with `#[flow(unprofiled)]`.",
-                near_flow_profile::FILE_NAME
-            )
-        } else if gas.gaps.is_empty() {
+        let advice = if gas.gaps.is_empty() {
             "Run `cargo near-flow profile` to measure it again.".to_owned()
         } else {
             "Add a test that reaches each one and run `cargo near-flow profile`, or mark the flow \
@@ -1505,8 +1501,8 @@ mod tests {
     }
 
     /// Without a lockfile (this crate has none), every site is a gap: native
-    /// builds warn, a wasm build that isn't profiling fails, and the error
-    /// says how to fix it.
+    /// builds warn, and a wasm build that isn't profiling fails with one
+    /// error for the contract, not one more per flow, saying how to fix it.
     #[test]
     fn a_missing_lockfile_makes_every_site_a_gap() {
         let item = quote! {
@@ -1522,7 +1518,9 @@ mod tests {
         assert!(out.contains("the entry (never profiled)"), "{out}");
         assert!(out.contains("cfg (target_arch = \"wasm32\")") && out.contains("PROFILE"), "{out}");
         assert!(out.contains("warn_prepaid_gas_above"), "the budget warning is emitted: {out}");
-        assert!(out.contains("There is no flow-gas.lock") && out.contains("#[flow(unprofiled)]"), "{out}");
+        assert!(out.contains("no flow-gas.lock beside its Cargo.toml"), "{out}");
+        assert!(out.contains("tests that reach every flow") && out.contains("#[flow(unprofiled)]"), "{out}");
+        assert!(!out.contains("__FLOW_F_GAPS"), "no error of the flow's own: {out}");
     }
 
     /// An `.await` writes and checks the layout of the locals it carries
@@ -1937,7 +1935,7 @@ mod tests {
         let out = expand(none(), quote!(#[flow(unprofiled, min_prepaid_gas = Gas::from_tgas(120))])).unwrap();
         assert!(out.contains("unprofiled : true") && out.contains("gas_max"), "{out}");
         assert!(!out.contains("never profiled"), "an unprofiled flow has no gaps: {out}");
-        assert!(!out.contains("There is no flow-gas.lock"), "nor needs a lockfile: {out}");
+        assert!(!out.contains("no flow-gas.lock beside"), "nor needs a lockfile: {out}");
         assert!(!out.contains("# [flow"), "the attribute isn't passed on to `#[near]`: {out}");
         assert!(err(none(), quote!(#[flow(min_prepaid_gas = Gas::from_tgas(120))]))
             .contains("for unprofiled flows"));
