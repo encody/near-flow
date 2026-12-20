@@ -7,7 +7,7 @@ the flow starts.
 
 ```toml
 [dependencies]
-near-sdk = "5.30"
+near-sdk = "5.33"
 near-flow = "0.1"
 
 [dev-dependencies]

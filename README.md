@@ -102,7 +102,7 @@ Not on crates.io yet:
 
 ```toml
 [dependencies]
-near-sdk = "5.30"
+near-sdk = "5.33"
 near-flow = { git = "https://github.com/encody/near-flow" }
 near-flow-ext-nep = { git = "https://github.com/encody/near-flow" } # NEP interfaces, optional
 

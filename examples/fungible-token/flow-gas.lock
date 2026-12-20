@@ -2,17 +2,17 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 6
-code_size = 229674
+code_size = 230086
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
-note = 613333061638
+note = 613781851178
 
 [flows.ft_transfer_call.steps.0]
 layout = "cdadba75444e9ef3"
-receipt = 2492007991539
+receipt = 2493453874304
 
 [flows.ft_transfer_call.steps.1]
 layout = "892684631af2c036"
-receipt = 1887234189202
-finalize = 720229320244
+receipt = 1887762863578
+finalize = 720678109784
 calls = [0]
