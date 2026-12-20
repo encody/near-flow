@@ -313,7 +313,7 @@ impl Lab {
         near_flow::reserve_gas!(Gas::from_tgas(1));
     }
 
-    pub fn log(&self) -> Vec<String> {
+    pub fn entries(&self) -> Vec<String> {
         self.log.clone()
     }
 }
@@ -372,7 +372,7 @@ fn match_arms_await_and_rejoin() {
     t.settle();
     assert_eq!(run.error().unwrap(), "the called receipt reverted");
 
-    assert_eq!(t.contract().log(), vec!["k:4", "k:9", "k:7"]);
+    assert_eq!(t.contract().entries(), vec!["k:4", "k:9", "k:7"]);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn else_if_chain_and_early_return() {
     t.settle();
     assert_eq!(run.result::<()>(), Some(()));
 
-    assert_eq!(t.contract().log(), vec!["zero", "end", "one", "end", "many 5", "end", "failed"]);
+    assert_eq!(t.contract().entries(), vec!["zero", "end", "one", "end", "many 5", "end", "failed"]);
 }
 
 #[test]
@@ -454,7 +454,7 @@ fn real_panics_revert_only_the_panicking_step() {
     assert!(err.contains("step 1 panicked: boom at 1"), "{err}");
     // Step 0's write committed; the panicking step's write reverted.
     assert_eq!(t.contract().held, 10);
-    assert!(t.contract().log().is_empty());
+    assert!(t.contract().entries().is_empty());
 
     let run = t.start(|c| c.hold(svc(), 20, 2));
     run.resolve(0, Ok(json!(1)));
@@ -462,7 +462,7 @@ fn real_panics_revert_only_the_panicking_step() {
     run.resolve(0, Ok(json!(1)));
     t.settle();
     assert!(run.error().unwrap().contains("boom at 2"));
-    assert_eq!(t.contract().log(), vec!["after 1"]);
+    assert_eq!(t.contract().entries(), vec!["after 1"]);
 
     let run = t.start(|c| c.hold(svc(), 1, 0));
     run.succeed(0);
@@ -861,7 +861,7 @@ fn a_drain_rejects_new_flows_and_lets_running_ones_finish() {
     }));
     let message = refused.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
     assert!(message.contains("not starting flow `ends_as`: the contract is draining flows"), "{message}");
-    assert!(t.contract().log().is_empty(), "methods that aren't flows still work");
+    assert!(t.contract().entries().is_empty(), "methods that aren't flows still work");
     assert!(!drain::is_complete(drain::DEFAULT_STALE_AFTER_BLOCKS));
 
     run.succeed(0);

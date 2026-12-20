@@ -168,7 +168,7 @@ impl Loops {
         self.queue.iter().map(ToString::to_string).collect()
     }
 
-    pub fn log(&self) -> Vec<String> {
+    pub fn entries(&self) -> Vec<String> {
         self.log.clone()
     }
 }
@@ -209,7 +209,7 @@ fn a_for_loop_awaits_each_item_in_turn() {
     assert_eq!(run.pending_calls()[0].args_json(), json!({ "key": "a" }));
     feed(&mut t, &run, &[1, 2]);
     assert_eq!(run.result::<u64>(), Some(3));
-    assert_eq!(t.contract().log(), vec!["a=1", "b=2"]);
+    assert_eq!(t.contract().entries(), vec!["a=1", "b=2"]);
 }
 
 #[test]
@@ -240,13 +240,13 @@ fn a_for_loop_runs_its_first_n_items() {
     let run = t.start(|c| c.sum_all(svc(), keys(&["a", "b", "c", "d"])));
     feed(&mut t, &run, &[1, 2, 3]);
     assert_eq!(run.result::<u64>(), Some(6));
-    assert_eq!(t.contract().log(), vec!["a=1", "b=2", "c=3"]);
+    assert_eq!(t.contract().entries(), vec!["a=1", "b=2", "c=3"]);
 
     let run = t.start(|c| c.first_three(svc(), keys(&["a", "b", "c", "d"])));
     feed(&mut t, &run, &[1, 2, 3]);
     assert_eq!(run.result::<u64>(), Some(6));
     assert_eq!(
-        t.contract().log().last().map(String::as_str),
+        t.contract().entries().last().map(String::as_str),
         Some("total 6"),
         "the code after the loop runs"
     );
@@ -275,7 +275,7 @@ fn a_loop_at_its_bound_never_evaluates_its_condition() {
     let run = t.start(|c| c.process_queue(svc()));
     feed(&mut t, &run, &[0, 0]);
     assert_eq!(run.result::<()>(), Some(()));
-    assert_eq!(t.contract().log(), vec!["a", "b"]);
+    assert_eq!(t.contract().entries(), vec!["a", "b"]);
     assert_eq!(t.contract().queue(), vec!["c"], "the third item stays queued");
 }
 
@@ -351,5 +351,5 @@ fn join_all_sends_the_calls_its_list_holds() {
     run.resolve(2, Ok(json!(1)));
     t.settle();
     assert_eq!(run.result::<usize>(), Some(3));
-    assert_eq!(t.contract().log(), vec!["debit", "refund"]);
+    assert_eq!(t.contract().entries(), vec!["debit", "refund"]);
 }

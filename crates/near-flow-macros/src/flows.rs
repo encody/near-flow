@@ -1333,6 +1333,9 @@ fn expand_flow(
         #cfgs
         #[doc = #resume_doc]
         #[private]
+        // near-sdk reserves exported names starting with `__` for the Rust
+        // toolchain; no toolchain symbol starts with `__flow_`.
+        #[allow_toolchain_symbol]
         pub fn #resume_method(#[serializer(borsh)] cont: ::near_flow::__private::Continuation) {
             let results = ::near_flow::__private::read_results(&cont.caps);
             ::near_flow::__private::trace_resume(&Self::#meta_const, &cont, &results);
@@ -1351,6 +1354,8 @@ fn expand_flow(
         #cfgs
         #[doc = #finalize_doc]
         #[private]
+        // As for the resume method.
+        #[allow_toolchain_symbol]
         pub fn #finalize_method(#[serializer(borsh)] args: ::near_flow::__private::FinalizeArgs) {
             ::near_flow::__private::finalize(&Self::#meta_const, args)
         }

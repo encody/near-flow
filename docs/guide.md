@@ -14,10 +14,8 @@ locals that live across each `.await` in the callback arguments, and generates
 ordinary code in the branch that handles a call's result; there is no compensation
 primitive.
 
-The contract's ABI lists these two methods as `private`, but labels them `view`: near-sdk
-labels every method without `self` so ([#96](https://github.com/encody/near-flow/issues/96),
-[near-sdk-rs#1732](https://github.com/near/near-sdk-rs/issues/1732)). They run only as the
-contract's own receipts; a call from anywhere else, view or not, fails.
+The contract's ABI lists these two methods as `call` and `private`, with their Borsh
+parameters. They run only as the contract's own receipts; a call from anywhere else fails.
 
 **Receipt topology.** Each step schedules its own next call (a near-sdk `Promise` can't be
 serialized and handed to another receipt): an awaiting step schedules the call, a resume
