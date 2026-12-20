@@ -24,8 +24,7 @@ repository = "https://github.com/encody/near-flow"
 rust-version = "1.95"
 
 [workspace.dependencies]
-# 5.33: the generated `__flow_*` methods use `#[allow_toolchain_symbol]`, and
-# the ABI labels `#[private]` methods `call` (near-sdk-rs#1732).
+# 5.33 for `#[allow_toolchain_symbol]`, which the flow macro emits.
 near-sdk = { version = "5.33", default-features = false }
 borsh-bounded = { path = "crates/borsh-bounded", version = "0.1.0" }
 near-flow = { path = "crates/near-flow", version = "0.1.0" }
