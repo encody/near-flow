@@ -31,7 +31,8 @@ Nine crates are published. Until now they have shared one workspace version, 0.1
   - `version_group` gives a set of packages one version.
   - It has no setting to pass `--target` to `cargo publish`, but it has `publish_features`, the features used for the verification build.
   - It runs cargo-semver-checks on libraries.
-  - It reads conventional commits (`feat:`, `fix:`, `!`) to choose the bump. This repository's commits don't use them.
+  - It reads conventional commits (`feat:`, `fix:`, `!`) to choose the bump and group the changelog (with git-cliff). This repository's commits haven't used them.
+- **The repository merges by squash only**, with the PR's title as the commit's title. A PR's title is the commit on `main`.
 - **crates.io trusted publishing:** a GitHub workflow gets a short-lived token through OIDC (`id-token: write`), so no token is stored. release-plz supports it. A crate's first version can't be published this way: crates.io requires a manual first publish.
 - **cargo** (since 1.90) publishes several packages in one `cargo publish`, in dependency order, waiting for each to reach the index.
   - A dry run resolves the packages that aren't published yet against each other.
@@ -57,7 +58,25 @@ This replaces the earlier plan to version `near-flow-profile` and `cargo-near-fl
 
 A patch can still change code size, gas and schema hashes, as any upgrade does. The changelog says when a release changes the cost model.
 
-**Commits keep their style.** The squash-merged PR titles are the changelog entries, one list per crate, with no conventional-commit types. release-plz then proposes a patch, or a minor where cargo-semver-checks finds an API break. Whoever reviews the release PR settles the bump: for a break the tools can't see (a format change, or a minimum-Rust bump), they set the version with `release-plz set-version <crate>@<version>` on the release PR's branch, for every crate in the unit.
+**Conventional commits, in PR titles.** Every PR title, and so every commit on `main`, is `type(scope): summary`:
+
+- **Types:**
+  - `feat`, a new capability;
+  - `fix`;
+  - `perf`, less gas or a smaller Wasm;
+  - `docs`;
+  - `refactor`;
+  - `test`;
+  - `ci`;
+  - `build`, manifests, dependencies and toolchain;
+  - `chore`.
+- **Scope**, optional: the crate without its `near-flow-` prefix (`macros`, `profile`, `gas`, `cargo-near-flow`, `borsh-bounded`, `ext-nep`, `ext-mpc-signer`), or `adr`. Leave it out for `near-flow` itself or a change across crates.
+- **`!` marks a breaking change** (`feat(profile)!: …`), including the ones cargo-semver-checks can't see: a lockfile or record format, or a higher minimum Rust. The PR's description says what users must do.
+- **CI checks the title** of every PR against this form, so a squash merge can't bring in another.
+
+release-plz bumps a release unit's minor version for a `!`, and its patch version for anything else, `feat` included (`features_always_increment_minor = false`, while 0.x). cargo-semver-checks catches an API break whose title lacks the `!`. The changelog lists `feat`, `fix`, `perf` and `docs` commits under their types, breaking changes first, and leaves out the rest. Whoever reviews the release PR can still set a version by hand with `release-plz set-version <crate>@<version>`, for every crate in the unit.
+
+This applies from this ADR on. The history before it isn't rewritten: 0.1.0's changelog is "first release".
 
 **Automation, after 0.1.0:**
 
@@ -83,7 +102,7 @@ A patch can still change code size, gas and schema hashes, as any upgrade does. 
 
 - **One version to know.** A near-flow user picks one version for `near-flow`, `cargo-near-flow` and `near-flow-profile`. The lockfile's format moves only in a minor release of all of them together.
 - **Unchanged crates get releases.** A fix to `cargo-near-flow` alone also releases `near-flow` with no changes. Users can skip it, but `cargo update` brings it in, and with it a drain and a new profile, since the schema hash covers `Cargo.lock`. The changelog should say when a release changes nothing on chain.
-- **The release reviewer decides breaking changes.** cargo-semver-checks catches API breaks. Format and minimum-Rust changes depend on the PR saying so, and on the reviewer reading it.
+- **Breaking changes are marked where they're merged.** The `!` in a PR's title decides the bump. cargo-semver-checks backs it up for API breaks. Format and minimum-Rust breaks rely on the title, and on the PR's review.
 - **No publishing token is stored.** Publishing needs a merged release PR and the `release` environment.
 - **Follow-ups:**
   - `cargo near-flow` should name the version to install when a lockfile's format is newer or older than its own. Today it says to regenerate the lockfile, which can't help when the installed tool is the older one.
@@ -93,6 +112,6 @@ A patch can still change code size, gas and schema hashes, as any upgrade does. 
 
 - **Every crate independent, with a compatibility table.** Smaller releases, but `cargo-near-flow` would have to read the user's `near-flow-profile` version and know which formats each version speaks. Lockstep gets that for free.
 - **One version for all nine crates.** Simplest, but `borsh-bounded` is meant to be used without near-flow, and its version shouldn't move with near-flow's. The extensions follow interfaces that change on their own schedule.
-- **Conventional commits.** release-plz would choose the bumps and group the changelog itself, but every PR title would need a type, and the changelog would still miss format breaks the commits don't declare. The repository's titles already read as changelog entries.
+- **The repository's earlier titles, without types.** They read well as changelog entries, but release-plz couldn't tell a breaking change from a fix. Every format break would have relied on whoever reviews the release PR remembering it, and the changelog would be one ungrouped list.
 - **A stored crates.io token.** It works from the first release, but it is a long-lived secret.
 - **Publishing on every push to `main` (`release_always = true`).** Fewer steps, but a version bump merged by mistake would publish at once.
