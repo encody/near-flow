@@ -54,7 +54,8 @@ This replaces the earlier plan to version `near-flow-profile` and `cargo-near-fl
 
 - the Rust API, as cargo-semver-checks reports it;
 - the `flow-gas.lock` format (`near_flow_profile::VERSION`), or profiling's records;
-- a higher minimum Rust (`rust-version`).
+- a higher minimum Rust (`rust-version`);
+- a new minor version of `near-flow`, for the extensions: their APIs carry `near-flow`'s types, so a contract mixing an extension built on 0.2 with `near-flow` 0.1 has two `near-flow`s and doesn't build.
 
 A patch can still change code size, gas and schema hashes, as any upgrade does. The changelog says when a release changes the cost model.
 
@@ -65,7 +66,7 @@ A patch can still change code size, gas and schema hashes, as any upgrade does. 
 - **`!` marks a breaking change** (`feat(profile)!: …`), for any break listed under Semver above. The PR's description says what users must do.
 - **CI checks the title** of every PR against this form, so a squash merge can't bring in another.
 
-release-plz bumps a release unit's minor version for a `!`, and its patch version for anything else, `feat` included (`features_always_increment_minor = false`, while 0.x). cargo-semver-checks catches an API break whose title lacks the `!`. The changelog lists `feat`, `fix`, `perf` and `docs` commits under their types, breaking changes first, and leaves out the rest. Whoever reviews the release PR can still set a version by hand with `release-plz set-version <crate>@<version>`, for every crate in the unit.
+release-plz bumps a release unit's minor version for a `!`, and its patch version for anything else, `feat` included (`features_always_increment_minor = false`, while 0.x). cargo-semver-checks catches an API break whose title lacks the `!`. The changelog lists `feat`, `fix`, `perf` and `docs` commits under their types, breaking changes first, and leaves out the rest. Whoever reviews the release PR can still set a version by hand with `release-plz set-version <crate>@<version>`, for every crate in the unit. That's how an extension gets its minor bump when `near-flow`'s moves: release-plz would give it a patch, since none of its own commits carry a `!`.
 
 This applies from this ADR on. The history before it isn't rewritten: 0.1.0's changelog is "first release".
 
@@ -74,7 +75,7 @@ This applies from this ADR on. The history before it isn't rewritten: 0.1.0's ch
 - `.github/workflows/release-plz.yml` runs on every push to `main`. It has two jobs:
   - **`release-pr`** opens or updates the release PR: version bumps, dependency requirements and each crate's `CHANGELOG.md`. It runs in a concurrency group without cancelling, so two pushes don't race on the release PR.
   - **`release`** publishes the crates whose versions aren't on crates.io yet. It tags each one `<crate>-v<version>` and creates a GitHub release.
-- **Only merging the release PR publishes.** The release PR is a normal PR: CI runs on it, and merging it is the approval.
+- **Only merging the release PR publishes.** The release PR is a normal PR: CI runs on it, and merging it is the approval. GitHub runs no workflows on a PR opened with the workflow's own `GITHUB_TOKEN`, so `release-pr` opens it with a GitHub App's token instead; the App can write contents and pull requests, and nothing else.
   - `release_always = false`.
   - The `release` job runs in a GitHub environment named `release`. The crates' trusted-publisher settings name that environment, so no other job can get a publishing token.
 - **Verification builds:** `publish_features` is `["tester"]` for `near-flow` and `["near-flow/tester"]` for the two extensions. CI's "Package the published crates" step keeps checking that they build for wasm32.
@@ -94,7 +95,7 @@ This applies from this ADR on. The history before it isn't rewritten: 0.1.0's ch
 - **One version to know.** The lockfile's format moves only in a minor release of all of them together.
 - **Unchanged crates get releases.** A fix to `cargo-near-flow` alone also releases `near-flow` with no changes. Users can skip it, but `cargo update` brings it in, and with it a drain and a new profile, since the schema hash covers `Cargo.lock`. The changelog should say when a release changes nothing on chain.
 - **Format and minimum-Rust breaks rely on review.** cargo-semver-checks backs up a missing `!` only for API breaks.
-- **No publishing token is stored.** Publishing needs a merged release PR and the `release` environment.
+- **No publishing token is stored.** Publishing needs a merged release PR and the `release` environment. The one stored secret is the GitHub App's key, which can open the release PR but can't publish.
 - **Follow-ups:**
   - `cargo near-flow` should name the version to install when a lockfile's format is newer or older than its own. Today it says to regenerate the lockfile, which can't help when the installed tool is the older one.
   - Before the first release PR, run `release-plz update` locally, which edits the manifests and changelogs without opening a PR. It checks the version groups and the split versions. It should also check how `set-version` treats a version group, which release-plz's docs don't say.
