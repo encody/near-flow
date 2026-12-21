@@ -21,5 +21,9 @@ struct Order {
 const _: () = assert!(Order::MAX_BORSH_SIZE <= 1024);
 ```
 
+Features: `serde` (default) for serde's traits and `MaxJsonLen`, the same bound for serde_json's
+compact encoding; `schemars` for `JsonSchema`; `schema` for borsh's `BorshSchema`; `near-sdk` for
+near-sdk's types.
+
 Built for [near-flow](https://crates.io/crates/near-flow), which checks at compile time that what a
 flow carries across an `.await` fits, but usable on its own.
