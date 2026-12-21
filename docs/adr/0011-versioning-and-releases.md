@@ -1,0 +1,98 @@
+# ADR 0011: Versioning and releases
+
+- **Status:** Proposed
+- **Date:** 2026-12-21
+- **Amends:** the versioning decision on [#39](https://github.com/encody/near-flow/issues/39) (2026-12-11), which released only `near-flow` and `near-flow-macros` together
+- **Issue:** [#39](https://github.com/encody/near-flow/issues/39)
+
+## Context
+
+Nine crates are published. Until now they have shared one workspace version, 0.1.0. Decisions so far, on #39:
+
+- `near-flow` and `near-flow-macros` are released together. The other crates are versioned independently.
+- 0.1.0 is published by hand, in dependency order.
+- release-plz comes after 0.1.0. The shared `version.workspace` is split when versions diverge.
+- `near-flow`, `near-flow-ext-nep` and `near-flow-ext-mpc-signer` are published with `--target wasm32-unknown-unknown`, because near-sdk refuses a native build without one of its features.
+
+**The crates are coupled through more than their Rust APIs.** Some couplings decide which versions work together, and the Rust APIs don't show them:
+
+- **`near-flow` and `near-flow-macros`:** the generated code calls `near_flow::__private`, so the root manifest pins the macros with `=`.
+- **`flow-gas.lock`:** the installed `cargo near-flow` writes it through its own copy of `near-flow-profile`. The contract's build reads it through the `near-flow-profile` that `near-flow-macros` resolves. The format version must match exactly (`near_flow_profile::VERSION`), or the build stops.
+- **Profiling's records:** a profiling build of `near-flow` writes tag lines, the sandbox runner in `near-flow-profile` collects them, and `cargo near-flow` reads the result.
+- **`near-flow-gas`:** the macro plans budgets with it, the runtime charges with it, and the profiler checks it against the network's fees.
+- **`borsh-bounded` and `borsh-bounded-derive`:** the derive is pinned with `=`.
+- **The extension crates:** `near-flow-ext-nep` and `near-flow-ext-mpc-signer` depend on `near-flow` and nothing else of ours. The MPC signer's interface follows its own contract, not a NEP, and its README already says it is versioned on its own.
+
+**A version can't promise compatibility on chain.** The schema hash covers the contract's whole `Cargo.lock` (ADR 0004). Any change to near-flow, a patch included, makes a deploy reject the continuations of the old code. Upgrading near-flow therefore always means draining in-flight flows (docs/upgrades.md) and profiling again: the code size and gas move. Semver here can only cover the Rust API and which crates work together.
+
+**What the tools can do:**
+
+- **release-plz** opens a release PR with the version bumps and changelogs, and publishes when it is merged.
+  - `version_group` gives a set of packages one version.
+  - It has no setting to pass `--target` to `cargo publish`, but it has `publish_features`, the features used for the verification build.
+  - It runs cargo-semver-checks on libraries.
+  - It reads conventional commits (`feat:`, `fix:`, `!`) to choose the bump. This repository's commits don't use them.
+- **crates.io trusted publishing:** a GitHub workflow gets a short-lived token through OIDC (`id-token: write`), so no token is stored. release-plz supports it. A crate's first version can't be published this way: crates.io requires a manual first publish.
+- **cargo** (since 1.90) publishes several packages in one `cargo publish`, in dependency order, waiting for each to reach the index.
+  - A dry run resolves the packages that aren't published yet against each other.
+  - **Checked on 2026-12-21:** `cargo publish --dry-run --features near-flow/tester` with all nine crates passes natively. `tester` turns on near-sdk's `unit-testing` for the verification build only. The published manifests are unchanged.
+
+## Decision
+
+**Three release units.** Crates in a unit always have the same version, as a release-plz `version_group`:
+
+| Unit | Crates | Why together |
+|---|---|---|
+| near-flow | `near-flow`, `near-flow-macros`, `near-flow-gas`, `near-flow-profile`, `cargo-near-flow` | Generated code, the lockfile, profiling's records and the cost model pass between them |
+| borsh-bounded | `borsh-bounded`, `borsh-bounded-derive` | The derive is pinned with `=` |
+| each extension | `near-flow-ext-nep`, `near-flow-ext-mpc-signer`, one unit each | They follow their interfaces and depend only on `near-flow`'s API |
+
+This replaces the earlier plan to version `near-flow-profile` and `cargo-near-flow` independently. Users need one rule: install the `cargo-near-flow` whose version matches their `near-flow`. A release may carry a crate with no changes; that's the price of the rule.
+
+**Semver, while 0.x:** a minor release (0.1 → 0.2) for anything that breaks a user, a patch release for anything else. Breaking means any of these:
+
+- the Rust API, as cargo-semver-checks reports it;
+- the `flow-gas.lock` format (`near_flow_profile::VERSION`), or profiling's records;
+- a higher minimum Rust (`rust-version`).
+
+A patch can still change code size, gas and schema hashes, as any upgrade does. The changelog says when a release changes the cost model.
+
+**Commits keep their style.** The squash-merged PR titles are the changelog entries, one list per crate, with no conventional-commit types. release-plz then proposes a patch, or a minor where cargo-semver-checks finds an API break. Whoever reviews the release PR settles the bump: for a break the tools can't see (a format change, or a minimum-Rust bump), they set the version with `release-plz set-version <crate>@<version>` on the release PR's branch, for every crate in the unit.
+
+**Automation, after 0.1.0:**
+
+- `.github/workflows/release-plz.yml` runs on every push to `main`. It has two jobs:
+  - **`release-pr`** opens or updates the release PR: version bumps, dependency requirements and each crate's `CHANGELOG.md`.
+  - **`release`** publishes the crates whose versions aren't on crates.io yet. It tags each one `<crate>-v<version>` and creates a GitHub release.
+- **Only merging the release PR publishes.** The release PR is a normal PR: CI runs on it, and merging it is the approval.
+  - `release_always = false`.
+  - The `release` job runs in a GitHub environment named `release`. The crates' trusted-publisher settings name that environment, so no other job can get a publishing token.
+- **Verification builds:** `publish_features` is `["tester"]` for `near-flow` and `["near-flow/tester"]` for the two extensions. CI's "Package the published crates" step keeps checking that they build for wasm32.
+- **Versions:** `version.workspace = true` is split into a version in each crate's manifest. The inter-crate requirements stay in the root `[workspace.dependencies]`, and release-plz updates them. The `=` pins stay.
+- **New crates:** a crate's first version is published by hand (crates.io's rule); release-plz takes over from the second.
+
+**0.1.0, by hand:**
+
+1. Merge everything for the release, with CI green.
+2. On a clean checkout of that commit, run one command: `cargo publish --features near-flow/tester` followed by `-p` for each of the nine crates. cargo orders them by dependency.
+3. Tag the commit `<crate>-v0.1.0` for each crate.
+4. Update the root README's install section from `git` dependencies to crates.io.
+5. On crates.io, add the repository as a trusted publisher for each crate: workflow `release-plz.yml`, environment `release`. Then add release-plz (#39).
+
+## Consequences
+
+- **One version to know.** A near-flow user picks one version for `near-flow`, `cargo-near-flow` and `near-flow-profile`. The lockfile's format moves only in a minor release of all of them together.
+- **Unchanged crates get releases.** A fix to `cargo-near-flow` alone also releases `near-flow` with no changes. Users can skip it, but `cargo update` brings it in, and with it a drain and a new profile, since the schema hash covers `Cargo.lock`. The changelog should say when a release changes nothing on chain.
+- **The release reviewer decides breaking changes.** cargo-semver-checks catches API breaks. Format and minimum-Rust changes depend on the PR saying so, and on the reviewer reading it.
+- **No publishing token is stored.** Publishing needs a merged release PR and the `release` environment.
+- **Follow-ups:**
+  - `cargo near-flow` should name the version to install when a lockfile's format is newer or older than its own. Today it says to regenerate the lockfile, which can't help when the installed tool is the older one.
+  - Before the first release PR, run `release-plz update` locally, which edits the manifests and changelogs without opening a PR. It checks the version groups and the split versions. It should also check how `set-version` treats a version group, which release-plz's docs don't say.
+
+## Alternatives
+
+- **Every crate independent, with a compatibility table.** Smaller releases, but `cargo-near-flow` would have to read the user's `near-flow-profile` version and know which formats each version speaks. Lockstep gets that for free.
+- **One version for all nine crates.** Simplest, but `borsh-bounded` is meant to be used without near-flow, and its version shouldn't move with near-flow's. The extensions follow interfaces that change on their own schedule.
+- **Conventional commits.** release-plz would choose the bumps and group the changelog itself, but every PR title would need a type, and the changelog would still miss format breaks the commits don't declare. The repository's titles already read as changelog entries.
+- **A stored crates.io token.** It works from the first release, but it is a long-lived secret.
+- **Publishing on every push to `main` (`release_always = true`).** Fewer steps, but a version bump merged by mistake would publish at once.
