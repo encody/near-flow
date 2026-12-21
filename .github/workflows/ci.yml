@@ -31,6 +31,18 @@ jobs:
       # in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # A toolchain symbol (compiler-builtins, libm) named like one of
+      # near-flow's `__flow_` exports would silently replace it in a contract's
+      # Wasm. Only this step needs llvm-tools, so it isn't in rust-toolchain.toml.
+      # `__multi3` is always defined, so a listing that read nothing fails too.
+      - name: Check the wasm sysroot for __flow_ symbols
+        run: |
+          rustup component add llvm-tools
+          sysroot=$(rustc --print sysroot)
+          symbols=$("$sysroot/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-nm" --defined-only \
+            --format=just-symbols "$sysroot"/lib/rustlib/wasm32-unknown-unknown/lib/*.rlib 2>/dev/null)
+          grep -qx __multi3 <<< "$symbols"
+          if grep '^__flow_' <<< "$symbols"; then exit 1; fi
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Default members only: `--workspace` would add the sandbox tests.
