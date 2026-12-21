@@ -13,17 +13,17 @@ categories = ["encoding", "data-structures"]
 default = ["serde"]
 # serde's `Serialize` and `Deserialize` for the bounded types, and `MaxJsonLen`,
 # the same bound for serde_json's compact encoding, with its derive.
-serde = ["dep:serde"]
+serde = ["dep:serde", "borsh-bounded-derive/json"]
 # `JsonSchema` (schemars 0.8) for the bounded types, outside Wasm.
 schemars = ["serde", "dep:schemars"]
 # `MaxBorshSize` and `MaxJsonLen` for near-sdk's types (`AccountId`, `NearToken`,
 # `Gas`, `json_types`), and `JsonSchema`, which NEAR's ABI needs.
-near-sdk = ["dep:near-sdk", "serde", "schemars"]
+near-sdk = ["dep:near-sdk", "schemars"]
 # `BorshSchema` for the bounded types, as their inner collections'.
 schema = ["borsh/unstable__schema"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["near-sdk", "schema"]
 
 [dependencies]
 borsh = "1.5"

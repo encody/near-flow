@@ -1,6 +1,6 @@
 [package]
 name = "borsh-bounded-derive"
-description = "`#[derive(MaxBorshSize)]` for borsh-bounded"
+description = "`#[derive(MaxBorshSize)]` and `#[derive(MaxJsonLen)]` for borsh-bounded"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 keywords = ["borsh", "serialization", "derive", "bounded"]
 categories = ["encoding", "development-tools::procedural-macro-helpers"]
+
+[features]
+# `#[derive(MaxJsonLen)]`.
+json = ["dep:serde_derive_internals"]
 
 [lib]
 proc-macro = true
@@ -20,4 +24,4 @@ proc-macro-crate = "3"
 # proc-macro-crate's own manifest reader: it doesn't tell dev-dependencies apart.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 # serde's own reading of `#[serde(..)]`, for `MaxJsonLen`.
-serde_derive_internals = "0.29"
+serde_derive_internals = { version = "0.29", optional = true }

@@ -31,8 +31,6 @@ use std::ops::Deref;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use borsh_bounded_derive::MaxBorshSize;
 #[cfg(feature = "serde")]
-pub use borsh_bounded_derive::MaxJsonLen;
-#[cfg(feature = "serde")]
 pub use json::MaxJsonLen;
 
 #[cfg(feature = "serde")]

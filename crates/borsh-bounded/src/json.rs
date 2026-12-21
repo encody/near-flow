@@ -1,5 +1,7 @@
 //! [`MaxJsonLen`]: the JSON counterpart of [`MaxBorshSize`](crate::MaxBorshSize).
 
+pub use borsh_bounded_derive::MaxJsonLen;
+
 use crate::{BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec};
 
 /// A type whose compact JSON encoding (`serde_json::to_vec`) is never longer
