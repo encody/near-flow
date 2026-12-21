@@ -7,6 +7,12 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
 jobs:
   conventional:
     name: conventional commit title
@@ -14,6 +20,7 @@ jobs:
     steps:
       - env:
           TITLE: ${{ github.event.pull_request.title }}
+        # The types ADR 0011 lists; the changelog's commit parsers must match.
         run: |
           types='feat|fix|perf|docs|refactor|test|ci|build|chore'
           if [[ ! "$TITLE" =~ ^($types)(\([a-z0-9-]+\))?!?:\ [^[:space:]] ]]; then

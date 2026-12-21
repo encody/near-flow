@@ -46,9 +46,9 @@ Nine crates are published. Until now they have shared one workspace version, 0.1
 |---|---|---|
 | near-flow | `near-flow`, `near-flow-macros`, `near-flow-gas`, `near-flow-profile`, `cargo-near-flow` | Generated code, the lockfile, profiling's records and the cost model pass between them |
 | borsh-bounded | `borsh-bounded`, `borsh-bounded-derive` | The derive is pinned with `=` |
-| each extension | `near-flow-ext-nep`, `near-flow-ext-mpc-signer`, one unit each | They follow their interfaces and depend only on `near-flow`'s API |
+| each extension | `near-flow-ext-nep`, `near-flow-ext-mpc-signer`, one unit each | They follow their interfaces ([README](../../README.md#crates)) and depend only on `near-flow`'s API |
 
-This replaces the earlier plan to version `near-flow-profile` and `cargo-near-flow` independently. Users need one rule: install the `cargo-near-flow` whose version matches their `near-flow`. A release may carry a crate with no changes; that's the price of the rule.
+This replaces the earlier plan to version `near-flow-profile` and `cargo-near-flow` independently. Users need one rule: install the `cargo-near-flow` whose version matches their `near-flow`.
 
 **Semver, while 0.x:** a minor release (0.1 → 0.2) for anything that breaks a user, a patch release for anything else. Breaking means any of these:
 
@@ -60,18 +60,9 @@ A patch can still change code size, gas and schema hashes, as any upgrade does. 
 
 **Conventional commits, in PR titles.** Every PR title, and so every commit on `main`, is `type(scope): summary`:
 
-- **Types:**
-  - `feat`, a new capability;
-  - `fix`;
-  - `perf`, less gas or a smaller Wasm;
-  - `docs`;
-  - `refactor`;
-  - `test`;
-  - `ci`;
-  - `build`, manifests, dependencies and toolchain;
-  - `chore`.
+- **Types:** `feat` (a new capability), `fix`, `perf` (less gas or a smaller Wasm), `docs`, `refactor`, `test`, `ci`, `build` (manifests, dependencies, toolchain), `chore`. `.github/workflows/pr-title.yml` holds the list CI enforces; the changelog's parsers must match it.
 - **Scope**, optional: the crate without its `near-flow-` prefix (`macros`, `profile`, `gas`, `cargo-near-flow`, `borsh-bounded`, `ext-nep`, `ext-mpc-signer`), or `adr`. Leave it out for `near-flow` itself or a change across crates.
-- **`!` marks a breaking change** (`feat(profile)!: …`), including the ones cargo-semver-checks can't see: a lockfile or record format, or a higher minimum Rust. The PR's description says what users must do.
+- **`!` marks a breaking change** (`feat(profile)!: …`), for any break listed under Semver above. The PR's description says what users must do.
 - **CI checks the title** of every PR against this form, so a squash merge can't bring in another.
 
 release-plz bumps a release unit's minor version for a `!`, and its patch version for anything else, `feat` included (`features_always_increment_minor = false`, while 0.x). cargo-semver-checks catches an API break whose title lacks the `!`. The changelog lists `feat`, `fix`, `perf` and `docs` commits under their types, breaking changes first, and leaves out the rest. Whoever reviews the release PR can still set a version by hand with `release-plz set-version <crate>@<version>`, for every crate in the unit.
@@ -81,7 +72,7 @@ This applies from this ADR on. The history before it isn't rewritten: 0.1.0's ch
 **Automation, after 0.1.0:**
 
 - `.github/workflows/release-plz.yml` runs on every push to `main`. It has two jobs:
-  - **`release-pr`** opens or updates the release PR: version bumps, dependency requirements and each crate's `CHANGELOG.md`.
+  - **`release-pr`** opens or updates the release PR: version bumps, dependency requirements and each crate's `CHANGELOG.md`. It runs in a concurrency group without cancelling, so two pushes don't race on the release PR.
   - **`release`** publishes the crates whose versions aren't on crates.io yet. It tags each one `<crate>-v<version>` and creates a GitHub release.
 - **Only merging the release PR publishes.** The release PR is a normal PR: CI runs on it, and merging it is the approval.
   - `release_always = false`.
@@ -100,9 +91,9 @@ This applies from this ADR on. The history before it isn't rewritten: 0.1.0's ch
 
 ## Consequences
 
-- **One version to know.** A near-flow user picks one version for `near-flow`, `cargo-near-flow` and `near-flow-profile`. The lockfile's format moves only in a minor release of all of them together.
+- **One version to know.** The lockfile's format moves only in a minor release of all of them together.
 - **Unchanged crates get releases.** A fix to `cargo-near-flow` alone also releases `near-flow` with no changes. Users can skip it, but `cargo update` brings it in, and with it a drain and a new profile, since the schema hash covers `Cargo.lock`. The changelog should say when a release changes nothing on chain.
-- **Breaking changes are marked where they're merged.** The `!` in a PR's title decides the bump. cargo-semver-checks backs it up for API breaks. Format and minimum-Rust breaks rely on the title, and on the PR's review.
+- **Format and minimum-Rust breaks rely on review.** cargo-semver-checks backs up a missing `!` only for API breaks.
 - **No publishing token is stored.** Publishing needs a merged release PR and the `release` environment.
 - **Follow-ups:**
   - `cargo near-flow` should name the version to install when a lockfile's format is newer or older than its own. Today it says to regenerate the lockfile, which can't help when the installed tool is the older one.
