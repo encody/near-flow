@@ -14,15 +14,26 @@
 //!
 //! [`MaxJsonLen`] is the same bound for serde_json's compact encoding, with
 //! `#[derive(MaxJsonLen)]`.
+//!
+//! Features:
+//! - `serde` (default): `Serialize` and `Deserialize` for the bounded types,
+//!   and [`MaxJsonLen`].
+//! - `schemars`: `JsonSchema` (schemars 0.8) for the bounded types, outside
+//!   Wasm: the inner collection's schema, with the capacity as its maximum.
+//! - `schema`: borsh's `BorshSchema` for the bounded types.
+//! - `near-sdk`: [`MaxBorshSize`] and [`MaxJsonLen`] for near-sdk's types,
+//!   and `schemars`, which NEAR's ABI needs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-pub use borsh_bounded_derive::{MaxBorshSize, MaxJsonLen};
+pub use borsh_bounded_derive::MaxBorshSize;
+#[cfg(feature = "serde")]
 pub use json::MaxJsonLen;
 
+#[cfg(feature = "serde")]
 mod json;
 
 // The derive names `::borsh_bounded`, here too.
@@ -82,6 +93,7 @@ pub const fn layout(name: &str, parts: &[u64]) -> u64 {
 
 #[doc(hidden)]
 pub mod __private {
+    #[cfg(feature = "serde")]
     pub use crate::json::__private::{array, delimited};
 
     pub const fn sum(terms: &[usize]) -> usize {
@@ -300,9 +312,9 @@ macro_rules! bounded {
         }
 
         /// The inner collection's schema, with `N` as its most items, entries or
-        /// characters, for NEAR's ABI: near-sdk derives `JsonSchema` for
-        /// `#[near(serializers = [json])]` types outside Wasm.
-        #[cfg(all(feature = "near-sdk", not(target_arch = "wasm32")))]
+        /// characters. Outside Wasm only, where near-sdk derives `JsonSchema` for
+        /// NEAR's ABI.
+        #[cfg(all(feature = "schemars", not(target_arch = "wasm32")))]
         impl<$($p,)* const N: usize> schemars::JsonSchema for $name<$($p,)* N>
         where
             $inner: schemars::JsonSchema,
@@ -339,6 +351,7 @@ macro_rules! bounded {
             }
         }
 
+        #[cfg(feature = "serde")]
         impl<$($p,)* const N: usize> serde::Serialize for $name<$($p,)* N>
         where
             $inner: serde::Serialize,
@@ -348,6 +361,7 @@ macro_rules! bounded {
             }
         }
 
+        #[cfg(feature = "serde")]
         impl<'de, $($p,)* const N: usize> serde::Deserialize<'de> for $name<$($p,)* N>
         where
             $inner: serde::Deserialize<'de>,
@@ -602,8 +616,11 @@ mod tests {
         assert!(BoundedBTreeMap::<u8, u8, 2>::try_from_slice(&map).is_err());
         let set = borsh::to_vec(&BTreeSet::from([1u8, 2, 3])).unwrap();
         assert!(BoundedBTreeSet::<u8, 2>::try_from_slice(&set).is_err());
-        assert!(serde_json::from_str::<BoundedVec<u8, 2>>("[1,2,3]").is_err());
-        assert!(serde_json::from_str::<BoundedVec<u8, 3>>("[1,2,3]").is_ok());
+        #[cfg(feature = "serde")]
+        {
+            assert!(serde_json::from_str::<BoundedVec<u8, 2>>("[1,2,3]").is_err());
+            assert!(serde_json::from_str::<BoundedVec<u8, 3>>("[1,2,3]").is_ok());
+        }
     }
 
     /// The length prefix alone refuses an oversized input: a claimed length
@@ -625,18 +642,22 @@ mod tests {
         let bytes = borsh::to_vec(&vec![1u8, 2, 3]).unwrap();
         assert!(BoundedVec::<u8, 2>::try_from_slice(&bytes).is_err());
         assert_eq!(BoundedVec::<u8, 3>::try_from_slice(&bytes).unwrap().into_inner(), vec![1, 2, 3]);
-        assert!(serde_json::from_str::<BoundedString<3>>("\"abcd\"").is_err());
-        assert_eq!(serde_json::to_string(&BoundedString::<3>::truncating("héllo")).unwrap(), "\"hé\"");
+        #[cfg(feature = "serde")]
+        {
+            assert!(serde_json::from_str::<BoundedString<3>>("\"abcd\"").is_err());
+            assert_eq!(serde_json::to_string(&BoundedString::<3>::truncating("héllo")).unwrap(), "\"hé\"");
+        }
     }
 
     #[test]
     fn encodings_are_the_inner_collections() {
         let v = BoundedVec::<u16, 4>::try_from(vec![1, 2]).unwrap();
         assert_eq!(borsh::to_vec(&v).unwrap(), borsh::to_vec(&vec![1u16, 2]).unwrap());
+        #[cfg(feature = "serde")]
         assert_eq!(serde_json::to_string(&v).unwrap(), "[1,2]");
     }
 
-    #[cfg(feature = "near-sdk")]
+    #[cfg(feature = "schemars")]
     #[test]
     fn json_schemas_are_the_inner_ones_with_the_capacity() {
         fn schema<T: schemars::JsonSchema>() -> serde_json::Value {

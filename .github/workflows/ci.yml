@@ -47,6 +47,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Default members only: `--workspace` would add the sandbox tests.
       - run: cargo test
+      # borsh-bounded as a user without near-flow builds it: in the workspace,
+      # near-flow turns on its `near-sdk` feature.
+      - name: Test borsh-bounded on its own
+        run: |
+          cargo test -p borsh-bounded --no-default-features
+          cargo test -p borsh-bounded --features schemars
+          cargo check -p borsh-bounded --no-default-features --target wasm32-unknown-unknown
       # Every feature, so that docs behind one (`record`, `FlowTester`) are
       # checked too: each published crate's docs.rs features are among them.
       - name: Docs

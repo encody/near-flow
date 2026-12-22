@@ -265,25 +265,6 @@ fn normal_dependencies<const N: usize>(manifest: &str, packages: [&str; N]) -> [
     found
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_dev_dependency_is_not_a_normal_one() {
-        let manifest = r#"
-            [dependencies]
-            near-flow = "0.1"
-            bb = { package = "borsh-bounded", version = "0.1" }
-            [target.'cfg(unix)'.dependencies]
-            serde = "1"
-            [dev-dependencies]
-            borsh = "1"
-        "#;
-        let found =
-            super::normal_dependencies(manifest, ["near-flow", "borsh-bounded", "serde", "borsh", "bb"]);
-        assert_eq!(found, [true, true, true, false, false]);
-    }
-}
-
 fn crate_path(attrs: &[Attribute]) -> syn::Result<TokenStream2> {
     let mut path = None;
     for attr in attrs.iter().filter(|a| a.path().is_ident("max_borsh_size")) {
@@ -308,10 +289,31 @@ fn crate_path(attrs: &[Attribute]) -> syn::Result<TokenStream2> {
 /// (`flatten`, `serialize_with`, `getter`, `into`, `remote`) need the bound
 /// written out: `#[max_json_len(N)]` on the field, variant or type.
 /// `#[max_json_len(crate = "path")]` names the crate when it is re-exported.
+#[cfg(feature = "json")]
 #[proc_macro_derive(MaxJsonLen, attributes(max_json_len))]
 pub fn derive_json(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     json::expand(input).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
+#[cfg(feature = "json")]
 mod json;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_dev_dependency_is_not_a_normal_one() {
+        let manifest = r#"
+            [dependencies]
+            near-flow = "0.1"
+            bb = { package = "borsh-bounded", version = "0.1" }
+            [target.'cfg(unix)'.dependencies]
+            serde = "1"
+            [dev-dependencies]
+            borsh = "1"
+        "#;
+        let found =
+            super::normal_dependencies(manifest, ["near-flow", "borsh-bounded", "serde", "borsh", "bb"]);
+        assert_eq!(found, [true, true, true, false, false]);
+    }
+}

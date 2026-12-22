@@ -10,15 +10,24 @@ keywords = ["borsh", "serialization", "bounded", "near"]
 categories = ["encoding", "data-structures"]
 
 [features]
-# `MaxBorshSize` for near-sdk's types (`AccountId`, `NearToken`, `Gas`, `json_types`),
-# and, outside Wasm, `JsonSchema` for the bounded types, which NEAR's ABI needs.
-near-sdk = ["dep:near-sdk", "dep:schemars"]
+default = ["serde"]
+# serde's `Serialize` and `Deserialize` for the bounded types, and `MaxJsonLen`,
+# the same bound for serde_json's compact encoding, with its derive.
+serde = ["dep:serde", "borsh-bounded-derive/json"]
+# `JsonSchema` (schemars 0.8) for the bounded types, outside Wasm.
+schemars = ["serde", "dep:schemars"]
+# `MaxBorshSize` and `MaxJsonLen` for near-sdk's types (`AccountId`, `NearToken`,
+# `Gas`, `json_types`), and `JsonSchema`, which NEAR's ABI needs.
+near-sdk = ["dep:near-sdk", "schemars"]
 # `BorshSchema` for the bounded types, as their inner collections'.
 schema = ["borsh/unstable__schema"]
 
+[package.metadata.docs.rs]
+features = ["near-sdk", "schema"]
+
 [dependencies]
-borsh = { version = "1.5", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
+borsh = "1.5"
+serde = { version = "1", optional = true }
 borsh-bounded-derive = { path = "../borsh-bounded-derive", version = "=0.1.0" }
 near-sdk = { workspace = true, optional = true }
 
@@ -27,4 +36,6 @@ near-sdk = { workspace = true, optional = true }
 schemars = { version = "0.8.22", optional = true }
 
 [dev-dependencies]
+borsh = { version = "1.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
