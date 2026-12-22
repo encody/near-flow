@@ -223,8 +223,9 @@ pub struct ParseError {
 }
 
 impl ParseError {
-    /// The file is a lockfile of another format version: profiling replaces
-    /// it rather than reading it.
+    /// The file is a lockfile of an older format version: profiling replaces
+    /// it rather than reading it. A newer one is an error, so that an old
+    /// `cargo near-flow` doesn't rewrite a newer project's lockfile.
     pub fn is_other_version(&self) -> bool {
         self.other_version
     }
@@ -242,7 +243,7 @@ impl std::error::Error for ParseError {}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
     Missing,
-    /// A lockfile of another format version, which profiling replaces.
+    /// A lockfile of an older format version, which profiling replaces.
     Replaced,
     Current(Lockfile),
 }
@@ -279,18 +280,24 @@ impl Lockfile {
         }
         let version = toml::from_str::<Version>(text).map_err(|e| error(e.to_string(), false))?.version;
         if version != VERSION {
+            let (age, what) = if version < VERSION {
+                ("older", "regenerate it with `cargo near-flow profile`")
+            } else {
+                ("newer", "it was written by a newer `cargo near-flow`")
+            };
             return Err(error(
                 format!(
-                    "unsupported {FILE_NAME} version {version} (expected {VERSION}); regenerate it with \
-                     `cargo near-flow profile`"
+                    "{FILE_NAME} has format version {version}, {age} than the {VERSION} that near-flow-profile {} \
+                     reads: {what}. cargo-near-flow and near-flow must have the same 0.x version",
+                    env!("CARGO_PKG_VERSION"),
                 ),
-                true,
+                version < VERSION,
             ));
         }
         full.map_err(|e| error(e.to_string(), false))
     }
 
-    /// The lockfile at `path`. One of another format version is `Replaced`
+    /// The lockfile at `path`. One of an older format version is `Replaced`
     /// (read as none) when `replace_other_version`: while profiling, which
     /// regenerates it.
     pub fn load(path: &std::path::Path, replace_other_version: bool) -> Result<Loaded, String> {
@@ -1645,5 +1652,7 @@ mod tests {
         assert!(Lockfile::parse(&format!("version = {VERSION}\n")).is_ok());
         let unreadable = Lockfile::parse(&format!("version = {VERSION}\nflows = 1\n")).unwrap_err();
         assert!(!unreadable.is_other_version(), "{unreadable}");
+        let newer = Lockfile::parse(&format!("version = {}\n", VERSION + 1)).unwrap_err();
+        assert!(!newer.is_other_version(), "{newer}");
     }
 }

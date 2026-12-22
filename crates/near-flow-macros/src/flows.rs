@@ -253,7 +253,7 @@ fn parse_flow_opts(attrs: &[syn::Attribute]) -> syn::Result<FlowOpts> {
 }
 
 /// The contract crate's `flow-gas.lock`, and its path, which the build
-/// tracks. While profiling, one of another version is replaced
+/// tracks. While profiling, one of an older version is replaced
 /// (`cargo near-flow profile` regenerates it).
 fn load_lockfile() -> syn::Result<(near_flow_profile::Loaded, String)> {
     use near_flow_profile::{profiling, Loaded, Lockfile};
