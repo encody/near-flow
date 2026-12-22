@@ -1,0 +1,29 @@
+name: PR title
+
+# A PR's title becomes its squash-merged commit on main, which release-plz
+# reads for the version bump and the changelog: `type(scope)!: summary`
+# (ADR 0011). Its own workflow, so that editing a title reruns only this.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  conventional:
+    name: conventional commit title
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        # The types ADR 0011 lists; the changelog's commit parsers must match.
+        run: |
+          types='feat|fix|perf|docs|refactor|test|ci|build|chore'
+          if [[ ! "$TITLE" =~ ^($types)(\([a-z0-9-]+\))?!?:\ [^[:space:]] ]]; then
+            echo "::error::PR title '$TITLE' isn't \`type(scope)!: summary\`, with a type among ${types//|/, } (ADR 0011)"
+            exit 1
+          fi
