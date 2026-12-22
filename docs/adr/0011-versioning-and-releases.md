@@ -1,6 +1,6 @@
 # ADR 0011: Versioning and releases
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-21
 - **Amends:** the versioning decision on [#39](https://github.com/encody/near-flow/issues/39) (2026-12-11), which released only `near-flow` and `near-flow-macros` together
 - **Issue:** [#39](https://github.com/encody/near-flow/issues/39)
