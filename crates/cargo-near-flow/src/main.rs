@@ -343,7 +343,7 @@ fn profile_pass(args: &Args, meta: &Metadata, tools: &BuildTools) -> Result<Pass
         let path = manifest.parent().expect("manifest has a directory").join(FILE_NAME);
         let loaded = Lockfile::load(&path, !args.check)?;
         if loaded == Loaded::Replaced {
-            eprintln!("note: {}: replacing a lockfile of another format version", path.display());
+            eprintln!("note: {}: replacing a lockfile of an older format version", path.display());
         }
         // A lockfile of another version, replaced, is tracked already.
         let created = loaded == Loaded::Missing;
