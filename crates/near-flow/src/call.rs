@@ -43,7 +43,10 @@ impl std::error::Error for Reverted {}
 pub enum Unreadable {
     /// The bytes did not decode as the expected type. Only their length is
     /// kept: the result itself is in the callee's execution outcome.
-    Undecodable { len: usize },
+    Undecodable {
+        /// The result's length in bytes.
+        len: usize,
+    },
     /// The result exceeded its length cap (16 KiB by default); the payload length is
     /// given.
     TooLong(usize),
@@ -100,6 +103,7 @@ pub struct Raw;
 
 /// Decoding of a call result with format `F`.
 pub trait DecodeWith<F>: Sized {
+    /// Decodes a call's result, or gives back the bytes that didn't decode.
     fn decode_result(bytes: Vec<u8>) -> Result<Self, Vec<u8>>;
 }
 

@@ -165,6 +165,7 @@ pub struct Build {
 }
 
 impl Build {
+    /// A build of the package `name`, with no features.
     pub fn package(name: &str) -> Self {
         Build { package: name.to_owned(), features: BTreeSet::new() }
     }

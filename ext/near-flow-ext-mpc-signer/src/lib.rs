@@ -26,6 +26,8 @@
 //! little. The interface declares it as `sign`'s `reserve_gas`, so every call
 //! reserves at least that without a setting at the call site.
 
+#![warn(missing_docs)]
+
 use near_flow::{BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong};
 use near_sdk::{near, AccountId, Gas, NearToken};
 
@@ -55,7 +57,9 @@ pub type PublicKey = BoundedString<160>;
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub enum Payload {
+    /// A 32-byte hash, for an ECDSA domain.
     Ecdsa(BoundedString<64>),
+    /// A message, for an EdDSA domain.
     Eddsa(BoundedString<{ 2 * EDDSA_PAYLOAD_LEN }>),
 }
 
@@ -76,9 +80,12 @@ impl Payload {
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub struct SignRequest {
+    /// The derivation path.
     pub path: Path,
+    /// What to sign.
     #[serde(rename = "payload_v2")]
     pub payload: Payload,
+    /// Which of the network's keys signs.
     pub domain_id: DomainId,
 }
 
@@ -87,14 +94,27 @@ pub struct SignRequest {
 #[serde(tag = "scheme")]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub enum SignatureResponse {
-    Secp256k1 { big_r: AffinePoint, s: Scalar, recovery_id: u8 },
-    Ed25519 { signature: BoundedVec<u8, 64> },
+    /// An ECDSA signature over secp256k1.
+    Secp256k1 {
+        /// The signature's `R` point.
+        big_r: AffinePoint,
+        /// The signature's `s`.
+        s: Scalar,
+        /// Which of the candidate public keys signed.
+        recovery_id: u8,
+    },
+    /// An Ed25519 signature.
+    Ed25519 {
+        /// The signature's 64 bytes.
+        signature: BoundedVec<u8, 64>,
+    },
 }
 
 /// A compressed secp256k1 point, in hex.
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub struct AffinePoint {
+    /// The point, in hex.
     pub affine_point: BoundedString<66>,
 }
 
@@ -109,6 +129,7 @@ impl AffinePoint {
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub struct Scalar {
+    /// The scalar, in hex.
     pub scalar: BoundedString<64>,
 }
 
@@ -119,6 +140,7 @@ impl Scalar {
     }
 }
 
+/// The MPC signer contract (chain signatures).
 #[near_flow::ext(ext_mpc_signer)]
 pub trait MpcSigner {
     /// Needs [`SIGN_DEPOSIT`]. Signs `request`'s payload with the key

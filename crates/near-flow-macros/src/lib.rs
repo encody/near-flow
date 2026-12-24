@@ -1,5 +1,7 @@
 //! Procedural macros for `near-flow`. Use them through the `near-flow` crate.
 
+#![warn(missing_docs)]
+
 mod analysis;
 mod call_sites;
 mod ext;

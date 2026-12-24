@@ -13,6 +13,7 @@ pub const OUT_ENV: &str = "NEAR_FLOW_BUDGET";
 pub struct Budget {
     /// The contract's package.
     pub package: String,
+    /// The flow's name.
     pub flow: String,
     /// The prepaid gas the flow needs: the sum of [`Budget::lines`] at
     /// depth 0, or its `min_prepaid_gas` if that is more.
@@ -24,8 +25,11 @@ pub struct Budget {
 /// One term of a [`Budget`], in gas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
+    /// How deep the term is nested: 0 for a top-level term.
     pub depth: usize,
+    /// What the term pays for.
     pub label: String,
+    /// The term's gas.
     pub gas: u64,
 }
 

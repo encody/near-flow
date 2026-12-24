@@ -20,8 +20,11 @@ use crate::{Reverted, Unreadable};
 /// blockchain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallInfo {
+    /// The account called.
     pub receiver_id: AccountId,
+    /// The method called.
     pub method: String,
+    /// The call's arguments, as sent.
     pub args: Vec<u8>,
     /// Attached deposit in yoctoNEAR.
     pub deposit: u128,
@@ -221,7 +224,10 @@ pub(crate) fn record_detached(p: Promise) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
     /// Waiting for the results of these calls.
-    Pending { calls: Vec<CallInfo> },
+    Pending {
+        /// The calls, in the order the step made them.
+        calls: Vec<CallInfo>,
+    },
     /// Finished; the JSON value the caller receives.
     Done(Vec<u8>),
     /// Failed: the flow returned `Err`, or a step panicked.
@@ -292,6 +298,7 @@ impl<C> Clone for FlowRun<C> {
 }
 
 impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
+    /// A tester for flows of `contract`.
     pub fn new(contract: C) -> Self {
         FlowTester {
             inner: Rc::new(RefCell::new(Inner {
@@ -388,14 +395,17 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
         }
     }
 
+    /// The contract, as the flows' steps left it.
     pub fn contract(&self) -> Ref<'_, C> {
         Ref::map(self.inner.borrow(), |i| &i.contract)
     }
 
+    /// The contract, to change between steps.
     pub fn contract_mut(&mut self) -> RefMut<'_, C> {
         RefMut::map(self.inner.borrow_mut(), |i| &mut i.contract)
     }
 
+    /// A copy of the contract, as the flows' steps left it.
     pub fn into_contract(self) -> C
     where
         C: Clone,
@@ -403,7 +413,6 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
         self.inner.borrow().contract.clone()
     }
 
-    /// Total number of resume steps run so far.
     /// The full off-chain trace so far: one line per step of every run, with
     /// call arguments, results and return values (which the on-chain `trace`
     /// feature deliberately leaves out).
@@ -418,6 +427,7 @@ impl<C: BorshSerialize + BorshDeserialize + 'static> FlowTester<C> {
         }
     }
 
+    /// Total number of resume steps run so far.
     pub fn steps_run(&self) -> usize {
         self.inner.borrow().steps_run
     }
@@ -573,6 +583,7 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
         self.resolve_raw(index, RawResult::Failed);
     }
 
+    /// Call `index` returned `raw`, as near-sdk hands a result to a callback.
     pub fn resolve_raw(&self, index: usize, raw: RawResult) {
         self.with_pending(|calls, results| {
             assert!(
@@ -610,6 +621,7 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
         }
     }
 
+    /// Where the run stands.
     pub fn outcome(&self) -> RunOutcome {
         match &self.inner.borrow().runs[self.id].state {
             RunState::Pending { calls, .. } => RunOutcome::Pending { calls: calls.clone() },
@@ -634,14 +646,17 @@ impl<C: BorshSerialize + BorshDeserialize> FlowRun<C> {
         }
     }
 
+    /// The run is waiting for calls.
     pub fn is_pending(&self) -> bool {
         matches!(self.outcome(), RunOutcome::Pending { .. })
     }
 
+    /// The run finished with a value.
     pub fn is_done(&self) -> bool {
         matches!(self.outcome(), RunOutcome::Done(_))
     }
 
+    /// The run failed.
     pub fn is_failed(&self) -> bool {
         matches!(self.outcome(), RunOutcome::Failed(_))
     }

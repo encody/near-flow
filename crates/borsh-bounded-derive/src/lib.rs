@@ -3,6 +3,8 @@
 //! covers each field's name and type in order, and each variant's name and
 //! discriminant.
 
+#![warn(missing_docs)]
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{quote, ToTokens};

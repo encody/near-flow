@@ -10,6 +10,7 @@ use near_sdk::{near, AccountId};
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub struct StorageBalance {
+    /// The whole balance.
     pub total: U128,
     /// What the account may withdraw.
     pub available: U128,
@@ -20,10 +21,13 @@ pub struct StorageBalance {
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub struct StorageBalanceBounds {
+    /// The least balance, which registers the account.
     pub min: U128,
+    /// The most balance, if there is a limit.
     pub max: Option<U128>,
 }
 
+/// Storage management (NEP-145).
 #[near_flow::ext(ext_storage_management)]
 pub trait StorageManagement {
     /// Payable: the deposit is added to `account_id`'s balance (the
@@ -44,8 +48,9 @@ pub trait StorageManagement {
     /// registered.
     fn storage_unregister(&mut self, force: Option<bool>) -> bool;
 
+    /// The least and the most balance the contract accepts.
     fn storage_balance_bounds(&self) -> StorageBalanceBounds;
 
-    /// `None` if `account_id` isn't registered.
+    /// `account_id`'s storage balance: `None` if it isn't registered.
     fn storage_balance_of(&self, account_id: AccountId) -> Option<StorageBalance>;
 }

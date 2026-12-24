@@ -9,6 +9,7 @@ use near_sdk::{near, AccountId, PromiseOrValue};
 use crate::limits::{HASH_LEN, ICON_LEN, SHORT_LEN, URL_LEN};
 pub use crate::{Memo, Msg};
 
+/// A fungible token (NEP-141).
 #[near_flow::ext(ext_ft_core)]
 pub trait FungibleTokenCore {
     /// Needs 1 yoctoNEAR. The receiver must be registered (NEP-145).
@@ -32,8 +33,10 @@ pub trait FungibleTokenCore {
         msg: Msg,
     ) -> PromiseOrValue<U128>;
 
+    /// The total supply.
     fn ft_total_supply(&self) -> U128;
 
+    /// `account_id`'s balance.
     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 }
 
@@ -43,18 +46,24 @@ pub trait FungibleTokenCore {
 pub struct FungibleTokenMetadata {
     /// `"ft-1.0.0"`.
     pub spec: BoundedString<SHORT_LEN>,
+    /// The token's name.
     pub name: BoundedString<SHORT_LEN>,
+    /// The token's ticker symbol.
     pub symbol: BoundedString<SHORT_LEN>,
     /// Usually a data URL.
     pub icon: Option<BoundedString<ICON_LEN>>,
+    /// A URL to more information, off chain.
     pub reference: Option<BoundedString<URL_LEN>>,
     /// Base64 SHA-256 of what `reference` points to.
     pub reference_hash: Option<BoundedString<HASH_LEN>>,
+    /// How many decimal places an amount has: `1` is 10^-`decimals` of a token.
     pub decimals: u8,
 }
 
+/// A fungible token's metadata (NEP-148).
 #[near_flow::ext(ext_ft_metadata)]
 pub trait FungibleTokenMetadataProvider {
+    /// The token's metadata.
     fn ft_metadata(&self) -> FungibleTokenMetadata;
 }
 

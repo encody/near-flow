@@ -64,6 +64,7 @@ const RECORD_PREFIX: &[u8] = b"__nf:flow:";
 #[near_sdk::near(serializers = [json])]
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InFlight {
+    /// The flow's id.
     pub id: u64,
     /// The flow's method name.
     pub flow: String,

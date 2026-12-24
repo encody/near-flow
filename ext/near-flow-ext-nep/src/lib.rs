@@ -40,6 +40,8 @@
 //! A method that the standard marks payable says what deposit it needs; set
 //! it on the call with `.deposit(..)`.
 
+#![warn(missing_docs)]
+
 pub mod ft;
 pub mod mt;
 pub mod nft;

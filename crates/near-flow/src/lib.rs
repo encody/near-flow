@@ -39,6 +39,8 @@
 //! }
 //! ```
 
+#![warn(missing_docs)]
+
 #[doc(hidden)]
 pub mod __private;
 mod call;

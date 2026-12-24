@@ -13,6 +13,7 @@ pub use crate::{Memo, Msg, TokenId};
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq, MaxJsonLen, MaxBorshSize)]
 pub struct Token {
+    /// The token's id.
     pub token_id: TokenId,
     /// For a non-fungible token.
     pub owner_id: Option<AccountId>,
@@ -26,6 +27,7 @@ pub type Approval = (AccountId, u64);
 /// [`MAX_TOKENS`] here.
 pub type Batch<T> = BoundedVec<T, MAX_TOKENS>;
 
+/// A multi-token contract (NEP-245).
 #[near_flow::ext(ext_mt_core)]
 pub trait MultiTokenCore {
     /// Needs 1 yoctoNEAR. `approval` when the caller transfers someone
@@ -76,16 +78,21 @@ pub trait MultiTokenCore {
         msg: Msg,
     ) -> PromiseOrValue<Batch<U128>>;
 
-    /// `None` for each id that isn't a token.
+    /// The tokens `token_ids` name, in order: `None` for each id that isn't
+    /// a token.
     fn mt_token(&self, token_ids: Batch<TokenId>) -> Batch<Option<Token>>;
 
+    /// `account_id`'s balance of `token_id`.
     fn mt_balance_of(&self, account_id: AccountId, token_id: TokenId) -> U128;
 
+    /// `account_id`'s balance of each of `token_ids`, in order.
     fn mt_batch_balance_of(&self, account_id: AccountId, token_ids: Batch<TokenId>) -> Batch<U128>;
 
-    /// `None` if `token_id` isn't a token.
+    /// The total supply of `token_id`: `None` if it isn't a token.
     fn mt_supply(&self, token_id: TokenId) -> Option<U128>;
 
+    /// The total supply of each of `token_ids`, in order: `None` for each
+    /// id that isn't a token.
     fn mt_batch_supply(&self, token_ids: Batch<TokenId>) -> Batch<Option<U128>>;
 }
 
