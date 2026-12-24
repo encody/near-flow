@@ -6,10 +6,16 @@
 //! pub trait FungibleToken { fn ft_balance_of(&self, account_id: AccountId) -> U128; }
 //!
 //! // expands to, roughly:
-//! #[near_sdk::ext_contract(__near_sdk_ext_ft)]
-//! pub trait FungibleToken { /* unchanged, minus #[max_result_len], #[reserve_gas] and #[exact_gas] */ }
+//! #[doc(hidden)]
+//! #[allow(missing_docs)] // near-sdk's module has no docs
+//! pub mod __near_flow_ext_ft {
+//!     use super::*;
+//!     #[near_sdk::ext_contract(__near_sdk_ext_ft)]
+//!     pub trait FungibleToken { /* unchanged, minus #[max_result_len], #[reserve_gas] and #[exact_gas] */ }
+//! }
+//! pub use __near_flow_ext_ft::FungibleToken;
 //! pub mod ext_ft {
-//!     pub use super::__near_sdk_ext_ft::*;             // near-sdk's ext(), ext_on(), builder
+//!     pub use super::__near_flow_ext_ft::__near_sdk_ext_ft::*; // near-sdk's ext(), ext_on(), builder
 //!     pub fn ext_awaitable(account_id: AccountId) -> FungibleTokenAwaitable { .. }
 //! }
 //! ```
@@ -79,6 +85,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let vis = input.vis.clone();
     let name = input.ident.clone();
     let sdk_module = format_ident!("__near_sdk_{}", module);
+    let wrapper = format_ident!("__near_flow_{}", module);
     let builder = format_ident!("{}Awaitable", name);
 
     let mut methods = Vec::new();
@@ -205,18 +212,35 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let doc = format!(
         " Typed builder for [`{name}`]: each method returns a `near_flow::Call<R>`. Start one with `{module}::ext_awaitable(account)`."
     );
+    let module_doc = format!(
+        " Calls to a contract implementing [`{name}`]: near-sdk's `ext` and near-flow's `ext_awaitable`."
+    );
+    // The trait goes through `#[ext_contract]` in a hidden module, which the
+    // trait's own visibility, and its re-export, keep where it was written:
+    // near-sdk's module beside it has no docs, and isn't for users.
+    let mut trait_item = input;
+    trait_item.vis = syn::parse_quote!(pub);
     let ctor_doc = format!(
         " The typed sibling of near-sdk's `{module}::ext`: methods return `near_flow::Call<R>` instead of `Promise`. \
          Set deposit and gas after the method."
     );
     Ok(quote! {
-        #[::near_flow::__private::near_sdk::ext_contract(#sdk_module)]
-        #input
+        #[doc(hidden)]
+        #[allow(missing_docs)]
+        #vis mod #wrapper {
+            #[allow(unused_imports)]
+            use super::*;
 
+            #[::near_flow::__private::near_sdk::ext_contract(#sdk_module)]
+            #trait_item
+        }
+        #vis use #wrapper::#name;
+
+        #[doc = #module_doc]
         #vis mod #module {
             #[allow(unused_imports)]
             use super::*;
-            pub use super::#sdk_module::*;
+            pub use super::#wrapper::#sdk_module::*;
 
             #[doc = #ctor_doc]
             pub fn ext_awaitable(account_id: ::near_flow::__private::near_sdk::AccountId) -> #builder {
@@ -230,6 +254,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             }
 
             impl #builder {
+                /// The account the calls go to.
                 pub fn account_id(&self) -> &::near_flow::__private::near_sdk::AccountId {
                     &self.account_id
                 }
