@@ -8,6 +8,7 @@
 //!   `profile` feature into [`Observation`]s.
 
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -148,7 +149,7 @@ pub struct StepGas {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_prebuilt: bool,
     /// Per awaited call, the depth its `.reserve_depth::<N>()` reserves: how
-    /// many times it may come back to its own call site, nested (ADR 0010).
+    /// many times it may come back to its own call site, nested ([ADR 0010](https://github.com/encody/near-flow/blob/main/docs/adr/0010-calls-that-come-back.md)).
     /// Empty when no call reserves one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depths: Vec<u32>,
@@ -551,7 +552,7 @@ impl Lockfile {
     }
 }
 
-/// Awaited calls whose recursion the tests contradict (ADR 0010): one that
+/// Awaited calls whose recursion the tests contradict ([ADR 0010](https://github.com/encody/near-flow/blob/main/docs/adr/0010-calls-that-come-back.md)): one that
 /// came back to its own call site deeper than the depth it reserves, and
 /// one that reserves a depth no test made it use. Profiling again can't fix
 /// either: the code or the tests have to change.

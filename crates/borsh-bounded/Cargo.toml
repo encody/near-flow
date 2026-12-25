@@ -23,7 +23,8 @@ near-sdk = ["dep:near-sdk", "schemars"]
 schema = ["borsh/unstable__schema"]
 
 [package.metadata.docs.rs]
-features = ["near-sdk", "schema"]
+# near-sdk compiles only for Wasm, for tests, or with one of its features.
+features = ["near-sdk", "schema", "near-sdk/unit-testing"]
 
 [dependencies]
 borsh = "1.5"

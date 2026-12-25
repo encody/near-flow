@@ -1,22 +1,45 @@
 //! # near-flow
 //!
 //! `async`/`.await` cross-contract calls for NEAR contracts written with
-//! [`near-sdk`](https://docs.rs/near-sdk). See `docs/adr/0001-near-flow.md`
-//! for the design.
+//! [`near-sdk`](https://docs.rs/near-sdk).
 //!
 //! A flow is an `async fn` in an `impl` block annotated with
 //! [`#[near_flow::flow]`](macro@flow) (placed *above* `#[near]`). Every
 //! `.await` on a cross-contract call is a receipt boundary: the macro splits
 //! the body into steps, serializes the locals that live across each `.await`
 //! into the callback arguments, and generates `#[private]` resume and
-//! finalize methods so that no callback has to be written by hand.
+//! finalize methods so that no callback has to be written by hand. Methods
+//! that aren't `async` stay plain near-sdk methods.
 //!
-//! ```ignore
+//! ```toml
+//! [dependencies]
+//! near-sdk = "5.33"
+//! near-flow = "0.1"
+//!
+//! [dev-dependencies]
+//! near-flow = { version = "0.1", features = ["tester"] }
+//! ```
+//!
+//! ```
+//! use near_flow::prelude::*;
+//! use near_sdk::{env, json_types::U128, near, AccountId};
+//! # use near_sdk::PanicOnDefault;
+//!
 //! #[near_flow::ext(ext_ft)]                                // wraps near-sdk's #[ext_contract(ext_ft)]
-//! trait FungibleToken {
+//! pub trait FungibleToken {
 //!     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
 //!     fn ft_balance_of(&self, account_id: AccountId) -> U128;
 //! }
+//! # #[near(contract_state)]
+//! # #[derive(PanicOnDefault)]
+//! # pub struct Exchange {}
+//! # #[near(serializers = [json])]
+//! # #[derive(Debug)]
+//! # pub enum WithdrawError { InsufficientBalance, TransferFailed }
+//! # impl Exchange {
+//! #     fn debit(&mut self, _: &AccountId, _: &AccountId, _: u128) -> Result<(), WithdrawError> { Ok(()) }
+//! #     fn credit(&mut self, _: &AccountId, _: &AccountId, _: u128) {}
+//! # }
 //!
 //! #[near_flow::flow]
 //! #[near]
@@ -37,9 +60,56 @@
 //!         Ok(amount)                                               // the tokens left; the debit stands
 //!     }
 //! }
+//! # fn main() {}
 //! ```
+//!
+//! An awaited call resolves to a [`CallResult`]: `Err(Reverted)` if the
+//! callee failed, and inside `Ok`, its result, or [`Unreadable`] if that
+//! didn't decode. [`join!`] and [`join_all`] await calls in parallel, and
+//! [`prelude`] has the names a contract usually needs.
+//! [`near-flow-ext-nep`](https://docs.rs/near-flow-ext-nep) has interfaces
+//! for NEAR's token and storage standards.
+//!
+//! ## Gas
+//!
+//! A flow starts only with the prepaid gas its most expensive path needs. The
+//! macro plans that budget from the contract's `flow-gas.lock`, which
+//! `cargo near-flow profile` writes by measuring the contract's sandbox tests
+//! (see [`near-flow-profile`](https://docs.rs/near-flow-profile) and
+//! [`cargo-near-flow`](https://crates.io/crates/cargo-near-flow)). A Wasm
+//! build of a contract without one fails; `#[flow(unprofiled)]` opts a flow
+//! out, and its steps share unused gas as hand-written callbacks do.
+//!
+//! ## Testing
+//!
+//! [`FlowTester`] (feature `tester`) runs a flow off-chain step by step,
+//! letting a test choose each call's result, interleave other transactions
+//! and panic a step, to check that every path leaves the contract's state
+//! consistent.
+//!
+//! ## Features
+//!
+//! - `tester`: [`FlowTester`], for unit tests. Enable it in
+//!   `[dev-dependencies]`.
+//! - `trace`: one log line per generated receipt. Enable it only from a
+//!   contract crate, never from a library.
+//! - `profile`: what `cargo near-flow profile` builds contracts with: every
+//!   receipt also logs a tag that near-flow-profile reads. Implies `trace`.
+//!
+//! ## More
+//!
+//! The [repository](https://github.com/encody/near-flow) has the
+//! [guide](https://github.com/encody/near-flow/blob/main/docs/guide.md) (the
+//! full API, and the rules a flow follows), the pages on
+//! [gas](https://github.com/encody/near-flow/blob/main/docs/gas.md),
+//! [upgrades](https://github.com/encody/near-flow/blob/main/docs/upgrades.md),
+//! [testing](https://github.com/encody/near-flow/blob/main/docs/testing.md)
+//! and [production](https://github.com/encody/near-flow/blob/main/docs/production.md),
+//! example contracts, and the design decisions, in
+//! [`docs/adr`](https://github.com/encody/near-flow/tree/main/docs/adr).
 
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[doc(hidden)]
 pub mod __private;
@@ -60,9 +130,9 @@ pub use near_flow_macros::{ext, flow};
 #[doc(hidden)]
 pub use borsh_bounded;
 /// Types with a maximum Borsh size, which locals carried across an `.await`
-/// need (ADR 0003), and a maximum JSON length, which keeps the budget for a
+/// need ([ADR 0003](https://github.com/encody/near-flow/blob/main/docs/adr/0003-bounded-carried-locals.md)), and a maximum JSON length, which keeps the budget for a
 /// call's arguments and result to their bound. [`layout`] builds a
-/// hand-written `MaxBorshSize` impl's `BORSH_LAYOUT` (ADR 0006).
+/// hand-written `MaxBorshSize` impl's `BORSH_LAYOUT` ([ADR 0006](https://github.com/encody/near-flow/blob/main/docs/adr/0006-carried-values-carry-their-layout.md)).
 pub use borsh_bounded::{
     layout, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong,
 };
@@ -104,8 +174,25 @@ macro_rules! join {
 /// two flows share may hold one; written in an unprofiled flow, whose steps
 /// share unused gas instead, it is a compile error.
 ///
-/// ```ignore
+/// ```
+/// # use near_flow::prelude::*;
+/// # use near_sdk::{near, AccountId, Gas, PanicOnDefault};
+/// # #[near_flow::ext(ext_svc)]
+/// # pub trait Svc {
+/// #     fn get(&self) -> u64;
+/// # }
+/// # #[near(contract_state)]
+/// # #[derive(PanicOnDefault)]
+/// # pub struct C { items: Vec<u64> }
+/// # #[near_flow::flow]
+/// # #[near]
+/// # impl C {
+/// # pub async fn f(&mut self, svc: AccountId) {
 /// near_flow::reserve_gas!(Gas::from_tgas(self.items.len() as u64 * 2));
+/// # let _ = ext_svc::ext_awaitable(svc).get().await;
+/// # }
+/// # }
+/// # fn main() {}
 /// ```
 #[macro_export]
 macro_rules! reserve_gas {

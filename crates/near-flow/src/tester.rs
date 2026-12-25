@@ -259,7 +259,60 @@ struct Inner<C> {
 
 /// Drives flows of contract `C` off-chain.
 ///
-/// ```ignore
+/// With the `withdraw` flow from the [crate docs](crate), and `user` holding
+/// 100 of `tok`:
+///
+/// ```
+/// # use std::collections::BTreeMap;
+/// # use near_flow::prelude::*;
+/// # use near_flow::FlowTester;
+/// # use near_sdk::{env, json_types::U128, near, test_utils::VMContextBuilder, testing_env, AccountId};
+/// # #[near_flow::ext(ext_ft)]
+/// # pub trait FungibleToken {
+/// #     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<BoundedString<256>>);
+/// # }
+/// # #[near(contract_state)]
+/// # #[derive(Default)]
+/// # pub struct Exchange { balances: BTreeMap<(AccountId, AccountId), u128> }
+/// # #[near(serializers = [json])]
+/// # #[derive(Debug)]
+/// # pub enum WithdrawError { InsufficientBalance, TransferFailed }
+/// # impl Exchange {
+/// #     fn debit(&mut self, user: &AccountId, token: &AccountId, amount: u128) -> Result<(), WithdrawError> {
+/// #         let balance = self.balances.entry((user.clone(), token.clone())).or_default();
+/// #         *balance = balance.checked_sub(amount).ok_or(WithdrawError::InsufficientBalance)?;
+/// #         Ok(())
+/// #     }
+/// #     fn credit(&mut self, user: &AccountId, token: &AccountId, amount: u128) {
+/// #         *self.balances.entry((user.clone(), token.clone())).or_default() += amount;
+/// #     }
+/// #     fn balance_of(&self, user: &AccountId, token: &AccountId) -> u128 {
+/// #         self.balances.get(&(user.clone(), token.clone())).copied().unwrap_or(0)
+/// #     }
+/// # }
+/// # #[near_flow::flow]
+/// # #[near]
+/// # impl Exchange {
+/// #     pub async fn withdraw(&mut self, token: AccountId, amount: U128) -> Result<U128, WithdrawError> {
+/// #         let user = env::predecessor_account_id();
+/// #         self.debit(&user, &token, amount.0)?;
+/// #         let Ok(_) = ext_ft::ext_awaitable(token.clone()).ft_transfer(user.clone(), amount, None).deposit(ONE_YOCTO).await
+/// #         else {
+/// #             self.credit(&user, &token, amount.0);
+/// #             return Err(WithdrawError::TransferFailed);
+/// #         };
+/// #         Ok(amount)
+/// #     }
+/// # }
+/// # fn main() {
+/// # let user: AccountId = "alice.near".parse().unwrap();
+/// # let tok: AccountId = "token.near".parse().unwrap();
+/// # testing_env!(VMContextBuilder::new()
+/// #     .current_account_id("exchange.near".parse().unwrap())
+/// #     .predecessor_account_id(user.clone())
+/// #     .build());
+/// # let mut contract = Exchange::default();
+/// # contract.credit(&user, &tok, 100);
 /// let mut t = FlowTester::new(contract);
 /// let run = t.start(|c| c.withdraw(tok.clone(), U128(100)));
 /// t.interleave(|c| c.withdraw(tok.clone(), U128(100)));   // a concurrent transaction
@@ -272,6 +325,7 @@ struct Inner<C> {
 /// t.panic_next_step();                                   // a bug after a successful transfer
 /// t.settle();
 /// assert_eq!(t.contract().balance_of(&user, &tok), 0);    // the debit stands: no double refund
+/// # }
 /// ```
 ///
 /// Each step runs on the in-memory contract, and storage goes to near-sdk's

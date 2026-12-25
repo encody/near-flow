@@ -91,7 +91,7 @@ pub mod fees {
     pub const RETURN: u64 = 60_000_000_000;
 }
 
-/// Gas per byte of what the budget charges by size (ADR 0002, C): each size
+/// Gas per byte of what the budget charges by size ([ADR 0002](https://github.com/encody/near-flow/blob/main/docs/adr/0002-gas-never-underestimates.md), C): each size
 /// at its type's bound (`MaxBorshSize`, `MaxJsonLen`), or at its cap when the
 /// type has none, times one of these prices.
 ///

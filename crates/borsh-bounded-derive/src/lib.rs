@@ -1,7 +1,14 @@
+//! The derives of [`borsh-bounded`](https://docs.rs/borsh-bounded): use them
+//! through that crate, which re-exports them.
+//!
 //! `#[derive(MaxBorshSize)]`: a struct's bound is the sum of its fields'; an
 //! enum's is its one-byte tag plus its largest variant's. The layout hash
 //! covers each field's name and type in order, and each variant's name and
 //! discriminant.
+//!
+//! `#[derive(MaxJsonLen)]` (feature `json`, which borsh-bounded's `serde`
+//! turns on): the same bound for serde_json's compact encoding, read from the
+//! type's `#[serde(..)]` attributes.
 
 #![warn(missing_docs)]
 

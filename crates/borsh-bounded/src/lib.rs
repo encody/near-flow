@@ -25,6 +25,7 @@
 //!   and `schemars`, which NEAR's ABI needs.
 
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -3,7 +3,16 @@
 //! NEP, so this follows the contract's source,
 //! <https://github.com/near/mpc> (`crates/contract/src/api`).
 //!
-//! ```ignore
+//! ```
+//! # use near_flow::prelude::*;
+//! # use near_sdk::{near, AccountId, PanicOnDefault};
+//! # #[near(contract_state)]
+//! # #[derive(PanicOnDefault)]
+//! # pub struct C {}
+//! # #[near_flow::flow(unprofiled)]
+//! # #[near]
+//! # impl C {
+//! # pub async fn sign(&mut self, signer: AccountId, hash: [u8; 32]) {
 //! use near_flow_ext_mpc_signer::{self as mpc, ext_mpc_signer, Payload, SignRequest, SignatureResponse};
 //!
 //! let request = SignRequest { path: "ethereum-1".try_into().unwrap(), payload: Payload::ecdsa(hash), domain_id: 0 };
@@ -11,7 +20,14 @@
 //!     .sign(request)
 //!     .deposit(mpc::SIGN_DEPOSIT)
 //!     .await
-//! else { /* compensate */ };
+//! else {
+//!     /* compensate */
+//!     return;
+//! };
+//! # let _ = (big_r, s, recovery_id);
+//! # }
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! `sign` answers through yield/resume: the result arrives once the network

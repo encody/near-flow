@@ -7,8 +7,8 @@
 //!
 //! The static gas of receipts the contract's `flow-gas.lock` doesn't cover
 //! (see `cargo near-flow profile`), the default size caps, the prices and the
-//! fees all come from one table, [`costs`](crate::config::costs), which `near-flow-macros` plans
-//! with too.
+//! fees all come from one table, [`near_flow_gas::costs`], which
+//! `near-flow-macros` plans with too.
 
 /// near-flow's cost model, shared with its macros and profiler.
 #[doc(hidden)]
@@ -21,7 +21,7 @@ pub use costs::prices;
 /// rest of its path, so unused gas goes to the calls, including those built
 /// with near-sdk's builder, whose only gas near-flow can add is that share.
 pub const RESUME_WEIGHT: u64 = 0;
-/// Gas weight of each resume step of an unprofiled flow (ADR 0007): its
+/// Gas weight of each resume step of an unprofiled flow ([ADR 0007](https://github.com/encody/near-flow/blob/main/docs/adr/0007-gas-settings-are-profiled.md)): its
 /// static gas covers only the defaults, so it shares unused gas with the
 /// calls, as a hand-written callback does.
 pub const UNPROFILED_RESUME_WEIGHT: u64 = 1;

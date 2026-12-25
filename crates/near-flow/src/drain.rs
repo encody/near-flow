@@ -15,7 +15,13 @@
 //! contract's own admin methods. [`stop`] on its own is for calling off an
 //! upgrade.
 //!
-//! ```ignore
+//! ```
+//! # use near_sdk::{near, PanicOnDefault};
+//! # #[near(contract_state)]
+//! # #[derive(PanicOnDefault)]
+//! # pub struct Contract {}
+//! # #[near]
+//! # impl Contract {
 //! /// Upgrade, step 3: deployed in one transaction with the new code.
 //! #[private]
 //! pub fn migrate() {
@@ -23,6 +29,8 @@
 //!     // ... migrate the contract's own state here, if it changed ...
 //!     near_flow::drain::stop();
 //! }
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! Step 3 is what makes an upgrade safe. A NEAR transaction's actions succeed
@@ -31,7 +39,7 @@
 //! in flight: their continuations are then refused when only the flow's own
 //! code changed, but a change outside the flow, such as to a type it carries
 //! across an `.await`, is only caught if the contract bumps
-//! `#[flow(schema_version = N)]` (ADR 0005).
+//! `#[flow(schema_version = N)]` ([ADR 0005](https://github.com/encody/near-flow/blob/main/docs/adr/0005-flow-compatibility-is-declared.md)).
 //!
 //! ## Stuck flows
 //!

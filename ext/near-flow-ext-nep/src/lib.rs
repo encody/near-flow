@@ -13,14 +13,29 @@
 //! changes on that contract's schedule, gets its own crate: the MPC signer's
 //! is `near-flow-ext-mpc-signer`.
 //!
-//! ```ignore
-//! use near_flow_ext_nep::ft::{ext_ft_core, Memo};
+//! ```
+//! # use near_flow::prelude::*;
+//! # use near_sdk::{json_types::U128, near, AccountId, PanicOnDefault};
+//! # #[near(contract_state)]
+//! # #[derive(PanicOnDefault)]
+//! # pub struct C {}
+//! # #[near_flow::flow(unprofiled)]
+//! # #[near]
+//! # impl C {
+//! # pub async fn pay(&mut self, token: AccountId, receiver_id: AccountId, amount: U128) {
+//! use near_flow_ext_nep::ft::ext_ft_core;
 //!
 //! let Ok(Ok(())) = ext_ft_core::ext_awaitable(token)
 //!     .ft_transfer(receiver_id, amount, None)
 //!     .deposit(ONE_YOCTO)
 //!     .await
-//! else { /* compensate */ };
+//! else {
+//!     /* compensate */
+//!     return;
+//! };
+//! # }
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! **Bounds.** A flow's gas budget charges a call's arguments and result at
