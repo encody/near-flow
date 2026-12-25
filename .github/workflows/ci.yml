@@ -55,7 +55,7 @@ jobs:
           cargo test -p borsh-bounded --features schemars
           cargo check -p borsh-bounded --no-default-features --target wasm32-unknown-unknown
       # Every feature, so that docs behind one (`record`, `FlowTester`) are
-      # checked too: each published crate's docs.rs features are among them.
+      # checked too. The docs-rs job checks each crate on its own.
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --exclude near-flow-sandbox-tests
         env:
@@ -82,6 +82,31 @@ jobs:
         run: >
           RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --release --target wasm32-unknown-unknown
           --target-dir target/ci-wasm $EXAMPLES
+
+  docs-rs:
+    name: docs, as docs.rs builds them
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      # docs.rs documents each crate on its own, with nightly and only the
+      # features in its `[package.metadata.docs.rs]`, and sets `cfg(docsrs)`
+      # for that crate alone: near-sdk, a dependency, then refuses a native
+      # build unless those features turn one of its own on. In the workspace,
+      # other crates' dev-dependencies turn it on, so the Docs step can't see
+      # this.
+      - name: Docs of each published library
+        run: |
+          for crate in borsh-bounded-derive borsh-bounded near-flow-gas near-flow-profile near-flow-macros \
+            near-flow near-flow-ext-nep near-flow-ext-mpc-signer; do
+            features=$(cargo metadata --no-deps --format-version 1 | jq -r --arg c "$crate" \
+              '.packages[] | select(.name == $c) | .metadata.docs.rs.features // [] | join(",")')
+            echo "$crate: [$features]"
+            cargo +nightly rustdoc -p "$crate" --lib ${features:+--features "$features"} -Zrustdoc-map
+          done
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   profile:
     name: sandbox tests, gas lockfiles
