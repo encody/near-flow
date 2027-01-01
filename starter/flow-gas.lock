@@ -1,0 +1,18 @@
+# Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:
+# the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
+
+version = 6
+code_size = 152456
+cargo_near_version = "cargo-near-near 0.24.0"
+rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
+note = 526145510646
+
+[flows.double.steps.0]
+layout = "ff6c64422f31ade9"
+receipt = 1487320413594
+
+[flows.double.steps.1]
+layout = "8cc5eac0e1c02c27"
+receipt = 1117982038568
+finalize = 614192201643
+calls = [489529203726]

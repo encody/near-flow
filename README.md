@@ -167,7 +167,9 @@ Examples: [`exchange`](examples/exchange) (withdrawals, `join!`, upgrades),
 [`swap`](examples/swap) (atomic swaps between two tokens) and
 [`portfolio`](examples/portfolio) (balances across many tokens, read at once with `join_all`),
 with end-to-end tests in
-[`examples/sandbox-tests`](examples/sandbox-tests).
+[`examples/sandbox-tests`](examples/sandbox-tests). [`starter`](starter) is a contract made from
+`cargo near new`'s template, with near-flow from crates.io: the smallest project that tests,
+profiles and builds a flow.
 
 ## Documentation
 

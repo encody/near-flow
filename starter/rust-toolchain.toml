@@ -1,0 +1,5 @@
+# The Rust version the Wasm, and so flow-gas.lock, was built with.
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
