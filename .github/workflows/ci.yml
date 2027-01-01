@@ -122,6 +122,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: sandbox
+          workspaces: |
+            .
+            starter
       # The sandbox tests build contracts with `cargo near build`. Its version
       # decides the Wasm's bytes, and so the code sizes the lockfiles record.
       # The release's binary, checked against its pinned SHA-256.
@@ -136,3 +139,18 @@ jobs:
       # Runs the sandbox tests with profiling on and fails if a measurement
       # exceeds its flow-gas.lock bound. Writes nothing.
       - run: cargo run -p cargo-near-flow -- near-flow profile --check -- -p near-flow-sandbox-tests
+      # starter/ is a contract as a new user makes one, outside this workspace,
+      # with near-flow and its tools from crates.io: tested and profiled with
+      # the cargo-near-flow that matches its near-flow, then built for release.
+      - name: Install the starter's cargo-near-flow
+        working-directory: starter
+        run: |
+          rustup toolchain install
+          version=$(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.name == "near-flow") | .version')
+          cargo install --locked "cargo-near-flow@$version"
+      - name: Test and profile the starter, and build it for release
+        working-directory: starter
+        run: |
+          cargo near-flow profile --check
+          cargo near build non-reproducible-wasm --locked
+          cargo near-flow check-wasm target/near/near_flow_starter.wasm
