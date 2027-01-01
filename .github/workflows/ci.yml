@@ -96,14 +96,15 @@ jobs:
       # build unless those features turn one of its own on. In the workspace,
       # other crates' dev-dependencies turn it on, so the Docs step can't see
       # this.
+      # Every publishable package with a library, and its docs.rs features.
       - name: Docs of each published library
         run: |
-          for crate in borsh-bounded-derive borsh-bounded near-flow-gas near-flow-profile near-flow-macros \
-            near-flow near-flow-ext-nep near-flow-ext-mpc-signer; do
-            features=$(cargo metadata --no-deps --format-version 1 | jq -r --arg c "$crate" \
-              '.packages[] | select(.name == $c) | .metadata.docs.rs.features // [] | join(",")')
+          cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
+            | select(.publish != [] and any(.targets[].kind[]; . == "lib" or . == "proc-macro"))
+            | "\(.name) \(.metadata.docs.rs.features // [] | join(","))"' |
+          while read -r crate features; do
             echo "$crate: [$features]"
-            cargo +nightly rustdoc -p "$crate" --lib ${features:+--features "$features"} -Zrustdoc-map
+            cargo +nightly rustdoc -p "$crate" --lib ${features:+--features "$features"} -Zrustdoc-map </dev/null
           done
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
