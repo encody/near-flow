@@ -98,21 +98,23 @@ impl Exchange {
 
 ### Install
 
-Not on crates.io yet:
-
 ```toml
 [dependencies]
 near-sdk = "5.33"
-near-flow = { git = "https://github.com/encody/near-flow" }
-near-flow-ext-nep = { git = "https://github.com/encody/near-flow" } # NEP interfaces, optional
+near-flow = "0.1"
+near-flow-ext-nep = "0.1" # NEP interfaces, optional
 
 [dev-dependencies]
-near-flow = { git = "https://github.com/encody/near-flow", features = ["tester"] }
+near-flow = { version = "0.1", features = ["tester"] }
+near-flow-profile = { version = "0.1", features = ["sandbox"] } # sandbox tests, for profiling
 ```
 
 ```bash
-cargo install --git https://github.com/encody/near-flow cargo-near-flow
+cargo install cargo-near-flow
 ```
+
+`cargo-near-flow` and `near-flow` must have the same 0.x version: a `flow-gas.lock` written by
+one is read by the other.
 
 ### Write a flow
 
@@ -169,6 +171,7 @@ with end-to-end tests in
 
 ## Documentation
 
+- [API reference](https://docs.rs/near-flow) on docs.rs
 - [Guide](docs/guide.md): the full API, and the rules and limitations
 - [Gas](docs/gas.md): budgets, profiling and gas settings
 - [Upgrades](docs/upgrades.md): draining flows and schema versions

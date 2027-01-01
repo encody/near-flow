@@ -11,7 +11,7 @@ made of ([gas.md](gas.md#reading-a-budget)). See
 
 ```toml
 [dev-dependencies]
-near-flow = { git = "https://github.com/encody/near-flow", features = ["tester"] }
+near-flow = { version = "0.1", features = ["tester"] }
 ```
 
 `FlowTester` reverts the contract struct when a step panics or step 0 returns `Err`, but not
