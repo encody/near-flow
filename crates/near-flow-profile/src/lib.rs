@@ -7,6 +7,9 @@
 //!   profile`, it turns the receipts of contracts built with near-flow's
 //!   `profile` feature into [`Observation`]s.
 
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -28,11 +31,14 @@ pub const DEFAULT_MIN_MARGIN: u64 = 250_000_000_000;
 /// `min` gas, so small receipts get real slack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Margin {
+    /// The share of the observation added, in percent.
     pub percent: u64,
+    /// The least gas added.
     pub min: u64,
 }
 
 impl Margin {
+    /// The bound for a worst observation of `gas`.
     pub fn bound(&self, gas: u64) -> u64 {
         let scaled = (u128::from(gas) * u128::from(self.percent)).div_ceil(100);
         let extra = u64::try_from(scaled).unwrap_or(u64::MAX).max(self.min);
@@ -68,6 +74,7 @@ pub fn layout_hex(layout: u64) -> String {
 /// Per-step gas bounds of one contract crate, in gas units.
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct Lockfile {
+    /// The format version, [`VERSION`] when written.
     pub version: u32,
     /// The size of the profiled Wasm, in bytes. Contract loading is charged
     /// per byte, so a release build larger than this can exceed the bounds.
@@ -82,18 +89,22 @@ pub struct Lockfile {
     /// gives it, for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustc_version: Option<String>,
-    /// The contract-wide receipts every flow can create: `__flow_note`,
-    /// `__flow_reject` and `__flow_wrap`.
+    /// The bound for `__flow_note`, a contract-wide receipt every flow can
+    /// create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<u64>,
+    /// The bound for `__flow_reject`, likewise contract-wide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject: Option<u64>,
+    /// The bound for `__flow_wrap`, likewise contract-wide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrap: Option<u64>,
+    /// Each flow's bounds, by the flow's name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub flows: BTreeMap<String, FlowGas>,
 }
 
+/// One flow's bounds in a [`Lockfile`].
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct FlowGas {
     /// Keyed by step number; step 0 is the entry receipt.
@@ -134,10 +145,11 @@ pub struct StepGas {
     /// A call this step's receipt forwards to, with every receipt it causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<u64>,
+    /// The `forward` call is built with near-sdk's builder, like `prebuilt`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_prebuilt: bool,
     /// Per awaited call, the depth its `.reserve_depth::<N>()` reserves: how
-    /// many times it may come back to its own call site, nested (ADR 0010).
+    /// many times it may come back to its own call site, nested ([ADR 0010](https://github.com/encody/near-flow/blob/main/docs/adr/0010-calls-that-come-back.md)).
     /// Empty when no call reserves one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depths: Vec<u32>,
@@ -216,6 +228,7 @@ mod bounds {
     }
 }
 
+/// Why [`Lockfile::parse`] couldn't read a lockfile.
 #[derive(Debug)]
 pub struct ParseError {
     message: String,
@@ -242,13 +255,16 @@ impl std::error::Error for ParseError {}
 /// What [`Lockfile::load`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
+    /// There is no lockfile.
     Missing,
     /// A lockfile of an older format version, which profiling replaces.
     Replaced,
+    /// A lockfile of the current format.
     Current(Lockfile),
 }
 
 impl Loaded {
+    /// The lockfile, if a current one was found.
     pub fn lockfile(self) -> Option<Lockfile> {
         match self {
             Loaded::Current(lock) => Some(lock),
@@ -262,10 +278,12 @@ const HEADER: &str =
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.\n\n";
 
 impl Lockfile {
+    /// An empty lockfile of the current format.
     pub fn new() -> Self {
         Lockfile { version: VERSION, ..Lockfile::default() }
     }
 
+    /// Reads a lockfile from its text.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         let error = |message: String, other_version: bool| ParseError { message, other_version };
         let full = match toml::from_str::<Lockfile>(text) {
@@ -313,11 +331,13 @@ impl Lockfile {
         }
     }
 
+    /// The lockfile's text, with its header comment.
     pub fn render(&self) -> String {
         let body = toml::to_string(self).expect("near-flow-profile: lockfile serializes");
         format!("{HEADER}{body}")
     }
 
+    /// The bounds of step `step` of `flow`, if it has any.
     pub fn step(&self, flow: &str, step: u16) -> Option<&StepGas> {
         self.flows.get(flow)?.steps.get(&step.to_string())
     }
@@ -532,7 +552,7 @@ impl Lockfile {
     }
 }
 
-/// Awaited calls whose recursion the tests contradict (ADR 0010): one that
+/// Awaited calls whose recursion the tests contradict ([ADR 0010](https://github.com/encody/near-flow/blob/main/docs/adr/0010-calls-that-come-back.md)): one that
 /// came back to its own call site deeper than the depth it reserves, and
 /// one that reserves a depth no test made it use. Profiling again can't fix
 /// either: the code or the tests have to change.
@@ -564,6 +584,7 @@ pub fn depth_problems(observations: &[Observation]) -> Vec<String> {
 /// A gas setting below the gas its item used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BelowUsage {
+    /// What to tell the developer.
     pub message: String,
     /// Every run's setting was an `exact_gas`: exact means "whatever was
     /// profiled", so this is a warning only, the developer's call
@@ -732,9 +753,13 @@ fn worst(observations: &[Observation]) -> BTreeMap<Key, Worst> {
 pub struct Observation {
     /// The contract crate's package name.
     pub package: String,
+    /// The flow's name.
     pub flow: String,
+    /// The step's number; 0 is the entry receipt.
     pub step: u16,
+    /// What was measured.
     pub measured: Measured,
+    /// The gas used.
     pub gas: u64,
     /// The step's layout hash (on [`Measured::Receipt`] only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,23 +794,33 @@ fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
+/// What an [`Observation`] measured.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Measured {
+    /// The step's own receipt.
     Receipt,
+    /// The flow's finalize receipt.
     Finalize,
+    /// An awaited call, with every receipt it causes.
     Call {
+        /// Its position among the step's awaited calls.
         index: usize,
     },
+    /// A detached call, with every receipt it causes.
     Detached {
+        /// Its position among the step's detached calls.
         index: usize,
     },
+    /// The call the step forwards to, with every receipt it causes.
     Forward,
     /// The deployed Wasm's size in bytes (in `gas`).
     Code,
-    /// The contract-wide receipts, any flow's (`flow` is empty).
+    /// A `__flow_note` receipt, any flow's (`flow` is empty).
     Note,
+    /// A `__flow_reject` receipt, any flow's (`flow` is empty).
     Reject,
+    /// A `__flow_wrap` receipt, any flow's (`flow` is empty).
     Wrap,
 }
 
@@ -793,19 +828,25 @@ pub enum Measured {
 /// [<key>=<value>]...`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
+    /// The contract crate's package name.
     pub package: String,
+    /// The flow's name (empty for the contract-wide receipts).
     pub flow: String,
+    /// What the line reports.
     pub kind: TagKind,
+    /// The step's number.
     pub step: u16,
     fields: HashMap<String, String>,
 }
 
+/// What a [`Tag`] line reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagKind {
     /// The entry receipt began: `layout`.
     Entry,
     /// A resume receipt began: `layout`.
     Resume,
+    /// The finalize receipt began.
     Finalize,
     /// What a step's receipt created, in order: `detached` calls, then either
     /// `calls` awaited calls (resuming into step `next`) or a `forward`ed
@@ -815,12 +856,16 @@ pub enum TagKind {
     /// `detached_settings`, `forward_setting` (0: nothing), and which are
     /// exact settings, `call_exact`, `detached_exact` (indices), `forward_exact`.
     Schedule,
+    /// A `__flow_note` receipt began.
     Note,
+    /// A `__flow_reject` receipt began.
     Reject,
+    /// A `__flow_wrap` receipt began.
     Wrap,
 }
 
 impl Tag {
+    /// Reads a tag line, or `None` if `line` isn't one.
     pub fn parse(line: &str) -> Option<Tag> {
         let mut parts = line.strip_prefix(TAG_PREFIX)?.split(' ');
         let package = parts.next()?.to_owned();
@@ -863,10 +908,13 @@ fn setting(value: u64, exact: bool) -> Option<u64> {
 /// One receipt's execution outcome, as far as profiling needs it.
 #[derive(Clone, Debug)]
 pub struct Receipt {
+    /// The receipt's id.
     pub id: String,
+    /// The lines it logged.
     pub logs: Vec<String>,
     /// Receipts this one created, in creation order.
     pub children: Vec<String>,
+    /// The gas it burnt.
     pub gas_burnt: u64,
     /// Its gas profile's total: what it spent from its prepaid gas, without
     /// its own execution fee, which its creator prepaid.

@@ -6,6 +6,8 @@
 //! fees. near-flow records a [`budget::Budget`] in native builds, and
 //! `cargo near-flow budget` reads it.
 
+#![warn(missing_docs)]
+
 /// A flow's budget breakdown, as near-flow records it in native builds
 /// (`near_flow::budget`) and `cargo near-flow budget` reads it.
 pub mod budget;

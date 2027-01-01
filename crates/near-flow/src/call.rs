@@ -43,7 +43,10 @@ impl std::error::Error for Reverted {}
 pub enum Unreadable {
     /// The bytes did not decode as the expected type. Only their length is
     /// kept: the result itself is in the callee's execution outcome.
-    Undecodable { len: usize },
+    Undecodable {
+        /// The result's length in bytes.
+        len: usize,
+    },
     /// The result exceeded its length cap (16 KiB by default); the payload length is
     /// given.
     TooLong(usize),
@@ -100,6 +103,7 @@ pub struct Raw;
 
 /// Decoding of a call result with format `F`.
 pub trait DecodeWith<F>: Sized {
+    /// Decodes a call's result, or gives back the bytes that didn't decode.
     fn decode_result(bytes: Vec<u8>) -> Result<Self, Vec<u8>>;
 }
 
@@ -254,7 +258,7 @@ impl<R, F> Call<R, F, Configurable> {
 
     /// Sets the NEP-264 weight for unused gas (near-sdk's
     /// `with_unused_gas_weight`). A flow passing unused gas down to a call
-    /// with [`Call::reserve_depth`] sets it to 0 (ADR 0010).
+    /// with [`Call::reserve_depth`] sets it to 0 ([ADR 0010](https://github.com/encody/near-flow/blob/main/docs/adr/0010-calls-that-come-back.md)).
     pub fn gas_weight(mut self, weight: u64) -> Self {
         self.config().gas_weight = weight;
         self
@@ -265,7 +269,7 @@ impl<R, F> Call<R, F, Configurable> {
     /// near-flow profile` records the larger of the floors and the gas the
     /// call used. Floors add up, and an [`Call::exact_gas`] wins over them. Any
     /// expression, set anywhere before the call is awaited, forwarded or
-    /// detached (ADR 0007). In an unprofiled flow, its static gas.
+    /// detached ([ADR 0007](https://github.com/encody/near-flow/blob/main/docs/adr/0007-gas-settings-are-profiled.md)). In an unprofiled flow, its static gas.
     pub fn reserve_gas(mut self, gas: Gas) -> Self {
         self.config().reserve = self.config().reserve.saturating_add(gas);
         self
@@ -285,7 +289,7 @@ impl<R, F> Call<R, F, Configurable> {
     /// each other, or a callee that calls back. The flow's budget holds
     /// `N + 1` levels of the recursion, so a transaction that attaches it
     /// can go `N` levels deep; its entry demands only a minimum without
-    /// them (ADR 0010).
+    /// them ([ADR 0010](https://github.com/encody/near-flow/blob/main/docs/adr/0010-calls-that-come-back.md)).
     ///
     /// This sizes gas; it doesn't end a recursion. The flow's own base case
     /// does that. Deeper than `N`, a level runs on whatever gas reaches it,
@@ -651,11 +655,28 @@ pub struct JoinAll<A, const N: usize> {
 /// turbofish (`join_all::<5, _>(..)`): the macro plans the budget before the
 /// compiler infers types, so it reads `N` from there.
 ///
-/// ```ignore
+/// ```
+/// # use near_flow::prelude::*;
+/// # use near_sdk::{json_types::U128, near, AccountId, PanicOnDefault};
+/// # #[near_flow::ext(ext_ft)]
+/// # pub trait FungibleToken {
+/// #     fn ft_balance_of(&self, account_id: AccountId) -> U128;
+/// # }
+/// # #[near(contract_state)]
+/// # #[derive(PanicOnDefault)]
+/// # pub struct C {}
+/// # #[near_flow::flow(unprofiled)]
+/// # #[near]
+/// # impl C {
+/// # pub async fn read(&mut self, ft: AccountId, accounts: BoundedVec<AccountId, 5>) {
 /// let reads = join_all::<5, _>(
 ///     accounts.map(|a| ext_ft::ext_awaitable(ft.clone()).ft_balance_of(a)),
 /// )
 /// .await;
+/// # let _ = reads;
+/// # }
+/// # }
+/// # fn main() {}
 /// ```
 pub fn join_all<const N: usize, A: Awaitable>(calls: crate::BoundedVec<A, N>) -> JoinAll<A, N> {
     const { assert!(N * A::CALLS <= 128, "near-flow: `join_all` can wait for at most 128 receipts") };

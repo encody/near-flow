@@ -55,7 +55,7 @@ jobs:
           cargo test -p borsh-bounded --features schemars
           cargo check -p borsh-bounded --no-default-features --target wasm32-unknown-unknown
       # Every feature, so that docs behind one (`record`, `FlowTester`) are
-      # checked too: each published crate's docs.rs features are among them.
+      # checked too. The docs-rs job checks each crate on its own.
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --exclude near-flow-sandbox-tests
         env:
@@ -82,6 +82,32 @@ jobs:
         run: >
           RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --release --target wasm32-unknown-unknown
           --target-dir target/ci-wasm $EXAMPLES
+
+  docs-rs:
+    name: docs, as docs.rs builds them
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      # docs.rs documents each crate on its own, with nightly and only the
+      # features in its `[package.metadata.docs.rs]`, and sets `cfg(docsrs)`
+      # for that crate alone: near-sdk, a dependency, then refuses a native
+      # build unless those features turn one of its own on. In the workspace,
+      # other crates' dev-dependencies turn it on, so the Docs step can't see
+      # this.
+      # Every publishable package with a library, and its docs.rs features.
+      - name: Docs of each published library
+        run: |
+          cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
+            | select(.publish != [] and any(.targets[].kind[]; . == "lib" or . == "proc-macro"))
+            | "\(.name) \(.metadata.docs.rs.features // [] | join(","))"' |
+          while read -r crate features; do
+            echo "$crate: [$features]"
+            cargo +nightly rustdoc -p "$crate" --lib ${features:+--features "$features"} -Zrustdoc-map </dev/null
+          done
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   profile:
     name: sandbox tests, gas lockfiles

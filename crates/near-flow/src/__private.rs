@@ -485,8 +485,11 @@ pub enum FlowOutcome {
 /// The raw result of one awaited call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RawResult {
+    /// The call succeeded and returned these bytes.
     Successful(Vec<u8>),
+    /// The call failed.
     Failed,
+    /// The call's result was longer than its cap; this is its length.
     TooLong(usize),
 }
 

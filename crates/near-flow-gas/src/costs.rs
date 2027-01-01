@@ -7,45 +7,65 @@ pub fn tgas(gas: u64) -> String {
 /// The protocol's fees and host costs near-flow pays, as of protocol version
 /// 88. `cargo near-flow profile` fails when the sandbox charges others.
 pub mod fees {
+    /// A teragas, 10¹² gas.
     pub const TGAS: u64 = 1_000_000_000_000;
     /// The protocol's `max_total_prepaid_gas` (1 Pgas since protocol
     /// version 83).
     pub const MAX_PREPAID_GAS: u64 = 1000 * TGAS;
     /// An action receipt: sending it (either way) and its execution, each.
     pub const ACTION_RECEIPT: u64 = 108_059_500_000;
-    /// A function call: sending it (either way) and its execution.
+    /// Sending a function call (either way).
     pub const FUNCTION_CALL_SEND: u64 = 200_000_000_000;
+    /// A function call's execution.
     pub const FUNCTION_CALL_EXEC: u64 = 780_000_000_000;
-    /// Per byte of a function call's method name and arguments: sending it to
-    /// the creator's own account, to another, and its execution.
+    /// Per byte of a function call's method name and arguments, sent to the
+    /// creator's own account.
     pub const FUNCTION_CALL_BYTE_SEND_SIR: u64 = 2_235_934;
+    /// Per byte of a function call's method name and arguments, sent to
+    /// another account.
     pub const FUNCTION_CALL_BYTE_SEND: u64 = 47_683_715;
+    /// Per byte of a function call's method name and arguments, executed.
     pub const FUNCTION_CALL_BYTE_EXEC: u64 = 2_235_934;
     /// A data dependency (`.then`): sending its data receipt and its
     /// execution, each.
     pub const DATA_RECEIPT: u64 = 36_486_732_312;
     /// Per byte of a result returned to a receipt on another account: its
-    /// data receipt's send and execution fees, which the callee pays.
+    /// data receipt's send fee, which the callee pays.
     pub const DATA_RECEIPT_BYTE_SEND: u64 = 47_683_715;
+    /// Per byte of a result returned to a receipt on another account: its
+    /// data receipt's execution fee, which the callee pays.
     pub const DATA_RECEIPT_BYTE_EXEC: u64 = 17_212_011;
+    /// Per byte of a returned result: both of its data receipt's fees.
     pub const DATA_RECEIPT_BYTE: u64 = DATA_RECEIPT_BYTE_SEND + DATA_RECEIPT_BYTE_EXEC;
 
-    /// Host costs around the contract's state.
+    // Host costs around the contract's state.
+    /// A storage read's base cost.
     pub const STORAGE_READ_BASE: u64 = 56_356_845_749;
+    /// A storage read, per byte of its key.
     pub const STORAGE_READ_KEY_BYTE: u64 = 30_952_533;
+    /// A storage read, per byte of the value read.
     pub const STORAGE_READ_VALUE_BYTE: u64 = 5_611_004;
+    /// A storage write, per byte of the value written.
     pub const STORAGE_WRITE_VALUE_BYTE: u64 = 31_018_539;
+    /// A storage write, per byte of the value it replaces.
     pub const STORAGE_WRITE_EVICTED_BYTE: u64 = 32_117_307;
+    /// Reading a byte from a register.
     pub const READ_REGISTER_BYTE: u64 = 98_562;
+    /// Writing a byte to a register.
     pub const WRITE_REGISTER_BYTE: u64 = 3_801_564;
+    /// Reading a byte of the contract's memory.
     pub const READ_MEMORY_BYTE: u64 = 3_801_333;
+    /// Writing a byte of the contract's memory.
     pub const WRITE_MEMORY_BYTE: u64 = 2_723_772;
-    /// Logging a byte, or panicking with it: its UTF-8 check and the log.
+    /// Logging a byte, or panicking with it: the log's part of it
+    /// ([`UTF8_DECODING_BYTE`] is the check).
     pub const LOG_BYTE: u64 = 13_198_791;
+    /// Checking a byte of a log or panic message as UTF-8.
     pub const UTF8_DECODING_BYTE: u64 = 291_580_479;
     /// Loading the contract's Wasm, which every receipt that runs its code
-    /// pays: a base and per byte of the code.
+    /// pays: the base cost.
     pub const CONTRACT_LOADING_BASE: u64 = 35_445_963;
+    /// Loading the contract's Wasm, per byte of the code.
     pub const CONTRACT_LOADING_BYTE: u64 = 1_089_295;
     /// The protocol's `max_contract_size`, 4 MiB.
     pub const MAX_CONTRACT_SIZE: u64 = 4 * 1024 * 1024;
@@ -71,7 +91,7 @@ pub mod fees {
     pub const RETURN: u64 = 60_000_000_000;
 }
 
-/// Gas per byte of what the budget charges by size (ADR 0002, C): each size
+/// Gas per byte of what the budget charges by size ([ADR 0002](https://github.com/encody/near-flow/blob/main/docs/adr/0002-gas-never-underestimates.md), C): each size
 /// at its type's bound (`MaxBorshSize`, `MaxJsonLen`), or at its cap when the
 /// type has none, times one of these prices.
 ///
@@ -111,36 +131,43 @@ pub mod prices {
     /// `BTreeSet<u16>` 162. Every shape measured encodes for less than it
     /// decodes.
     pub const BORSH_ENCODE_BYTE: u64 = calibrated(183_000_000);
-    /// Copying a byte of a continuation's local into or out of its blob, and
-    /// a string byte of a continuation (its trace id, labels and notes)
-    /// encoded or decoded: measured 1.6 and 11 Mgas.
+    /// Copying a byte of a continuation's local into or out of its blob:
+    /// measured 1.6 Mgas.
     pub const BLOB_BYTE: u64 = calibrated(1_600_000);
+    /// Encoding or decoding a string byte of a continuation (its trace id,
+    /// labels and notes): measured 11 Mgas.
     pub const TEXT_BYTE: u64 = calibrated(11_000_000);
 
-    /// Sending a byte of a function call's arguments: reading it from memory,
-    /// its send fee (to the contract itself, or another account) and the
-    /// execution fee the sender prepays.
+    /// Sending a byte of a function call's arguments to the contract itself:
+    /// reading it from memory, its send fee and the execution fee the sender
+    /// prepays.
     pub const SEND_BYTE: u64 = READ_MEMORY_BYTE + FUNCTION_CALL_BYTE_SEND_SIR + FUNCTION_CALL_BYTE_EXEC;
+    /// [`SEND_BYTE`], to another account.
     pub const CALL_SEND_BYTE: u64 = READ_MEMORY_BYTE + FUNCTION_CALL_BYTE_SEND + FUNCTION_CALL_BYTE_EXEC;
     /// A byte of a result returned to the flow: the callee's data receipt
     /// fees.
     pub const RESULT_SEND_BYTE: u64 = DATA_RECEIPT_BYTE;
 
-    /// A call argument byte: encoded once and sent to another account.
+    /// A JSON call argument byte: encoded once and sent to another account.
     pub const JSON_ARG_BYTE: u64 = JSON_ENCODE_BYTE + CALL_SEND_BYTE;
+    /// A Borsh call argument byte: encoded once and sent to another account.
     pub const BORSH_ARG_BYTE: u64 = BORSH_ENCODE_BYTE + CALL_SEND_BYTE;
     /// A byte of a local carried across an `.await`: encoded into its blob and
-    /// sent by the step awaiting; copied out and decoded by the resume.
+    /// sent by the step awaiting.
     pub const CARRIED_SEND_BYTE: u64 = BORSH_ENCODE_BYTE + BLOB_BYTE + SEND_BYTE;
+    /// A byte of a local carried across an `.await`: copied out of its blob
+    /// and decoded by the resume.
     pub const CARRIED_RECV_BYTE: u64 = BLOB_BYTE + BORSH_DECODE_BYTE;
-    /// A byte of a continuation's text, sent and received.
+    /// A byte of a continuation's text, sent.
     pub const TEXT_SEND_BYTE: u64 = TEXT_BYTE + SEND_BYTE;
+    /// A byte of a continuation's text, received.
     pub const TEXT_RECV_BYTE: u64 = TEXT_BYTE;
-    /// Host costs per byte of reading the contract's `STATE` (storage into a
-    /// register, into memory) and writing it (from memory, plus the value it
-    /// replaces into a register).
+    /// Host costs per byte of reading the contract's `STATE`: from storage
+    /// into a register, then into memory.
     pub const STATE_READ_BYTE: u64 =
         STORAGE_READ_VALUE_BYTE + WRITE_REGISTER_BYTE + READ_REGISTER_BYTE + WRITE_MEMORY_BYTE;
+    /// Host costs per byte of writing the contract's `STATE`: from memory,
+    /// plus the value it replaces into a register.
     pub const STATE_WRITE_BYTE: u64 =
         READ_MEMORY_BYTE + STORAGE_WRITE_VALUE_BYTE + STORAGE_WRITE_EVICTED_BYTE + WRITE_REGISTER_BYTE;
     /// Reading only `STATE`'s length: the value into a register.
@@ -157,10 +184,11 @@ pub mod prices {
         + READ_MEMORY_BYTE
         + LOG_BYTE
         + UTF8_DECODING_BYTE;
-    /// A byte of the flow's outcome: encoded and returned by the step that
-    /// ends the flow; read, copied out and in, and returned by each receipt
-    /// passing it on.
+    /// A byte of the flow's outcome, encoded and returned by the step that
+    /// ends the flow.
     pub const OUTCOME_SEND_BYTE: u64 = JSON_ENCODE_BYTE + READ_MEMORY_BYTE + DATA_RECEIPT_BYTE;
+    /// A byte of the flow's outcome, read, copied out and in, and returned by
+    /// each receipt passing it on.
     pub const OUTCOME_PASS_BYTE: u64 = WRITE_REGISTER_BYTE
         + READ_REGISTER_BYTE
         + WRITE_MEMORY_BYTE
@@ -210,9 +238,10 @@ pub mod defaults {
         SHARED_CODE + super::fees::CONTRACT_LOADING_BASE + size * super::fees::CONTRACT_LOADING_BYTE
     }
 
-    /// The size caps' defaults, in bytes: a call's result and arguments, and
-    /// a continuation.
+    /// The default cap on a call's result, in bytes.
     pub const MAX_RESULT_LEN: usize = 16 * 1024;
+    /// The default cap on a call's arguments, in bytes.
     pub const MAX_ARGS_LEN: usize = 64 * 1024;
+    /// The default cap on a continuation, in bytes.
     pub const MAX_CONTINUATION_LEN: usize = 16 * 1024;
 }

@@ -24,6 +24,9 @@
 //! - `near-sdk`: [`MaxBorshSize`] and [`MaxJsonLen`] for near-sdk's types,
 //!   and `schemars`, which NEAR's ABI needs.
 
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
@@ -222,7 +225,9 @@ mod near {
 /// A collection longer than its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooLong {
+    /// The collection's length.
     pub len: usize,
+    /// Its capacity.
     pub max: usize,
 }
 
@@ -261,6 +266,7 @@ macro_rules! bounded {
             /// The most items it holds.
             pub const CAPACITY: usize = N;
 
+            /// The collection inside.
             pub fn into_inner(self) -> $inner {
                 self.0
             }
@@ -409,6 +415,7 @@ bounded! {
 }
 
 impl<T, const N: usize> BoundedVec<T, N> {
+    /// An empty vector.
     pub const fn new() -> Self {
         BoundedVec(Vec::new())
     }
@@ -422,6 +429,7 @@ impl<T, const N: usize> BoundedVec<T, N> {
         Ok(())
     }
 
+    /// Removes the last item and returns it, if any.
     pub fn pop(&mut self) -> Option<T> {
         self.0.pop()
     }
@@ -431,6 +439,7 @@ impl<T, const N: usize> BoundedVec<T, N> {
         BoundedVec(items.into_iter().take(N).collect())
     }
 
+    /// The items, to change in place (their number can't change).
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.0
     }
@@ -461,6 +470,7 @@ impl<'a, T, const N: usize> IntoIterator for &'a BoundedVec<T, N> {
 }
 
 impl<const N: usize> BoundedString<N> {
+    /// An empty string.
     pub const fn new() -> Self {
         BoundedString(String::new())
     }
@@ -495,6 +505,7 @@ impl<const N: usize> fmt::Display for BoundedString<N> {
 }
 
 impl<K: Ord, V, const N: usize> BoundedBTreeMap<K, V, N> {
+    /// An empty map.
     pub const fn new() -> Self {
         BoundedBTreeMap(BTreeMap::new())
     }
@@ -508,12 +519,14 @@ impl<K: Ord, V, const N: usize> BoundedBTreeMap<K, V, N> {
         Ok(self.0.insert(key, value))
     }
 
+    /// Removes `key`, returning its value, if it was there.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.0.remove(key)
     }
 }
 
 impl<T: Ord, const N: usize> BoundedBTreeSet<T, N> {
+    /// An empty set.
     pub const fn new() -> Self {
         BoundedBTreeSet(BTreeSet::new())
     }
@@ -527,6 +540,7 @@ impl<T: Ord, const N: usize> BoundedBTreeSet<T, N> {
         Ok(self.0.insert(item))
     }
 
+    /// Removes `item`, returning whether it was there.
     pub fn remove(&mut self, item: &T) -> bool {
         self.0.remove(item)
     }

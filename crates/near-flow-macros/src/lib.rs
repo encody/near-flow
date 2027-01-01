@@ -1,5 +1,7 @@
 //! Procedural macros for `near-flow`. Use them through the `near-flow` crate.
 
+#![warn(missing_docs)]
+
 mod analysis;
 mod call_sites;
 mod ext;
@@ -20,7 +22,7 @@ use proc_macro::TokenStream;
 ///
 /// - `max_result_len = <bytes>`, `max_args_len = <bytes>`,
 ///   `max_continuation_len = <bytes>` (default 16, 64 and 16 KiB): the size
-///   caps (ADR 0002, C). The budget charges each size at its type's bound,
+///   caps ([ADR 0002](https://github.com/encody/near-flow/blob/main/docs/adr/0002-gas-never-underestimates.md), C). The budget charges each size at its type's bound,
 ///   or at its cap when the type has none: a call's result (also the flow's
 ///   own) and arguments (also the flow's parameters), and what an `.await`
 ///   carries with `#[flow(unbounded)]` locals. Each charge is a ceiling: a
@@ -50,7 +52,7 @@ use proc_macro::TokenStream;
 ///   blocks bumps each block whose flows the change affects.
 /// - `trace_labels = <n>`, `trace_notes = <n>` (`u8`s, default 8 and 4): the
 ///   most call labels and notes a continuation carries for traces; they
-///   count towards its size bound (ADR 0003).
+///   count towards its size bound ([ADR 0003](https://github.com/encody/near-flow/blob/main/docs/adr/0003-bounded-carried-locals.md)).
 ///
 /// `schema_version`, `trace_labels` and `trace_notes` are part of each
 /// flow's schema hash, so changing one rejects in-flight continuations the
@@ -58,7 +60,7 @@ use proc_macro::TokenStream;
 /// others only plan gas and sizes, which a continuation carries.
 ///
 /// A flow may carry `#[flow(unprofiled)]` or `#[flow(unprofiled,
-/// min_prepaid_gas = Gas::from_tgas(200))]` (ADR 0007): it needs no `flow-gas.lock` bounds. Its receipts
+/// min_prepaid_gas = Gas::from_tgas(200))]` ([ADR 0007](https://github.com/encody/near-flow/blob/main/docs/adr/0007-gas-settings-are-profiled.md)): it needs no `flow-gas.lock` bounds. Its receipts
 /// get near-flow's defaults (`near_flow_gas::costs::defaults`), its calls the gas their own settings
 /// ask for, and its resume steps share unused gas with the calls, as a
 /// hand-written callback does. Finalizers keep their fixed reservations, so
@@ -70,7 +72,7 @@ use proc_macro::TokenStream;
 /// flow may spend past, not a cap.
 ///
 /// A local carried across an `.await` must have a bounded encoded size
-/// (ADR 0003). `#[flow(unbounded)]` on a parameter or `let` carries it
+/// ([ADR 0003](https://github.com/encody/near-flow/blob/main/docs/adr/0003-bounded-carried-locals.md)). `#[flow(unbounded)]` on a parameter or `let` carries it
 /// without one, at the risk of a continuation over the size cap.
 #[proc_macro_attribute]
 pub fn flow(attr: TokenStream, item: TokenStream) -> TokenStream {
