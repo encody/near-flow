@@ -9,10 +9,13 @@ rust-version.workspace = true
 keywords = ["near", "nep-141", "nep-171", "fungible-token", "nft"]
 categories = ["cryptography::cryptocurrencies"]
 
-# near-sdk compiles only for Wasm, for tests, or with one of its features:
-# near-flow's `tester` turns on `unit-testing`.
+[features]
+# Not for users: lets near-sdk build outside Wasm, for docs.rs,
+# cargo-semver-checks and publish verification (.github/scripts/docs-rs.sh).
+__native = ["near-sdk/non-contract-usage"]
+
 [package.metadata.docs.rs]
-features = ["near-flow/tester"]
+features = ["__native"]
 
 [dependencies]
 near-sdk.workspace = true

@@ -47,10 +47,10 @@ version_group = "near-flow"
 name = "borsh-bounded"
 release = true
 version_group = "borsh-bounded"
-# cargo-semver-checks would enable every feature, and `near-sdk` pulls in
-# near-sdk, which refuses a native build without one of its own features. A
-# feature list can't name a dependency's feature, so the near-sdk impls wait
-# for a feature of borsh-bounded's own that turns it on (#123).
+# cargo-semver-checks would enable every feature, and near-sdk refuses a
+# native build without one of its own. `__native` turns one on, but the
+# published 0.1.0, the baseline, doesn't have it yet; until 0.1.1 is out, the
+# near-sdk impls aren't checked (#126).
 semver_check_features = [["default", "schema"]]
 
 [[package]]
@@ -63,19 +63,15 @@ version_group = "borsh-bounded"
 [[package]]
 name = "near-flow-ext-nep"
 release = true
-publish_features = ["near-flow/tester"]
-# cargo-semver-checks can't use `near-flow/tester`, a dependency's feature,
-# and without it near-sdk won't build natively. Until the crate has a feature
-# of its own for that (#123), its API isn't checked.
+publish_features = ["__native"]
+# Until 0.1.1, which has `__native`, is its baseline (#126).
 semver_check = false
 
 [[package]]
 name = "near-flow-ext-mpc-signer"
 release = true
-publish_features = ["near-flow/tester"]
-# cargo-semver-checks can't use `near-flow/tester`, a dependency's feature,
-# and without it near-sdk won't build natively. Until the crate has a feature
-# of its own for that (#123), its API isn't checked.
+publish_features = ["__native"]
+# Until 0.1.1, which has `__native`, is its baseline (#126).
 semver_check = false
 
 [changelog]
