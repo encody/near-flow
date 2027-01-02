@@ -3,7 +3,7 @@
 //! (`serde_derive_internals`).
 
 use proc_macro2::{Span, TokenStream};
-use quote::{quote, ToTokens};
+use quote::{ToTokens, quote};
 use serde_derive_internals::ast::{Container, Data, Field, Style};
 use serde_derive_internals::attr::TagType;
 use serde_derive_internals::{Ctxt, Derive};

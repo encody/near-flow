@@ -22,7 +22,7 @@
 use near_flow::prelude::*;
 use near_flow_ext_nep::ft::ext_ft_core as ext_ft;
 use near_sdk::json_types::U128;
-use near_sdk::{near, AccountId, PanicOnDefault};
+use near_sdk::{AccountId, PanicOnDefault, near};
 
 /// The most tokens one call reads.
 pub const MAX_TOKENS: usize = 16;

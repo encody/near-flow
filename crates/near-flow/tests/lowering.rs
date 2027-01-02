@@ -3,12 +3,12 @@
 // These contracts have no `flow-gas.lock`, so every flow warns of its gaps.
 #![allow(deprecated)]
 
-use near_flow::prelude::*;
 use near_flow::Unreadable;
+use near_flow::prelude::*;
 use near_flow::{FlowTester, RunOutcome};
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
+use near_sdk::{AccountId, Gas, PanicOnDefault, near, testing_env};
 
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
@@ -327,10 +327,12 @@ fn svc() -> AccountId {
 }
 
 fn tester() -> FlowTester<Lab> {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("lab.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("lab.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .build()
+    );
     FlowTester::new(Lab::new())
 }
 
@@ -727,11 +729,13 @@ fn a_step_gas_setting_outside_flow_code_does_nothing() {
 }
 
 fn lab_with_prepaid(gas: u64) -> FlowTester<Lab> {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("lab.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(near_sdk::Gas::from_gas(gas))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("lab.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .prepaid_gas(near_sdk::Gas::from_gas(gas))
+            .build()
+    );
     FlowTester::new(Lab::new())
 }
 
@@ -772,11 +776,13 @@ fn the_budget_covers_reloading_the_state_with_headroom() {
     // a byte, as only the entry loads the state (neither resume uses
     // `self`), and each of the three receipts reading its 11,200-byte length
     // at 9.4 Mgas a byte.
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("lab.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(near_sdk::Gas::from_tgas(20))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("lab.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .prepaid_gas(near_sdk::Gas::from_tgas(20))
+            .build()
+    );
     let mut t = FlowTester::new(Lab::new());
     near_sdk::env::storage_write(b"STATE", &[0; 11_200]);
     t.start(|c| c.sum_two(svc()));
@@ -802,11 +808,13 @@ fn a_gas_setting_in_a_helper_applies() {
 }
 
 fn at_block(height: u64) {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("lab.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .block_height(height)
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("lab.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .block_height(height)
+            .build()
+    );
 }
 
 #[test]

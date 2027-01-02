@@ -18,12 +18,12 @@
 use std::collections::{BTreeSet, HashSet};
 
 use proc_macro2::{Ident, Span, TokenStream};
-use quote::{format_ident, quote, quote_spanned, ToTokens};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
 
 use crate::analysis::{
-    cond_bindings, contains_await, hoist_stmt, live_before, pattern_bindings, Binding, LoopTarget, Rewriter,
+    Binding, LoopTarget, Rewriter, cond_bindings, contains_await, hoist_stmt, live_before, pattern_bindings,
 };
 use crate::call_sites::CallSite;
 use crate::gas::Count;
@@ -460,10 +460,10 @@ impl<'a> Lowerer<'a> {
         if let Stmt::Local(local) = &stmt {
             let bs = pattern_bindings(&local.pat);
             let ids = self.declare_all(&bs, scope);
-            if let (Pat::Ident(_), Some(init)) = (&local.pat, &local.init) {
-                if is_join(&init.expr) {
-                    ids.iter().for_each(|&id| self.vars[id].join = true);
-                }
+            if let (Pat::Ident(_), Some(init)) = (&local.pat, &local.init)
+                && is_join(&init.expr)
+            {
+                ids.iter().for_each(|&id| self.vars[id].join = true);
             }
             out.extend(self.binds(&ids));
         }
@@ -954,8 +954,7 @@ const BOUND_SYNTAX: &str = "near-flow: a loop containing `.await` needs a bound 
 pub(crate) const ZERO_LOOP_BOUND: &str = "near-flow: a loop with a `#[max_iterations]` bound of 0 never runs";
 pub(crate) const ZERO_JOIN_BOUND: &str = "near-flow: a `join_all` with a bound of 0 joins no calls";
 
-const NO_VALUE: &str =
-    "near-flow: a loop with `#[max_iterations]` has no value, since it may stop at its bound; \
+const NO_VALUE: &str = "near-flow: a loop with `#[max_iterations]` has no value, since it may stop at its bound; \
      assign the result to a variable declared before the loop, then `break`";
 
 /// Removes `#[max_iterations(N)]` from `attrs`.

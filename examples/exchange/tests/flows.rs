@@ -3,7 +3,7 @@ use near_flow_example_exchange::Exchange;
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{testing_env, AccountId, NearToken};
+use near_sdk::{AccountId, NearToken, testing_env};
 
 fn acc(s: &str) -> AccountId {
     s.parse().unwrap()
@@ -24,12 +24,14 @@ fn other_token() -> AccountId {
 
 /// Sets the mocked context: `caller` calls the exchange.
 fn as_caller(caller: &AccountId) {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id(exchange())
-        .predecessor_account_id(caller.clone())
-        .signer_account_id(caller.clone())
-        .attached_deposit(NearToken::from_yoctonear(0))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id(exchange())
+            .predecessor_account_id(caller.clone())
+            .signer_account_id(caller.clone())
+            .attached_deposit(NearToken::from_yoctonear(0))
+            .build()
+    );
 }
 
 fn setup(balance: u128) -> FlowTester<Exchange> {

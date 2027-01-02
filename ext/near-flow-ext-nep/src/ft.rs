@@ -4,7 +4,7 @@
 
 use near_flow::{BoundedString, MaxBorshSize, MaxJsonLen};
 use near_sdk::json_types::U128;
-use near_sdk::{near, AccountId, PromiseOrValue};
+use near_sdk::{AccountId, PromiseOrValue, near};
 
 use crate::limits::{HASH_LEN, ICON_LEN, SHORT_LEN, URL_LEN};
 pub use crate::{Memo, Msg};

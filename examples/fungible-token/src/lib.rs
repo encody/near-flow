@@ -24,12 +24,12 @@
 //! receiver that runs out of gas reverts, and the sender is refunded.
 
 use near_flow::prelude::*;
-use near_flow_ext_nep::ft::{ext_ft_receiver, FungibleTokenMetadata, Memo, Msg};
+use near_flow_ext_nep::ft::{FungibleTokenMetadata, Memo, Msg, ext_ft_receiver};
 use near_flow_ext_nep::storage::{StorageBalance, StorageBalanceBounds};
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::store::LookupMap;
-use near_sdk::{assert_one_yocto, env, near, require, AccountId, NearToken, PanicOnDefault, Promise};
+use near_sdk::{AccountId, NearToken, PanicOnDefault, Promise, assert_one_yocto, env, near, require};
 
 #[near(contract_state)]
 #[derive(PanicOnDefault)]

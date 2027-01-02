@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 use borsh_bounded::MaxBorshSize;
-use near_sdk::{env, GasWeight, NearToken, Promise, PromiseError, PromiseOrValue};
+use near_sdk::{GasWeight, NearToken, Promise, PromiseError, PromiseOrValue, env};
 
 pub use borsh;
 pub use near_sdk;
@@ -1004,11 +1004,7 @@ impl FlowMeta {
     /// static gas covers the rest of its path; an unprofiled one's covers
     /// only the defaults, so it shares unused gas with the calls (ADR 0007).
     pub fn resume_weight(&self) -> u64 {
-        if self.unprofiled {
-            config::UNPROFILED_RESUME_WEIGHT
-        } else {
-            config::RESUME_WEIGHT
-        }
+        if self.unprofiled { config::UNPROFILED_RESUME_WEIGHT } else { config::RESUME_WEIGHT }
     }
 
     /// The schema a continuation into `step` carries: the step's code hash,
@@ -1345,11 +1341,7 @@ fn tester_active() -> bool {
 }
 
 fn current_trace() -> String {
-    if TRACE {
-        CURRENT_TRACE.with(|t| t.borrow().clone())
-    } else {
-        String::new()
-    }
+    if TRACE { CURRENT_TRACE.with(|t| t.borrow().clone()) } else { String::new() }
 }
 
 const NEXT_FLOW_KEY: &[u8] = b"__nf:next_flow";
@@ -1580,11 +1572,7 @@ fn log_ended_step() {
 }
 
 pub const fn gas_max(a: u64, b: u64) -> u64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
+    if a > b { a } else { b }
 }
 
 /// The current receipt's input length, read into a register only: in the
@@ -1806,11 +1794,7 @@ fn trace_note(line: impl FnOnce() -> String) {
 /// The prefix of a line about a flow: its trace id, or without the `trace`
 /// feature its flow id.
 fn flow_prefix(meta: &FlowMeta, trace: &str, flow: u64) -> String {
-    if TRACE {
-        prefix(meta, trace)
-    } else {
-        format!("near-flow: {} {flow}: ", meta.name)
-    }
+    if TRACE { prefix(meta, trace) } else { format!("near-flow: {} {flow}: ", meta.name) }
 }
 
 /// Schedules `__flow_note` for notes still pending as the flow ends.
@@ -1862,11 +1846,7 @@ const PLANNED_TGAS: &str = "????.? Tgas";
 
 /// A receipt's prepaid gas as its trace line shows it.
 fn traced_prepaid() -> String {
-    if PROFILE {
-        PLANNED_TGAS.to_owned()
-    } else {
-        tgas(env::prepaid_gas().as_gas())
-    }
+    if PROFILE { PLANNED_TGAS.to_owned() } else { tgas(env::prepaid_gas().as_gas()) }
 }
 
 /// Reports a resume receipt whose own code came close to the room its
@@ -1991,7 +1971,7 @@ fn schedule_step(
         calls.iter().enumerate().map(|(i, p)| meta.depth_weight(&next, i, p, passing.minimum)).collect();
     let passes = !meta.unprofiled && (passing.ahead > 0 || weights.iter().any(|&w| w > 0));
     if passes {
-        calls.iter_mut().zip(&weights).filter(|(_, &w)| w == 0).for_each(|(p, _)| p.passing_by());
+        calls.iter_mut().zip(&weights).filter(|&(_, &w)| w == 0).for_each(|(p, _)| p.passing_by());
     }
     // A call that reserves a depth has no static gas: its plan is the
     // weight.

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use near_sdk::json_types::U128;
-use near_sdk::{env, near, require, AccountId, Gas, NearToken, PanicOnDefault, Promise};
+use near_sdk::{AccountId, Gas, NearToken, PanicOnDefault, Promise, env, near, require};
 
 #[near(contract_state)]
 #[derive(PanicOnDefault)]

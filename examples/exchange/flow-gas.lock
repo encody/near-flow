@@ -2,60 +2,60 @@
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.
 
 version = 6
-code_size = 218175
+code_size = 218140
 cargo_near_version = "cargo-near-near 0.24.0"
 rustc_version = "rustc 1.95.0 (59807616e 2026-04-14)"
-note = 601079019013
-reject = 571660878787
+note = 601040893688
+reject = 571622753462
 
 [flows.audit.steps.0]
 layout = "55afa7d74f130cd7"
-receipt = 1746038407944
+receipt = 1745976860639
 
 [flows.audit.steps.1]
 layout = "9608383c83ce55e9"
-receipt = 1090607465197
-finalize = 694048267882
+receipt = 1090568517116
+finalize = 694010142557
 calls = [493498267906, 482185019005]
 
 [flows.holdings.steps.0]
 layout = "6f369165a080d2fd"
-receipt = 1042146740473
+receipt = 1042106969636
 forward = 490086928196
 
 [flows.holdings_untyped.steps.0]
 layout = "b4a1240acc9d48df"
-receipt = 1692816196354
+receipt = 1692764522121
 
 [flows.holdings_untyped.steps.1]
 layout = "f0ad6af3857a841b"
-receipt = 1067624710385
-finalize = 704520788179
+receipt = 1067586585060
+finalize = 704482662854
 calls = [493498267906]
 prebuilt = [0]
 
 [flows.withdraw.steps.0]
 layout = "7e96b5b52a013e7b"
-receipt = 1932894802050
+receipt = 1932847077046
 
 [flows.withdraw.steps.1]
 layout = "b612b6971793671f"
-receipt = 1400124969749
-finalize = 719974266625
+receipt = 1400086844424
+finalize = 719936141300
 calls = [5000000000000]
 
 [flows.withdraw_checked.steps.0]
 layout = "7d7698123df25344"
-receipt = 1748331973157
+receipt = 1748288197382
 
 [flows.withdraw_checked.steps.1]
 layout = "3134b530a3802fb3"
-receipt = 1541023268579
-finalize = 704520788179
+receipt = 1540978505496
+finalize = 704482662854
 calls = [493498267906]
 
 [flows.withdraw_checked.steps.3]
 layout = "7caf349a13239e12"
-receipt = 1269054790907
-finalize = 645735690760
+receipt = 1269016665582
+finalize = 645697565435
 calls = [608229689387]

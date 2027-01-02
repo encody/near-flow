@@ -30,7 +30,7 @@ use near_flow_gas::costs::fees;
 pub use near_flow_gas::costs::fees::{MAX_PREPAID_GAS, TGAS};
 use near_flow_gas::costs::messages::{FINALIZE_ARGS_LEN, MAX_LINE, WRAP_ARGS_LEN};
 use near_flow_gas::costs::prices;
-use near_flow_profile::{layout_hex, FlowGas, Lockfile, StepGas};
+use near_flow_profile::{FlowGas, Lockfile, StepGas, layout_hex};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use syn::Expr;
@@ -39,7 +39,7 @@ use crate::call_sites::CallSite;
 use crate::lower::{Edges, LoopInfo};
 
 use near_flow_gas::costs::defaults::{
-    shared as shared_default, ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, RESUME as RESUME_GAS,
+    ENTRY as ENTRY_GAS, FINALIZE as FINALIZE_GAS, RESUME as RESUME_GAS, shared as shared_default,
 };
 
 /// Method name and argument bytes of the receipts near-flow creates, for
@@ -794,20 +794,12 @@ struct Planner<'a> {
 
 /// Receipt `n`, in messages.
 fn who(n: usize) -> String {
-    if n == 0 {
-        "the entry".to_owned()
-    } else {
-        format!("step {n}")
-    }
+    if n == 0 { "the entry".to_owned() } else { format!("step {n}") }
 }
 
 /// Where a bound came from, in the budget breakdown.
 fn source(profiled: Option<u64>) -> &'static str {
-    if profiled.is_some() {
-        "profiled"
-    } else {
-        "unprofiled"
-    }
+    if profiled.is_some() { "profiled" } else { "unprofiled" }
 }
 
 /// How a call that reserves a depth reads in the budget breakdown: what it
@@ -828,11 +820,7 @@ impl Count {
 
 /// Receipt `n`'s own code, in messages.
 fn receipt_label(n: usize) -> String {
-    if n == 0 {
-        "the entry receipt".to_owned()
-    } else {
-        format!("step {n}'s resume receipt")
-    }
+    if n == 0 { "the entry receipt".to_owned() } else { format!("step {n}'s resume receipt") }
 }
 
 impl<'a> Planner<'a> {
@@ -938,22 +926,22 @@ impl<'a> Planner<'a> {
                 continue;
             }
             seen.push(seg);
-            if let Some(&l) = self.head_of.get(&seg) {
-                if !(iteration_start && seg == start) {
-                    if mode == Mode::Iteration(l) {
-                        continue;
-                    }
-                    if !self.in_body(l, origin) {
-                        region.entered.push(l);
-                    }
-                    stack.push(self.loops[l].exit as usize);
+            if let Some(&l) = self.head_of.get(&seg)
+                && !(iteration_start && seg == start)
+            {
+                if mode == Mode::Iteration(l) {
                     continue;
                 }
+                if !self.in_body(l, origin) {
+                    region.entered.push(l);
+                }
+                stack.push(self.loops[l].exit as usize);
+                continue;
             }
-            if let Mode::Iteration(l) = mode {
-                if seg == self.loops[l].exit as usize {
-                    continue;
-                }
+            if let Mode::Iteration(l) = mode
+                && seg == self.loops[l].exit as usize
+            {
+                continue;
             }
             region.segments.push(seg);
             stack.extend(self.edges[seg].joins.iter().map(|&j| j as usize));
@@ -1600,8 +1588,10 @@ mod tests {
         // The full budget's constants reserve 4 levels of the minimum and 1 Tgas.
         let consts = p.cost_consts(&Names { prefix: "F_" }).to_string();
         assert!(consts.contains("const F_FULL_STEP0"), "{consts}");
-        assert!(consts
-            .contains("(4u64) . saturating_mul (Self :: F_MINIMUM . saturating_add (1000000000000u64))"));
+        assert!(
+            consts
+                .contains("(4u64) . saturating_mul (Self :: F_MINIMUM . saturating_add (1000000000000u64))")
+        );
         assert!(!q.cost_consts(&Names { prefix: "F_" }).to_string().contains("FULL"));
     }
 

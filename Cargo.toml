@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*", "ext/*", "examples/*"]
 # The sandbox tests download a NEAR sandbox node; run them explicitly with
 # `cargo test -p near-flow-sandbox-tests` (see docs/testing.md).
@@ -17,7 +17,7 @@ default-members = [
 ]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/encody/near-flow"
 rust-version = "1.95"

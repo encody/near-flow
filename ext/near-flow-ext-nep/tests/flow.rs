@@ -3,15 +3,15 @@
 // No `flow-gas.lock` here, so every flow warns of its gaps.
 #![allow(deprecated)]
 
-use near_flow::prelude::*;
 use near_flow::FlowTester;
-use near_flow_ext_nep::ft::ext_ft_core;
-use near_flow_ext_nep::mt::{ext_mt_core, Batch};
+use near_flow::prelude::*;
 use near_flow_ext_nep::TokenId;
+use near_flow_ext_nep::ft::ext_ft_core;
+use near_flow_ext_nep::mt::{Batch, ext_mt_core};
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
+use near_sdk::{AccountId, PanicOnDefault, near, testing_env};
 
 #[near(contract_state)]
 #[derive(PanicOnDefault)]

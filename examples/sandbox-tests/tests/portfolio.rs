@@ -6,7 +6,7 @@ mod common;
 
 use common::{call, deploy_new, example_token, ft_register, send};
 use near_kit::{Gas, NearToken};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn holdings_reads_every_token_at_once() -> anyhow::Result<()> {

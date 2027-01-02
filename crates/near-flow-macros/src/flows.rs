@@ -1,15 +1,15 @@
 //! `#[near_flow::flow]`: code generation for one impl block.
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote, quote_spanned, ToTokens};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Pat, ReturnType, Type};
 
 use near_flow_gas::costs::defaults;
 
-use crate::analysis::{check_forbidden, Rewriter};
-use crate::lower::{lower, Param, ZERO_JOIN_BOUND, ZERO_LOOP_BOUND};
+use crate::analysis::{Rewriter, check_forbidden};
+use crate::lower::{Param, ZERO_JOIN_BOUND, ZERO_LOOP_BOUND, lower};
 
 struct Args {
     /// The size caps the budget charges, in bytes.
@@ -256,7 +256,7 @@ fn parse_flow_opts(attrs: &[syn::Attribute]) -> syn::Result<FlowOpts> {
 /// tracks. While profiling, one of an older version is replaced
 /// (`cargo near-flow profile` regenerates it).
 fn load_lockfile() -> syn::Result<(near_flow_profile::Loaded, String)> {
-    use near_flow_profile::{profiling, Loaded, Lockfile};
+    use near_flow_profile::{Loaded, Lockfile, profiling};
     let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") else { return Ok((Loaded::Missing, String::new())) };
     let path = std::path::Path::new(&dir).join(near_flow_profile::FILE_NAME);
     let loaded = Lockfile::load(&path, profiling())
@@ -454,7 +454,7 @@ fn analyze_sig(f: &ImplItemFn) -> syn::Result<FlowSig> {
             return Err(syn::Error::new(
                 sig.inputs.span(),
                 "near-flow: a flow takes `&mut self` (it changes state at every step)",
-            ))
+            ));
         }
     }
     for arg in inputs {
@@ -531,16 +531,16 @@ fn check_no_step_settings(block: &syn::Block) -> syn::Result<()> {
     struct Find(Vec<syn::Error>);
     impl<'ast> syn::visit::Visit<'ast> for Find {
         fn visit_macro(&mut self, m: &'ast syn::Macro) {
-            if let Some(name) = m.path.segments.last().map(|s| &s.ident) {
-                if name == "reserve_gas" || name == "exact_gas" {
-                    self.0.push(syn::Error::new(
-                        name.span(),
-                        format!(
-                            "near-flow: `{name}!` does nothing in an unprofiled flow, whose steps share unused \
+            if let Some(name) = m.path.segments.last().map(|s| &s.ident)
+                && (name == "reserve_gas" || name == "exact_gas")
+            {
+                self.0.push(syn::Error::new(
+                    name.span(),
+                    format!(
+                        "near-flow: `{name}!` does nothing in an unprofiled flow, whose steps share unused \
                              gas (ADR 0007): remove it, or profile the flow"
-                        ),
-                    ));
-                }
+                    ),
+                ));
             }
         }
         fn visit_item(&mut self, _: &'ast syn::Item) {}
@@ -1734,8 +1734,10 @@ mod tests {
             Ok(a)
         });
         assert!(err.contains("`LIMIT` is declared twice"), "{err}");
-        assert!(expand_err(quote! { { use std::fmt::Write as _; } { use std::io::Write as _; } Ok(a) })
-            .is_empty());
+        assert!(
+            expand_err(quote! { { use std::fmt::Write as _; } { use std::io::Write as _; } Ok(a) })
+                .is_empty()
+        );
     }
 
     /// A step gas setting written in an unprofiled flow would do nothing.
@@ -1976,10 +1978,14 @@ mod tests {
         assert!(!out.contains("never profiled"), "an unprofiled flow has no gaps: {out}");
         assert!(!out.contains("no flow-gas.lock beside"), "nor needs a lockfile: {out}");
         assert!(!out.contains("# [flow"), "the attribute isn't passed on to `#[near]`: {out}");
-        assert!(err(none(), quote!(#[flow(min_prepaid_gas = Gas::from_tgas(120))]))
-            .contains("for unprofiled flows"));
-        assert!(err(none(), quote!(#[flow(unprofiled, min_prepaid_gas = 120)]))
-            .contains("such as `min_prepaid_gas = Gas::from_tgas(120)`"));
+        assert!(
+            err(none(), quote!(#[flow(min_prepaid_gas = Gas::from_tgas(120))]))
+                .contains("for unprofiled flows")
+        );
+        assert!(
+            err(none(), quote!(#[flow(unprofiled, min_prepaid_gas = 120)]))
+                .contains("such as `min_prepaid_gas = Gas::from_tgas(120)`")
+        );
         assert!(err(none(), quote!(#[flow(unprofiled, budget = Gas::from_tgas(1))])).contains("expected"));
         assert!(err(none(), quote!(#[flow(stored)])).contains("expected"));
         assert!(err(none(), quote!(#[flow(unprofiled, unprofiled)])).contains("expected"));

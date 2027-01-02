@@ -6,7 +6,7 @@ use near_kit::rpc::FinalExecutionOutcome;
 use near_kit::transaction::FunctionCall;
 use near_kit::{AccountId, Gas, NearToken, SigningNear};
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The most gas a transaction can attach.
 pub const MAX_GAS: Gas = Gas::from_tgas(300);

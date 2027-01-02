@@ -7,7 +7,7 @@
 
 use near_flow::{BoundedString, FlowTester};
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
+use near_sdk::{AccountId, Gas, PanicOnDefault, near, testing_env};
 
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
@@ -73,11 +73,13 @@ impl Caps {
 }
 
 fn tester() -> FlowTester<Caps> {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("caps.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(Gas::from_tgas(300))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("caps.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .prepaid_gas(Gas::from_tgas(300))
+            .build()
+    );
     FlowTester::new(Caps::new())
 }
 
@@ -138,11 +140,13 @@ const BEFORE_STEP_0: u64 = 44929729661888;
 
 fn with_prepaid(gas: u64) -> FlowTester<Caps> {
     let t = tester();
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("caps.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(Gas::from_gas(gas))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("caps.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .prepaid_gas(Gas::from_gas(gas))
+            .build()
+    );
     t
 }
 
