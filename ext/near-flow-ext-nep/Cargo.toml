@@ -1,7 +1,7 @@
 [package]
 name = "near-flow-ext-nep"
 description = "near-flow interfaces for NEAR's NEPs: NEP-141, NEP-145, NEP-171 and NEP-245"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

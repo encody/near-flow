@@ -1,7 +1,7 @@
 [package]
 name = "near-flow-gas"
 description = "near-flow's gas cost model and the format of a flow's budget breakdown, shared by near-flow, its macros and its profiler"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
