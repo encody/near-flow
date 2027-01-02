@@ -48,10 +48,8 @@ name = "borsh-bounded"
 release = true
 version_group = "borsh-bounded"
 # cargo-semver-checks would enable every feature, and near-sdk refuses a
-# native build without one of its own. `__native` turns one on, but the
-# published 0.1.0, the baseline, doesn't have it yet; until 0.1.1 is out, the
-# near-sdk impls aren't checked (#126).
-semver_check_features = [["default", "schema"]]
+# native build without one of its own; `__native` turns one on.
+semver_check_features = [["default", "schema"], ["default", "schema", "near-sdk", "__native"]]
 
 [[package]]
 name = "borsh-bounded-derive"
@@ -63,16 +61,14 @@ version_group = "borsh-bounded"
 [[package]]
 name = "near-flow-ext-nep"
 release = true
+# Also what cargo-semver-checks builds with.
 publish_features = ["__native"]
-# Until 0.1.1, which has `__native`, is its baseline (#126).
-semver_check = false
 
 [[package]]
 name = "near-flow-ext-mpc-signer"
 release = true
+# Also what cargo-semver-checks builds with.
 publish_features = ["__native"]
-# Until 0.1.1, which has `__native`, is its baseline (#126).
-semver_check = false
 
 [changelog]
 header = """
