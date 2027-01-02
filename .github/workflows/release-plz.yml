@@ -51,6 +51,9 @@ jobs:
 
   release-pr:
     name: open or update the release PR
+    # After publishing: run alongside it, release-plz compares with crates.io
+    # before the new versions are there, and opens a PR for them again.
+    needs: release
     if: github.repository_owner == 'encody'
     runs-on: ubuntu-latest
     # One at a time, and never cancelled, so two pushes don't race on the PR.
