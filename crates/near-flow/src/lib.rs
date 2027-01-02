@@ -119,8 +119,8 @@ pub mod drain;
 mod tester;
 
 pub use call::{
-    join_all, Awaitable, Borsh, Call, CallResult, Configurable, DecodeWith, Forwarded, Join, JoinAll, Json,
-    Prebuilt, PromiseExt, Raw, Reverted, Unreadable,
+    Awaitable, Borsh, Call, CallResult, Configurable, DecodeWith, Forwarded, Join, JoinAll, Json, Prebuilt,
+    PromiseExt, Raw, Reverted, Unreadable, join_all,
 };
 #[cfg(all(feature = "tester", not(target_arch = "wasm32")))]
 pub use tester::{CallInfo, FlowRun, FlowTester, RunOutcome};
@@ -134,7 +134,7 @@ pub use borsh_bounded;
 /// call's arguments and result to their bound. [`layout`] builds a
 /// hand-written `MaxBorshSize` impl's `BORSH_LAYOUT` ([ADR 0006](https://github.com/encody/near-flow/blob/main/docs/adr/0006-carried-values-carry-their-layout.md)).
 pub use borsh_bounded::{
-    layout, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong,
+    BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong, layout,
 };
 
 /// The version of the encoding near-flow uses for continuations and its other
@@ -221,8 +221,8 @@ macro_rules! exact_gas {
 /// Common imports for contracts that use flows.
 pub mod prelude {
     pub use crate::{
-        ext, flow, join, join_all, BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call,
-        CallResult, Join, JoinAll, MaxBorshSize, MaxJsonLen, PromiseExt, Reverted, Unreadable, ONE_YOCTO,
+        BoundedBTreeMap, BoundedBTreeSet, BoundedString, BoundedVec, Call, CallResult, Join, JoinAll,
+        MaxBorshSize, MaxJsonLen, ONE_YOCTO, PromiseExt, Reverted, Unreadable, ext, flow, join, join_all,
     };
 }
 
@@ -241,7 +241,7 @@ mod exports {
     /// The outermost finalizer schedules it when a flow fails, so that the
     /// caller observes a failed receipt *after* the flow's own state changes
     /// (including any refund) have committed. It always panics.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub extern "C" fn __flow_reject() {
         require_private("__flow_reject");
         crate::__private::reject_now();
@@ -249,7 +249,7 @@ mod exports {
 
     /// The single, contract-wide `__flow_note` method: logs a trace note a
     /// step learned after its own code ran, as this receipt's only line.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub extern "C" fn __flow_note() {
         require_private("__flow_note");
         crate::__private::note_now();
@@ -257,7 +257,7 @@ mod exports {
 
     /// The single, contract-wide `__flow_wrap` method: follows a forwarded
     /// call and turns its result into a `FlowOutcome` for the finalizers.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub extern "C" fn __flow_wrap() {
         require_private("__flow_wrap");
         crate::__private::wrap();

@@ -17,7 +17,7 @@ use near_kit::{AccountId, CryptoHash, Near, NearToken, SigningNear};
 use serde::Deserialize;
 
 use crate::{
-    append, observe, profiling, Measured, Observation, Receipt, CONTRACT_FEATURE, FILE_NAME, OUT_ENV,
+    CONTRACT_FEATURE, FILE_NAME, Measured, OUT_ENV, Observation, Receipt, append, observe, profiling,
 };
 
 /// Runs `body` on a fresh sandbox node.

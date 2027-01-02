@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
 use near_flow_profile::{
-    Loaded, Lockfile, Margin, Observation, DEFAULT_MARGIN_PERCENT, DEFAULT_MIN_MARGIN, FILE_NAME, OUT_ENV,
+    DEFAULT_MARGIN_PERCENT, DEFAULT_MIN_MARGIN, FILE_NAME, Loaded, Lockfile, Margin, OUT_ENV, Observation,
 };
 
 const TGAS: f64 = 1e12;
@@ -491,7 +491,7 @@ fn largest(runs: &[near_flow_gas::budget::Budget]) -> &near_flow_gas::budget::Bu
 
 /// `cargo near-flow budget`.
 fn budget(args: BudgetArgs) -> Result<(), String> {
-    use near_flow_gas::budget::{tgas_thousandths, Budget, OUT_ENV};
+    use near_flow_gas::budget::{Budget, OUT_ENV, tgas_thousandths};
     let file = fresh_out(&metadata()?, "near-flow-budget", "budgets")?;
     let out = &file.0;
     let mut test = cargo();

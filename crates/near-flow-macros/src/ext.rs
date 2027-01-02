@@ -34,16 +34,13 @@ use syn::{FnArg, Ident, ItemTrait, Pat, ReturnType, TraitItem, Type};
 
 /// `PromiseOrValue<T>` → `T`; anything else unchanged.
 fn unwrap_promise_or_value(ty: &Type) -> Type {
-    if let Type::Path(p) = ty {
-        if let Some(last) = p.path.segments.last() {
-            if last.ident == "PromiseOrValue" {
-                if let syn::PathArguments::AngleBracketed(a) = &last.arguments {
-                    if let Some(syn::GenericArgument::Type(t)) = a.args.first() {
-                        return t.clone();
-                    }
-                }
-            }
-        }
+    if let Type::Path(p) = ty
+        && let Some(last) = p.path.segments.last()
+        && last.ident == "PromiseOrValue"
+        && let syn::PathArguments::AngleBracketed(a) = &last.arguments
+        && let Some(syn::GenericArgument::Type(t)) = a.args.first()
+    {
+        return t.clone();
     }
     ty.clone()
 }
@@ -107,7 +104,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 return Err(syn::Error::new(
                     gas.span(),
                     "near-flow: `#[exact_gas]` replaces `#[reserve_gas]`; give one",
-                ))
+                ));
             }
             (Some(gas), None) => Some((quote!(reserve_gas), "Reserves at least", gas)),
             (None, Some(gas)) => Some((quote!(exact_gas), "Reserves exactly", gas)),

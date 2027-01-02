@@ -14,9 +14,9 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, ToTokens};
+use quote::{ToTokens, quote};
 use syn::spanned::Spanned;
-use syn::{parse_macro_input, Attribute, Data, DeriveInput, Field, Fields};
+use syn::{Attribute, Data, DeriveInput, Field, Fields, parse_macro_input};
 
 /// Derives `MaxBorshSize`.
 ///
@@ -70,7 +70,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             (size, quote!(#krate::layout(#kind, &[#(#layouts),*])))
         }
         Data::Union(u) => {
-            return Err(syn::Error::new(u.union_token.span(), "MaxBorshSize: unions aren't Borsh types"))
+            return Err(syn::Error::new(u.union_token.span(), "MaxBorshSize: unions aren't Borsh types"));
         }
     };
     let name = &input.ident;
@@ -223,7 +223,7 @@ fn field_bound(field: &Field) -> syn::Result<FieldBound> {
 /// How the deriving crate names `borsh-bounded`, from its manifest: its own
 /// dependency on it (renamed or not), else `near-flow`'s re-export.
 fn default_crate_path() -> TokenStream2 {
-    use proc_macro_crate::{crate_name, FoundCrate};
+    use proc_macro_crate::{FoundCrate, crate_name};
     let named = |name: String| syn::Ident::new(&name, proc_macro2::Span::call_site());
     // Through borsh-bounded, unless only near-flow is a normal dependency:
     // a dev-dependency is missing from the library's own build.

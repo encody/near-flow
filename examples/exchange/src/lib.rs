@@ -4,7 +4,7 @@
 use near_flow::prelude::*;
 use near_sdk::json_types::U128;
 use near_sdk::store::LookupMap;
-use near_sdk::{env, near, AccountId, Gas, PanicOnDefault, PromiseOrValue};
+use near_sdk::{AccountId, Gas, PanicOnDefault, PromiseOrValue, env, near};
 
 // NEP-141's interface, from near-flow-ext-nep: a `#[near_flow::ext]` trait
 // with bounded argument and result types, which keep the budget to their

@@ -205,7 +205,7 @@ tuples!(A B C D E F G H I J K L);
 
 #[cfg(feature = "near-sdk")]
 mod near {
-    use super::{layout, MaxBorshSize};
+    use super::{MaxBorshSize, layout};
 
     fixed! {
         // Encoded as a string: its length, then at most 64 bytes.
@@ -240,11 +240,7 @@ impl fmt::Display for TooLong {
 impl std::error::Error for TooLong {}
 
 fn check(len: usize, max: usize) -> Result<(), TooLong> {
-    if len > max {
-        Err(TooLong { len, max })
-    } else {
-        Ok(())
-    }
+    if len > max { Err(TooLong { len, max }) } else { Ok(()) }
 }
 
 fn invalid(e: TooLong) -> borsh::io::Error {
@@ -333,7 +329,7 @@ macro_rules! bounded {
                 <$inner>::schema_name()
             }
 
-            fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+            fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
                 let mut schema = <$inner>::json_schema(generator).into_object();
                 schema.$kind().$field = u32::try_from(N).ok();
                 schema.into()

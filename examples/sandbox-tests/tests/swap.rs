@@ -8,7 +8,7 @@ use common::{call, deploy_new, example_token, failure_text, ft_balance, ft_regis
 use near_flow_profile::Sandbox;
 use near_kit::rpc::FinalExecutionOutcome;
 use near_kit::{AccountId, Gas, NearToken, SigningNear};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct Env<'a> {
     sb: &'a Sandbox,

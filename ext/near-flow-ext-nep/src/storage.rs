@@ -4,7 +4,7 @@
 
 use near_flow::{MaxBorshSize, MaxJsonLen};
 use near_sdk::json_types::U128;
-use near_sdk::{near, AccountId};
+use near_sdk::{AccountId, near};
 
 /// An account's storage balance on a contract, in yoctoNEAR.
 #[near(serializers = [json, borsh])]

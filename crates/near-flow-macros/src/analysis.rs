@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
-use quote::{quote, quote_spanned, ToTokens};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -596,11 +596,11 @@ impl VisitMut for Rewriter {
             Expr::Async(_) => {}
             Expr::Return(r) => {
                 let span = r.span();
-                if let Some(v) = &r.expr {
-                    if let Some(fwd) = self.forward_target(v) {
-                        *e = Expr::Verbatim(fwd);
-                        return;
-                    }
+                if let Some(v) = &r.expr
+                    && let Some(fwd) = self.forward_target(v)
+                {
+                    *e = Expr::Verbatim(fwd);
+                    return;
                 }
                 let value = match r.expr.as_mut() {
                     Some(v) => {

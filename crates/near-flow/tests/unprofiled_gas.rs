@@ -6,7 +6,7 @@
 
 use near_flow::FlowTester;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, Gas, PanicOnDefault};
+use near_sdk::{AccountId, Gas, PanicOnDefault, near, testing_env};
 
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
@@ -76,7 +76,7 @@ impl Unprofiled {
 #[allow(deprecated, dead_code)]
 mod mixed {
     use super::ext_svc;
-    use near_sdk::{near, AccountId, Gas, PanicOnDefault};
+    use near_sdk::{AccountId, Gas, PanicOnDefault, near};
 
     #[near(contract_state)]
     #[derive(PanicOnDefault)]
@@ -115,11 +115,13 @@ mod mixed {
 use mixed::Mixed;
 
 fn context(prepaid: u64) {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("contract.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .prepaid_gas(Gas::from_tgas(prepaid))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("contract.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .prepaid_gas(Gas::from_tgas(prepaid))
+            .build()
+    );
 }
 
 fn tester(prepaid: u64) -> FlowTester<Unprofiled> {

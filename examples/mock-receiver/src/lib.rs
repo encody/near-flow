@@ -4,8 +4,8 @@
 //! reverts, and `"garbage"` answers with something that isn't an amount.
 
 use near_sdk::json_types::U128;
-use near_sdk::serde_json::{json, Value};
-use near_sdk::{env, near, AccountId};
+use near_sdk::serde_json::{Value, json};
+use near_sdk::{AccountId, env, near};
 
 #[near(contract_state)]
 #[derive(Default)]

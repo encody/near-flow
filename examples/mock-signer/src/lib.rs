@@ -5,7 +5,7 @@
 
 use near_sdk::serde_json::Value;
 use near_sdk::{
-    env, near, require, Gas, GasWeight, NearToken, PanicOnDefault, Promise, PromiseError, YieldId,
+    Gas, GasWeight, NearToken, PanicOnDefault, Promise, PromiseError, YieldId, env, near, require,
 };
 
 #[near(contract_state)]

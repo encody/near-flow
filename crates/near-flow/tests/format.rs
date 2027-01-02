@@ -6,8 +6,8 @@
 
 use std::marker::PhantomData;
 
-use near_flow::__private::bound::{self, Caps, Carried, Labels, LABEL_LEN, MAX_LINE, TRACE_ID_LEN};
-use near_flow::__private::{borsh, Continuation, FinalizeArgs, FlowOutcome, WrapArgs};
+use near_flow::__private::bound::{self, Caps, Carried, LABEL_LEN, Labels, MAX_LINE, TRACE_ID_LEN};
+use near_flow::__private::{Continuation, FinalizeArgs, FlowOutcome, WrapArgs, borsh};
 use near_flow::config::costs::messages::{FINALIZE_ARGS_LEN, WRAP_ARGS_LEN};
 use near_flow::drain::{Entry, InFlight};
 use near_flow::{BoundedString, BoundedVec, Call, MaxBorshSize};

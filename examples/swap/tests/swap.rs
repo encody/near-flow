@@ -6,7 +6,7 @@ use near_flow_example_swap::{Offer, Swap};
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{testing_env, AccountId, NearToken};
+use near_sdk::{AccountId, NearToken, testing_env};
 
 fn acc(s: &str) -> AccountId {
     s.parse().unwrap()
@@ -28,11 +28,13 @@ fn token_b() -> AccountId {
 }
 
 fn as_caller(caller: &AccountId, yocto: u128) {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id(swap())
-        .predecessor_account_id(caller.clone())
-        .attached_deposit(NearToken::from_yoctonear(yocto))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id(swap())
+            .predecessor_account_id(caller.clone())
+            .attached_deposit(NearToken::from_yoctonear(yocto))
+            .build()
+    );
 }
 
 /// `sender` sends `amount` of `token` to the swap with `msg`.

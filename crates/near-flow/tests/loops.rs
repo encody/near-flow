@@ -3,11 +3,11 @@
 // These contracts have no `flow-gas.lock`, so every flow warns of its gaps.
 #![allow(deprecated)]
 
-use near_flow::prelude::*;
 use near_flow::FlowTester;
+use near_flow::prelude::*;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{near, testing_env, AccountId, PanicOnDefault};
+use near_sdk::{AccountId, PanicOnDefault, near, testing_env};
 
 #[near_flow::ext(ext_svc)]
 pub trait Svc {
@@ -186,10 +186,12 @@ fn stack(k: &[&str]) -> BoundedVec<Key, 8> {
 }
 
 fn tester() -> FlowTester<Loops> {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id("loops.near".parse().unwrap())
-        .predecessor_account_id("user.near".parse().unwrap())
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id("loops.near".parse().unwrap())
+            .predecessor_account_id("user.near".parse().unwrap())
+            .build()
+    );
     FlowTester::new(Loops::new())
 }
 

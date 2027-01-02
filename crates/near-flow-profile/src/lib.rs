@@ -273,8 +273,7 @@ impl Loaded {
     }
 }
 
-const HEADER: &str =
-    "# Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:\n\
+const HEADER: &str = "# Per-step gas bounds (gas units) for near-flow, written by `cargo near-flow profile`:\n\
 # the worst usage observed in sandbox tests plus a margin. Regenerate it rather than editing it.\n\n";
 
 impl Lockfile {
@@ -1154,7 +1153,7 @@ use near_flow_gas::costs;
 #[cfg(feature = "sandbox")]
 mod sandbox;
 #[cfg(feature = "sandbox")]
-pub use sandbox::{sandbox, Build, Sandbox};
+pub use sandbox::{Build, Sandbox, sandbox};
 
 /// Appends observations to a JSON-lines file.
 pub fn append(path: &std::path::Path, observations: &[Observation]) -> std::io::Result<()> {
@@ -1572,7 +1571,7 @@ mod tests {
     #[test]
     fn the_shared_receipts_default_scales_with_the_code() {
         use crate::costs::fees::{CONTRACT_LOADING_BASE, CONTRACT_LOADING_BYTE, MAX_CONTRACT_SIZE};
-        use costs::defaults::{shared, SHARED_CODE};
+        use costs::defaults::{SHARED_CODE, shared};
         assert_eq!(shared(Some(1000)), SHARED_CODE + CONTRACT_LOADING_BASE + 1000 * CONTRACT_LOADING_BYTE);
         // Unknown: the largest contract the protocol allows.
         assert_eq!(shared(None), shared(Some(MAX_CONTRACT_SIZE)));

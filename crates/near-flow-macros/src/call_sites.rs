@@ -143,12 +143,11 @@ pub fn join_all_bound(operand: &Expr) -> Option<syn::Result<Expr>> {
 /// The calls an awaited operand schedules: the arguments of `join!(..)`, or
 /// the operand itself.
 pub fn awaited_calls(operand: &Expr) -> Vec<Expr> {
-    if let Expr::Macro(m) = operand {
-        if m.mac.path.segments.last().is_some_and(|s| s.ident == "join") {
-            if let Ok(args) = m.mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
-                return args.into_iter().collect();
-            }
-        }
+    if let Expr::Macro(m) = operand
+        && m.mac.path.segments.last().is_some_and(|s| s.ident == "join")
+        && let Ok(args) = m.mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+    {
+        return args.into_iter().collect();
     }
     vec![operand.clone()]
 }

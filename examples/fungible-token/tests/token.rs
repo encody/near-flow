@@ -7,7 +7,7 @@ use near_flow_ext_nep::ft::FungibleTokenMetadata;
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{testing_env, AccountId, NearToken};
+use near_sdk::{AccountId, NearToken, testing_env};
 
 fn acc(s: &str) -> AccountId {
     s.parse().unwrap()
@@ -27,13 +27,15 @@ fn carol() -> AccountId {
 
 /// `caller` calls the token, attaching `yocto`.
 fn as_caller(caller: &AccountId, yocto: u128) {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id(token())
-        .predecessor_account_id(caller.clone())
-        .signer_account_id(caller.clone())
-        .attached_deposit(NearToken::from_yoctonear(yocto))
-        .account_balance(NearToken::from_near(100))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id(token())
+            .predecessor_account_id(caller.clone())
+            .signer_account_id(caller.clone())
+            .attached_deposit(NearToken::from_yoctonear(yocto))
+            .account_balance(NearToken::from_near(100))
+            .build()
+    );
 }
 
 fn metadata() -> FungibleTokenMetadata {

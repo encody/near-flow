@@ -45,7 +45,7 @@
 #![warn(missing_docs)]
 
 use near_flow::{BoundedString, BoundedVec, MaxBorshSize, MaxJsonLen, TooLong};
-use near_sdk::{near, AccountId, Gas, NearToken};
+use near_sdk::{AccountId, Gas, NearToken, near};
 
 /// The deposit `sign` needs; more is refunded.
 pub const SIGN_DEPOSIT: NearToken = NearToken::from_yoctonear(1);

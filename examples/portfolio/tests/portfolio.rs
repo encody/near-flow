@@ -2,11 +2,11 @@
 //! the balance reads the flow sends.
 
 use near_flow::{BoundedVec, FlowRun, FlowTester, Reverted};
-use near_flow_example_portfolio::{Holding, Portfolio, MAX_TOKENS};
+use near_flow_example_portfolio::{Holding, MAX_TOKENS, Portfolio};
 use near_sdk::json_types::U128;
 use near_sdk::serde_json::json;
 use near_sdk::test_utils::VMContextBuilder;
-use near_sdk::{testing_env, AccountId};
+use near_sdk::{AccountId, testing_env};
 
 fn acc(s: &str) -> AccountId {
     s.parse().unwrap()
@@ -18,10 +18,12 @@ fn tokens(names: &[&str]) -> BoundedVec<AccountId, MAX_TOKENS> {
 
 /// Reads alice's holdings in `names`.
 fn read(names: &[&str]) -> (FlowTester<Portfolio>, FlowRun<Portfolio>) {
-    testing_env!(VMContextBuilder::new()
-        .current_account_id(acc("portfolio.near"))
-        .predecessor_account_id(acc("alice.near"))
-        .build());
+    testing_env!(
+        VMContextBuilder::new()
+            .current_account_id(acc("portfolio.near"))
+            .predecessor_account_id(acc("alice.near"))
+            .build()
+    );
     let mut t = FlowTester::new(Portfolio::new());
     let run = t.start(|c| c.holdings(acc("alice.near"), tokens(names)));
     (t, run)
