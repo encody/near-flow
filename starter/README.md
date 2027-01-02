@@ -11,4 +11,5 @@ cargo near build non-reproducible-wasm
 ```
 
 Rerun `cargo near-flow profile` after changing a flow: the build needs its gas in `flow-gas.lock`.
-See the [guide](../docs/guide.md).
+The [getting-started walkthrough](../docs/getting-started.md) explains each piece, and the
+[guide](../docs/guide.md) the whole API.
