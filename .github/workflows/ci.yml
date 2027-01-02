@@ -90,24 +90,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal
       - uses: Swatinem/rust-cache@v2
-      # docs.rs documents each crate on its own, with nightly and only the
-      # features in its `[package.metadata.docs.rs]`, and sets `cfg(docsrs)`
-      # for that crate alone: near-sdk, a dependency, then refuses a native
-      # build unless those features turn one of its own on. In the workspace,
-      # other crates' dev-dependencies turn it on, so the Docs step can't see
-      # this.
-      # Every publishable package with a library, and its docs.rs features.
-      - name: Docs of each published library
-        run: |
-          cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
-            | select(.publish != [] and any(.targets[].kind[]; . == "lib" or . == "proc-macro"))
-            | "\(.name) \(.metadata.docs.rs.features // [] | join(","))"' |
-          while read -r crate features; do
-            echo "$crate: [$features]"
-            cargo +nightly rustdoc -p "$crate" --lib ${features:+--features "$features"} -Zrustdoc-map </dev/null
-          done
-        env:
-          RUSTDOCFLAGS: --cfg docsrs -D warnings
+      # docs.rs documents each crate on its own: from its .crate, with a
+      # lockfile made from its manifest, offline, with nightly and only the
+      # features in its `[package.metadata.docs.rs]`, and with `cfg(docsrs)`
+      # for that crate alone. In the workspace, other crates' settings and
+      # Cargo.lock hide what that build lacks (#123), so the script repeats it.
+      - name: Docs of each published library, built as docs.rs builds them
+        run: .github/scripts/docs-rs.sh
 
   profile:
     name: sandbox tests, gas lockfiles

@@ -9,10 +9,16 @@ rust-version.workspace = true
 keywords = ["near", "mpc", "chain-signatures", "smart-contracts"]
 categories = ["cryptography::cryptocurrencies"]
 
-# near-sdk compiles only for Wasm, for tests, or with one of its features:
-# near-flow's `tester` turns on `unit-testing`.
+[features]
+# Not for users. near-sdk compiles only for Wasm, for tests, or with one of its
+# own features; this turns one on, for builds outside Wasm that have no reason
+# to: docs.rs, cargo-semver-checks and `cargo publish`'s verification. It's
+# here, not only in their settings, because their dependencies are resolved
+# from this list (#123).
+__native = ["near-sdk/non-contract-usage"]
+
 [package.metadata.docs.rs]
-features = ["near-flow/tester"]
+features = ["__native"]
 
 [dependencies]
 near-sdk.workspace = true
