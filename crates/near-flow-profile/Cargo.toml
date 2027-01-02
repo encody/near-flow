@@ -1,7 +1,7 @@
 [package]
 name = "near-flow-profile"
 description = "Gas profiling for near-flow: the flow-gas.lock format and a sandbox-test runner"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
