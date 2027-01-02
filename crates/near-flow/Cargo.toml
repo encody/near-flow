@@ -1,7 +1,7 @@
 [package]
 name = "near-flow"
 description = "async/await cross-contract calls for NEAR, on top of near-sdk"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
