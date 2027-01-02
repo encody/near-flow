@@ -63,21 +63,15 @@ version_group = "borsh-bounded"
 [[package]]
 name = "near-flow-ext-nep"
 release = true
-# The verification build and cargo-semver-checks build natively; `__native`
-# lets near-sdk.
 publish_features = ["__native"]
-# The published 0.1.0, cargo-semver-checks' baseline, has no `__native`, so
-# its build fails. Until 0.1.1 is out, the API isn't checked (#126).
+# Until 0.1.1, which has `__native`, is its baseline (#126).
 semver_check = false
 
 [[package]]
 name = "near-flow-ext-mpc-signer"
 release = true
-# The verification build and cargo-semver-checks build natively; `__native`
-# lets near-sdk.
 publish_features = ["__native"]
-# The published 0.1.0, cargo-semver-checks' baseline, has no `__native`, so
-# its build fails. Until 0.1.1 is out, the API isn't checked (#126).
+# Until 0.1.1, which has `__native`, is its baseline (#126).
 semver_check = false
 
 [changelog]

@@ -89,12 +89,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal
-      - uses: Swatinem/rust-cache@v2
-      # docs.rs documents each crate on its own: from its .crate, with a
-      # lockfile made from its manifest, offline, with nightly and only the
-      # features in its `[package.metadata.docs.rs]`, and with `cfg(docsrs)`
-      # for that crate alone. In the workspace, other crates' settings and
-      # Cargo.lock hide what that build lacks (#123), so the script repeats it.
+      # No rust-cache: each crate builds in a fresh cargo home, which is the
+      # point (see the script).
       - name: Docs of each published library, built as docs.rs builds them
         run: .github/scripts/docs-rs.sh
 

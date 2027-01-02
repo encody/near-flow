@@ -21,10 +21,8 @@ schemars = ["serde", "dep:schemars"]
 near-sdk = ["dep:near-sdk", "schemars"]
 # `BorshSchema` for the bounded types, as their inner collections'.
 schema = ["borsh/unstable__schema"]
-# Not for users. near-sdk compiles only for Wasm, for tests, or with one of its
-# own features; this turns one on, for builds outside Wasm that have no reason
-# to: docs.rs and cargo-semver-checks. It's here, not only in their settings,
-# because their dependencies are resolved from this list (#123).
+# Not for users: lets near-sdk build outside Wasm, for docs.rs,
+# cargo-semver-checks and publish verification (.github/scripts/docs-rs.sh).
 __native = ["near-sdk?/non-contract-usage"]
 
 [package.metadata.docs.rs]
