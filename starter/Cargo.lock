@@ -196,9 +196,9 @@ dependencies = [
 
 [[package]]
 name = "borsh-bounded"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d2364e4fc5025e76e859338ad223837e2aa2d9c729ce8f8eed5728505621485"
+checksum = "03a170504dce441c3d93f9a5a6e1550e263e5c80797d32915cb6419cc716797b"
 dependencies = [
  "borsh",
  "borsh-bounded-derive",
@@ -209,9 +209,9 @@ dependencies = [
 
 [[package]]
 name = "borsh-bounded-derive"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0894610005af814b5df11f16ddc57549cd6ce9a84d49795156e0f507737c0acc"
+checksum = "215ceb42594a75cad7969bd8600b47e1c62ff3490c7a2ef5817e82a7f5259f70"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2069,9 +2069,9 @@ dependencies = [
 
 [[package]]
 name = "near-flow"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4757d88bff757c24fc3d406c853a637cff0a11630a3f26bbfba9f388ce782e9c"
+checksum = "fdb6aca80b1c6582859421a69ff2b224b85fc84b907b95184b1b28ae48bb675f"
 dependencies = [
  "borsh",
  "borsh-bounded",
@@ -2085,18 +2085,18 @@ dependencies = [
 
 [[package]]
 name = "near-flow-gas"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f0c981d90f03395bdad15afaeb27272f2ce34a7c1ea03c02735fa1dbdb3dbe2"
+checksum = "7c4553d095df432615aa74f2b376db917cabd3e8d32970443c1afdbe7e7aa348"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "near-flow-macros"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc3200ac61300775012b49af6b02e31351a954c4bbcb5d80dc9001d2dd9bea10"
+checksum = "93306e5ca7d2dae162ed75f842e1d9b5cca142efb49f9af81b7d59a0295ab6cf"
 dependencies = [
  "near-flow-gas",
  "near-flow-profile",
@@ -2107,9 +2107,9 @@ dependencies = [
 
 [[package]]
 name = "near-flow-profile"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f44b8ab6110fc3e24f26dc8a05c2efe3cc1588ff776b9bd285f67efa4e925354"
+checksum = "d81f033c0507d86724e7eb597f2b45737b651743f7bdb3a071efa42d0d381b6a"
 dependencies = [
  "cargo-near-build",
  "cargo_metadata",
