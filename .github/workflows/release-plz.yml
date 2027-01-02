@@ -1,0 +1,75 @@
+name: Release
+
+# release-plz (ADR 0011; its settings are in release-plz.toml). On every push
+# to main, `release-pr` opens or updates the release PR: version bumps and
+# changelogs. Merging that PR is the approval; `release` then publishes the
+# crates whose versions aren't on crates.io yet, tags each one
+# `<crate>-v<version>` and creates a GitHub release.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release:
+    name: publish unreleased versions
+    # Not in forks.
+    if: github.repository_owner == 'encody'
+    runs-on: ubuntu-latest
+    # The crates' trusted-publisher settings on crates.io name this
+    # environment, so no other job can get a publishing token.
+    environment: release
+    permissions:
+      # Tags and GitHub releases.
+      contents: write
+      # To tell whether the pushed commit is a merged release PR.
+      pull-requests: read
+      # crates.io trusted publishing: a short-lived token through OIDC.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # rust-toolchain.toml's version, which the verification builds use.
+      - run: rustup toolchain install
+      - uses: release-plz/action@v0.5
+        with:
+          command: release
+          version: 0.5.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-pr:
+    name: open or update the release PR
+    if: github.repository_owner == 'encody'
+    runs-on: ubuntu-latest
+    # One at a time, and never cancelled, so two pushes don't race on the PR.
+    concurrency:
+      group: release-pr
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      # GitHub runs no workflows on a PR opened with this workflow's own
+      # GITHUB_TOKEN, so the release PR is opened with the GitHub App's token,
+      # and CI runs on it like any other PR. The App can write contents and
+      # pull requests, and nothing else.
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # cargo-semver-checks builds the crates with this toolchain.
+      - run: rustup toolchain install
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+          version: 0.5.1
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}

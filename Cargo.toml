@@ -17,13 +17,14 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/encody/near-flow"
 rust-version = "1.95"
 
 [workspace.dependencies]
+# Each published crate has its own version, which release-plz bumps, with the
+# requirements here (ADR 0011). The near-flow crates share one version.
 # 5.33 for `#[allow_toolchain_symbol]`, which the flow macro emits.
 near-sdk = { version = "5.33", default-features = false }
 borsh-bounded = { path = "crates/borsh-bounded", version = "0.1.0" }

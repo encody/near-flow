@@ -98,7 +98,18 @@ This applies from this ADR on. The history before it isn't rewritten: 0.1.0's ch
 - **No publishing token is stored.** Publishing needs a merged release PR and the `release` environment. The one stored secret is the GitHub App's key, which can open the release PR but can't publish.
 - **Follow-ups:**
   - `cargo near-flow` should name the version to install when a lockfile's format is newer or older than its own. Today it says to regenerate the lockfile, which can't help when the installed tool is the older one.
-  - Before the first release PR, run `release-plz update` locally, which edits the manifests and changelogs without opening a PR. It checks the version groups and the split versions. It should also check how `set-version` treats a version group, which release-plz's docs don't say.
+  - Before the first release PR, run `release-plz update` locally, which edits the manifests and changelogs without opening a PR. It checks the version groups and the split versions. It should also check how `set-version` treats a version group, which release-plz's docs don't say. Done; see the notes below.
+
+## Notes from setting it up (2027-01-02)
+
+release-plz 0.5.1, checked locally with `release-plz update` and a `fix(borsh-bounded):` commit:
+
+- **The version groups work:** `borsh-bounded` and `borsh-bounded-derive` moved together, and so did the near-flow unit.
+- **`set-version` changes only the crates it names.** To move a unit, name every crate in it: `release-plz set-version near-flow@0.2.0 near-flow-macros@0.2.0 near-flow-gas@0.2.0 near-flow-profile@0.2.0 cargo-near-flow@0.2.0`. It also renames the changelog's newest entry, so run it on the release PR's branch, where that entry is the new release's.
+- **The first release after the setup releases all nine crates.** release-plz compares each crate with its published copy, including the original `Cargo.toml`, and splitting `version.workspace` changed all nine manifests. So the first release PR bumps every crate to 0.1.1. The crates without changes of their own get an empty changelog entry: write one in the release PR, for example "No changes of its own".
+- **A release can carry its dependents along.** The changelog's `Dependencies` group lists them. release-plz says "updated the following local packages" when a crate is released only because another of ours was.
+- **cargo-semver-checks can't use a dependency's feature,** such as `near-sdk/unit-testing` or `near-flow/tester`, and without one near-sdk won't build natively. So until the crates have a feature of their own that turns it on (#123), `borsh-bounded` is checked without its near-sdk impls, and the two extensions aren't checked.
+- **`release-plz release --dry-run` can't check a release of several crates.** It checks each crate alone against crates.io, where the new versions of its dependencies aren't published yet. Each crate's own verification build does pass alone with its `publish_features`, at the published versions: `cargo publish --dry-run -p <crate>`.
 
 ## Alternatives
 
