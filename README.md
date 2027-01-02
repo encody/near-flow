@@ -96,6 +96,8 @@ impl Exchange {
 
 ## Getting started
 
+The [walkthrough](docs/getting-started.md) goes from an empty directory to a deployed flow. In short:
+
 ### Install
 
 ```toml
@@ -173,6 +175,7 @@ profiles and builds a flow.
 
 ## Documentation
 
+- [Getting started](docs/getting-started.md): from an empty directory to a deployed flow
 - [API reference](https://docs.rs/near-flow) on docs.rs
 - [Guide](docs/guide.md): the full API, and the rules and limitations
 - [Gas](docs/gas.md): budgets, profiling and gas settings
