@@ -27,6 +27,8 @@ jobs:
       pull-requests: read
       # crates.io trusted publishing: a short-lived token through OIDC.
       id-token: write
+    outputs:
+      near-flow: ${{ steps.near-flow.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,11 +37,17 @@ jobs:
       # rust-toolchain.toml's version, which the verification builds use.
       - run: rustup toolchain install
       - uses: release-plz/action@v0.5
+        id: release-plz
         with:
           command: release
           version: 0.5.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: The near-flow version released, if any
+        id: near-flow
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: echo "version=$(jq -r '.[]? | select(.package_name == "near-flow") | .version' <<<"$RELEASES")" >> "$GITHUB_OUTPUT"
 
   release-pr:
     name: open or update the release PR
@@ -73,3 +81,40 @@ jobs:
           version: 0.5.1
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+
+  # starter/ uses the latest near-flow, from crates.io. After a release of it,
+  # move the starter to it and profile it again, in a PR for the usual CI.
+  starter:
+    name: move the starter to the new near-flow
+    needs: release
+    if: needs.release.outputs.near-flow != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.release.outputs.near-flow }}
+    steps:
+      # The App's token, so CI runs on the PR.
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+      - run: rustup toolchain install
+        working-directory: starter
+      - run: .github/scripts/install-cargo-near.sh
+      - run: .github/scripts/update-starter.sh "$VERSION"
+      - name: Open the PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+        run: |
+          git config user.name "$BOT"
+          git config user.email "$(gh api "/users/$BOT" -q .id)+$BOT@users.noreply.github.com"
+          git switch -c "starter-near-flow-$VERSION"
+          git commit -qam "build(starter): near-flow $VERSION"
+          git push -u origin HEAD
+          gh pr create --fill --body "Moves the starter to near-flow $VERSION and profiles it again with the matching cargo-near-flow."
