@@ -1,7 +1,7 @@
 [package]
 name = "near-flow-example-mock-receiver"
 description = "A NEP-141 receiver whose answer the message picks, for near-flow's sandbox tests"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish = false

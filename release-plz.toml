@@ -1,0 +1,118 @@
+# release-plz: release PRs with version bumps and changelogs, and publishing
+# when one merges. The decisions are in ADR 0011 (docs/adr/0011-versioning-and-releases.md).
+
+[workspace]
+# Only the crates listed below are released; the examples aren't.
+release = false
+# Publish only when a release PR merges, not on every push to main.
+release_always = false
+# While 0.x: a `feat` is a patch, and only a `!` (a break) bumps the minor.
+features_always_increment_minor = false
+# Tags stay `<crate>-v<version>`, as 0.1.0's were.
+git_tag_name = "{{ package }}-v{{ version }}"
+
+# near-flow's release unit: generated code, the lockfile, profiling's records
+# and the cost model pass between these, so they always share a version.
+[[package]]
+name = "near-flow"
+release = true
+version_group = "near-flow"
+# The verification build and cargo-semver-checks build natively, and near-sdk
+# refuses a native build without one of its features; `tester` turns on
+# `unit-testing`. The published manifest is unchanged.
+publish_features = ["tester"]
+
+[[package]]
+name = "near-flow-macros"
+release = true
+version_group = "near-flow"
+
+[[package]]
+name = "near-flow-gas"
+release = true
+version_group = "near-flow"
+
+[[package]]
+name = "near-flow-profile"
+release = true
+version_group = "near-flow"
+
+[[package]]
+name = "cargo-near-flow"
+release = true
+version_group = "near-flow"
+
+# borsh-bounded's release unit: the derive is pinned with `=`.
+[[package]]
+name = "borsh-bounded"
+release = true
+version_group = "borsh-bounded"
+# cargo-semver-checks would enable every feature, and `near-sdk` pulls in
+# near-sdk, which refuses a native build without one of its own features. A
+# feature list can't name a dependency's feature, so the near-sdk impls wait
+# for a feature of borsh-bounded's own that turns it on (#123).
+semver_check_features = [["default", "schema"]]
+
+[[package]]
+name = "borsh-bounded-derive"
+release = true
+version_group = "borsh-bounded"
+
+# Each extension is its own unit. When near-flow's minor version moves, give
+# them a minor bump by hand with `release-plz set-version` (ADR 0011).
+[[package]]
+name = "near-flow-ext-nep"
+release = true
+publish_features = ["near-flow/tester"]
+# cargo-semver-checks can't use `near-flow/tester`, a dependency's feature,
+# and without it near-sdk won't build natively. Until the crate has a feature
+# of its own for that (#123), its API isn't checked.
+semver_check = false
+
+[[package]]
+name = "near-flow-ext-mpc-signer"
+release = true
+publish_features = ["near-flow/tester"]
+# cargo-semver-checks can't use `near-flow/tester`, a dependency's feature,
+# and without it near-sdk won't build natively. Until the crate has a feature
+# of its own for that (#123), its API isn't checked.
+semver_check = false
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to this crate are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this crate follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html), as ADR 0011 applies it while 0.x.
+"""
+# Breaking changes first, whatever their type, then the types ADR 0011 lists.
+body = """
+## [{{ version }}]{%- if release_link -%}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% set breaking = commits | filter(attribute="breaking", value=true) -%}
+{% if breaking %}
+### Breaking changes
+{% for commit in breaking %}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message | upper_first }}
+{%- endfor %}
+{% endif -%}
+{% for group, commits in commits | filter(attribute="breaking", value=false) | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message | upper_first }}
+{%- endfor %}
+{% endfor %}
+"""
+# The types CI allows are in .github/workflows/pr-title.yml. A comment before
+# each group's name sets the order; `striptags` removes it.
+commit_parsers = [
+  { message = "^feat", group = "<!-- 0 -->Added" },
+  { message = "^fix", group = "<!-- 1 -->Fixed" },
+  { message = "^perf", group = "<!-- 2 -->Performance" },
+  { message = "^docs", group = "<!-- 3 -->Documentation" },
+  # release-plz's own entry for a crate released because another of ours was.
+  { message = "^chore: updated the following local packages", group = "<!-- 4 -->Dependencies" },
+  { message = ".*", skip = true },
+]
+# A breaking `refactor` or `build` still appears, under Breaking changes.
+protect_breaking_commits = true
